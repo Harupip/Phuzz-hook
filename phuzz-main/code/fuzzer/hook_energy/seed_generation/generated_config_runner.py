@@ -14,6 +14,7 @@ FUZZER_DIR = Path(__file__).resolve().parents[2]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
+from core.finding_artifact import FINDING_ARTIFACT_ROOT, is_finding_run_token
 from filesystem_paths import filesystem_path
 from seed_generation.verification.seed_validator import diagnostic_callback_reached, evaluate_artifact_payloads, http_diagnostics
 
@@ -23,7 +24,7 @@ ArtifactLister = Callable[[], set[str]]
 ArtifactLoader = Callable[[str], Any]
 ProcessFactory = Callable[..., Any]
 REQUESTS_DIR = "/shared-tmpfs/hook-coverage/requests"
-FINDING_ARTIFACT_DIR = "/shared-tmpfs/fuzzer-findings"
+FINDING_ARTIFACT_DIR = FINDING_ARTIFACT_ROOT
 ZEND_ARTIFACTS_DIR = "/shared/opcode-events"
 STOP_ON_VULN_EXIT_CODE = 1337 % 256
 ARTIFACT_READ_ATTEMPTS = 3
@@ -105,14 +106,25 @@ def load_request_artifact(name: str) -> Any:
 
 
 def load_finding_artifact(name: str) -> Any:
-    if Path(name).name != name:
-        raise ValueError(f"Invalid finding artifact name: {name}")
+    """Read "<worker>.json" or "<batch token>/<worker>.json" from the shared finding folder."""
+    parts = name.split("/") if isinstance(name, str) else []
+    if len(parts) == 2 and is_finding_run_token(parts[0]):
+        basename = parts[1]
+    elif len(parts) == 1:
+        basename = parts[0]
+    else:
+        raise ValueError(f"Invalid finding artifact name: {name!r}")
+    # Rejects "..", hidden names and Windows separators; a POSIX path is one folder level at most.
+    if "\\" in name or "\x00" in name or basename.startswith(".") or not basename.endswith(".json"):
+        raise ValueError(f"Invalid finding artifact name: {name!r}")
     result = subprocess.run(
         ["docker", "compose", "exec", "-T", "web", "cat", f"{FINDING_ARTIFACT_DIR}/{name}"],
         timeout=30,
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"Could not read finding artifact: {name}")

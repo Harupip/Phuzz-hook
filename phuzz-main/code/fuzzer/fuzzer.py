@@ -330,6 +330,7 @@ class Fuzzer:
                 run_id=run_id,
                 fuzzer_id=self.fuzzer_id,
                 findings=finding_records,
+                run_token=os.environ.get("HOOKPHUZZ_FINDING_RUN_TOKEN", ""),
             )
         except (OSError, TypeError, ValueError) as exc:
             print(f"Could not save vulnerability finding artifact: {exc}")

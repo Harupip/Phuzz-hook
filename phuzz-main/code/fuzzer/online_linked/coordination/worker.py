@@ -8,6 +8,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from core.finding_artifact import FINDING_ARTIFACT_ROOT, finding_artifact_key
 from online_linked.probe_sender import ParentInspectionError, ParentInspectionTimeout
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -69,6 +70,7 @@ def container_state(
 def worker_start_command(
     version: Mapping[str, Any], *, container_name: str, runtime_slug: str, service: str,
     priority_seed: Mapping[str, Any] | None, fuzzer_node_id: int | None = None,
+    finding_run_token: str | None = None,
 ) -> list[str]:
     version_name = str(version["version"])
     worker_run_id = str(version["worker_run_id"])
@@ -79,12 +81,14 @@ def worker_start_command(
         "-e", f"FUZZER_CONFIG={runtime_slug}",
         "-e", f"FUZZER_NODE_ID={node_id}",
         "-e", f"HOOKPHUZZ_LEGACY_RUN_ID={worker_run_id}",
-        "-e", f"HOOKPHUZZ_FINDING_ARTIFACT=/shared-tmpfs/fuzzer-findings/{worker_run_id}.json",
+        "-e", f"HOOKPHUZZ_FINDING_ARTIFACT={FINDING_ARTIFACT_ROOT}/{finding_artifact_key(worker_run_id, finding_run_token)}",
         "-e", "HOOKPHUZZ_CMPLOG=1",
         "-e", f"HOOKPHUZZ_HANDOFF_KEY={handoff_key}",
         # Immutable config → own candidate sync folder; older selectors never load these files.
         "-e", f"HOOKPHUZZ_SYNC_NAMESPACE={str(version.get('config_hash') or '')[:16] or version_name}",
     ]
+    if finding_run_token:
+        command.extend(["-e", f"HOOKPHUZZ_FINDING_RUN_TOKEN={finding_run_token}"])
     if priority_seed is not None:
         command.extend(["-e", "HOOKPHUZZ_PRIORITY_SEED=" + json.dumps(dict(priority_seed), sort_keys=True,
                                                                         separators=(",", ":"))])

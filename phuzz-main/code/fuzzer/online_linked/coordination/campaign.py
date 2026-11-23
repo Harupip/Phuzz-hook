@@ -6,9 +6,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import uuid
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,7 +31,8 @@ from online_linked.coordination.parallel_runner import (
     checkpoint_leftover_workers,
     checkpoint_parallel_cleanup_pending,
 )
-from online_linked.evidence import purge_runtime_artifacts
+from core.finding_artifact import is_finding_run_token
+from online_linked.evidence import collect_finding_artifacts, purge_runtime_artifacts
 from online_linked.export import export_online_linked_batch
 
 
@@ -99,9 +103,17 @@ def run_online_linked(args: argparse.Namespace) -> int:
                     max_candidates, hard_max_candidates, campaign_seconds, hard_campaign_seconds],
     }
     resume = bool(getattr(args, "resume", False))
+    include_tokened_flat = False  # set on resume, from the saved checkpoint
     purge_only = bool(getattr(args, "purge_only", False))
     if purge_only and (not resume or getattr(args, "keep_runtime_artifacts", True)):
         raise SystemExit("--purge-only needs --resume and cannot be combined with --keep-runtime-artifacts")
+    saved_findings = filesystem_path(batch_dir / "findings")
+    if not resume and getattr(args, "collect_findings", False) and (
+            filesystem_path(batch_dir / "batch-state.json").is_file()
+            or (saved_findings.is_dir() and any(saved_findings.glob("*.json")))):
+        # A fresh batch would otherwise report the earlier batch's findings (saved, or still in tmpfs) as its own.
+        raise SystemExit(f"run {args.legacy_run_id} already has a checkpoint or findings in {batch_dir}: "
+                         "use --resume or a new --legacy-run-id")
     if not resume:
         filesystem_path(batch_registry).write_text(filesystem_path(registry_source).read_text(encoding="utf-8-sig"), encoding="utf-8")
     batch_state: dict[str, Any] = {
@@ -118,6 +130,9 @@ def run_online_linked(args: argparse.Namespace) -> int:
         "hard_campaign_seconds": hard_campaign_seconds,
         "campaign_status": "running",
         "candidates": [],
+        # tmpfs is shared by every output root of this Compose project and a run ID may be reused, so
+        # workers write this batch's own token into their finding artifacts; collection counts only those.
+        "finding_run_token": uuid.uuid4().hex,
         "non_http_skipped": [],
         "expansion_events": [],
         "resume_context": context,
@@ -179,6 +194,12 @@ def run_online_linked(args: argparse.Namespace) -> int:
             batch_state.update(campaign_status="running", terminal_reason=None)
         # The saved mode wins; a checkpoint from before the option uses the default.
         batch_state["priority_energy_mode"] = _priority_energy_mode(saved.get("priority_energy_mode"))
+        # The same batch keeps its token. Its earlier workers may have written flat files with that
+        # token (before token folders), so those are read too. A checkpoint from before tokens gets one,
+        # saved before any worker starts; earlier workers' findings then count only from findings/.
+        include_tokened_flat = is_finding_run_token(saved.get("finding_run_token"))
+        if not include_tokened_flat:
+            batch_state["finding_run_token"] = uuid.uuid4().hex
         skipped = any(row.get("terminal_status") == "NOT_VERIFIED" for row in saved["candidates"])
 
     def checkpoint(registry: Mapping[str, Any] | None = None) -> None:
@@ -272,6 +293,74 @@ def run_online_linked(args: argparse.Namespace) -> int:
         except (OSError, RuntimeError, ValueError) as exc:
             record["runtime_artifact_purge"] = {"status": "failed", "error": str(exc)}
         checkpoint()
+
+    def collect_candidate_findings(record: dict[str, Any]) -> None:
+        # Workers keep fuzzing after a finding (HOOKPHUZZ_STOP_ON_VULN=0) and the next worker on
+        # the same node ID removes its output folder, so copy each worker's tmpfs artifact here.
+        prefix = str(record["run_id"])
+        findings_dir = batch_dir / "findings"
+
+        def owned(run_id: str) -> bool:
+            return run_id == prefix or run_id.startswith(prefix + "-")
+
+        def file_name(run_id: str) -> str:
+            return re.sub(r"[^A-Za-z0-9_.-]+", "-", run_id).strip(".-") or "worker"
+
+        artifacts: dict[str, tuple[Mapping[str, Any], Path | None]] = {}
+        errors: list[str] = []
+        unreadable = 0
+        # Findings saved by an earlier pass (resume) still count when the tmpfs no longer has them.
+        # Only this candidate's file names are opened; the run_id inside still decides ownership.
+        saved_dir = filesystem_path(findings_dir)
+        for path in sorted(saved_dir.glob(f"{file_name(prefix)}*.json")) if saved_dir.is_dir() else []:
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                unreadable += 1
+                continue
+            run_id = saved.get("run_id") if isinstance(saved, Mapping) else None
+            if not isinstance(run_id, str) or not isinstance(saved.get("findings"), list):
+                unreadable += 1
+                continue
+            # A copy saved before tokens has none and stays; one with another batch's token does not.
+            if owned(run_id) and saved.get("run_token", batch_state["finding_run_token"]) == batch_state["finding_run_token"]:
+                artifacts[run_id] = (saved, findings_dir / path.name)
+        # Collection is campaign work: it may only use the time the campaign has left.
+        remaining = campaign_deadline - time.monotonic()
+        if remaining <= 0:
+            errors.append("FINDING_COLLECT_BUDGET_EXPIRED")
+        else:
+            try:
+                collected = collect_finding_artifacts(run_prefix=prefix, timeout=min(60.0, remaining),
+                                                      run_token=batch_state["finding_run_token"],
+                                                      include_tokened_flat=include_tokened_flat)
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors.append(str(exc))
+            else:
+                unreadable += int(collected.get("unreadable") or 0)
+                for artifact in collected["artifacts"]:
+                    if artifact.get("run_token") != batch_state["finding_run_token"]:
+                        continue  # another batch's worker (possibly with the same run ID) wrote it
+                    run_id = str(artifact.get("run_id") or "")
+                    path = findings_dir / f"{file_name(run_id)}.json"
+                    try:
+                        _write_json(path, artifact)
+                    except OSError as exc:
+                        errors.append(f"FINDING_WRITE_FAILED: {exc}")
+                        # The report keeps pointing at the copy on disk until a new one is written.
+                        artifacts.setdefault(run_id, (artifact, None))
+                        continue
+                    artifacts[run_id] = (artifact, path)
+        by_type: Counter = Counter()
+        for artifact, _ in artifacts.values():
+            by_type.update(str(finding.get("vuln_type") or "unknown") if isinstance(finding, Mapping) else "unknown"
+                           for finding in artifact.get("findings") or [])
+        record["vulnerability_findings"] = {
+            "status": "failed" if errors or unreadable else "done", "count": sum(by_type.values()),
+            "by_type": dict(sorted(by_type.items())),
+            "artifacts": [str(path) for _, (_, path) in sorted(artifacts.items()) if path is not None],
+            "unreadable": unreadable, **({"error": "; ".join(errors)} if errors else {}),
+        }
 
     if resume and not getattr(args, "keep_runtime_artifacts", True):
         for row in batch_state["candidates"]:
@@ -373,6 +462,8 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 parallel=bool(getattr(args, "parallel", False)),
                 parallel_nodes=getattr(args, "parallel_nodes", 10),
                 parallel_seconds=getattr(args, "parallel_seconds", 240),
+                finding_run_token=batch_state["finding_run_token"],
+                include_tokened_flat=include_tokened_flat,
             )
             candidate_record["state_path"] = str(coordinator.state_path)
             checkpoint()
@@ -466,6 +557,9 @@ def run_online_linked(args: argparse.Namespace) -> int:
         active_entry = None
         if candidate_record not in batch_state["candidates"]:
             batch_state["candidates"].append(candidate_record)
+        # Programmatic callers without the attribute skip it; the CLI defaults to collecting.
+        if getattr(args, "collect_findings", False):
+            collect_candidate_findings(candidate_record)
         # Free the shared tmpfs once a candidate is final. PARTIAL may still resume or own
         # running nodes, and VULN_FOUND keeps its requests for reproduction. A missing
         # attribute (programmatic callers) keeps artifacts; the CLI defaults to deleting.
@@ -517,6 +611,17 @@ def run_online_linked(args: argparse.Namespace) -> int:
             sort_keys=True,
         )
     )
+    findings: Counter = Counter()
+    saved_count = failed_count = missing_count = 0
+    for row in batch_state["candidates"]:
+        record = row.get("vulnerability_findings") or {}
+        missing_count += not record
+        findings.update(record.get("by_type") or {})
+        saved_count += len(record.get("artifacts") or [])
+        failed_count += record.get("status") == "failed"
+    print(f"Online-linked vulnerability findings: {json.dumps(dict(sorted(findings.items())))};"
+          f" {saved_count} artifact(s) saved in {batch_dir / 'findings'};"
+          f" collection failed for {failed_count} candidate(s); not collected for {missing_count} candidate(s)")
     return 0
 
 
@@ -545,6 +650,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
                         help="Parallel phase seconds, counted once every node runs (default 240)")
     parser.add_argument("--keep-runtime-artifacts", action="store_true",
                         help="Keep finished candidates' request/Zend artifacts in the shared tmpfs (default: delete)")
+    parser.set_defaults(collect_findings=True)
     parser.add_argument("--resume", action="store_true", help="Reload this run's checkpoint; retain caps and credits, recheck gates")
     parser.add_argument("--purge-only", action="store_true",
                         help="With --resume: retry pending/failed tmpfs purges (60 s each, outside the campaign budget), then exit")

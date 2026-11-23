@@ -879,6 +879,47 @@ class GeneratedConfigRunnerTests(unittest.TestCase):
             self.assertEqual(result, 2)
 
 
+class FindingArtifactLoaderTests(unittest.TestCase):
+    """The loader reads a worker finding from the web container; a batch token adds one folder level."""
+
+    TOKEN = "0123456789abcdef0123456789abcdef"
+
+    def load(self, name, stdout='{"run_id": "run-v1"}'):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+
+        from hook_energy.seed_generation import generated_config_runner as runner
+        with patch.object(runner.subprocess, "run", run):
+            return runner.load_finding_artifact(name), calls
+
+    def test_flat_and_token_keys_read_one_file_in_the_finding_folder(self):
+        for name in ("run-v1.json", f"{self.TOKEN}/run-v1.json"):
+            with self.subTest(name=name):
+                payload, calls = self.load(name)
+                self.assertEqual(payload, {"run_id": "run-v1"})
+                command, kwargs = calls[0]
+                self.assertEqual(command[-1], f"/shared-tmpfs/fuzzer-findings/{name}")
+                self.assertEqual((kwargs["timeout"], kwargs["encoding"]), (30, "utf-8"))
+
+    def test_unicode_payload_is_decoded_as_utf8(self):
+        payload, calls = self.load(f"{self.TOKEN}/run-v1.json", stdout='{"payload": "<svg onload=é ẁ>"}')
+        self.assertEqual(payload["payload"], "<svg onload=é ẁ>")
+        self.assertEqual(calls[0][1]["encoding"], "utf-8")
+
+    def test_unsafe_keys_are_refused_before_docker_runs(self):
+        bad = ["", "/etc/passwd", "../run-v1.json", f"{self.TOKEN}/../run-v1.json", f"{self.TOKEN}/a/run-v1.json",
+               self.TOKEN + "\\run-v1.json", "not-a-token/run-v1.json", f"{self.TOKEN.upper()}/run-v1.json",
+               f"{self.TOKEN}/run-v1.txt", f"{self.TOKEN}/", "..", f"{self.TOKEN}/.json"]
+        for name in bad:
+            with self.subTest(name=name):
+                from hook_energy.seed_generation import generated_config_runner as runner
+                with patch.object(runner.subprocess, "run", side_effect=AssertionError("docker ran")),                         self.assertRaises(ValueError):
+                    runner.load_finding_artifact(name)
+
+
 class GeneratedConfigPowerShellContractTests(unittest.TestCase):
     def test_wordpress_bootstrap_installs_country_state_city_dependency_before_target(self):
         script_path = FUZZER_DIR.parent / "web" / "applications" / "wordpress" / "init.sh"

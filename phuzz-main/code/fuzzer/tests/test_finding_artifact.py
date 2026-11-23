@@ -52,5 +52,15 @@ class FindingArtifactTests(unittest.TestCase):
         self.assertEqual(payload["findings"][0]["vuln_type"], "XSS")
 
 
+    def test_finding_artifact_carries_the_batch_token_only_when_given(self):
+        """The online-linked batch counts only artifacts with its own token; other runs write none."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tagged, plain = Path(temp_dir) / "tagged.json", Path(temp_dir) / "plain.json"
+            write_finding_artifact(tagged, run_id="run-1", fuzzer_id=1, findings=[], run_token="batch-token-1")
+            write_finding_artifact(plain, run_id="run-1", fuzzer_id=1, findings=[])
+
+            self.assertEqual(json.loads(tagged.read_text(encoding="utf-8"))["run_token"], "batch-token-1")
+            self.assertNotIn("run_token", json.loads(plain.read_text(encoding="utf-8")))
+
 if __name__ == "__main__":
     unittest.main()

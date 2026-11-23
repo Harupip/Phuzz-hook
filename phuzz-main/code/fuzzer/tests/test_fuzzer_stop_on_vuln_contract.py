@@ -34,6 +34,8 @@ class FuzzerStopOnVulnContractTests(unittest.TestCase):
         self.assertIn('f.write(f"Found by {self.fuzzer_id} in {diff}s")', lines)
         self.assertIn("write_finding_artifact(", source)
         self.assertIn("HOOKPHUZZ_FINDING_ARTIFACT", source)
+        # The online-linked batch tells its own workers' artifacts apart by this token.
+        self.assertIn('run_token=os.environ.get("HOOKPHUZZ_FINDING_RUN_TOKEN", "")', source)
         self.assertNotIn("sys.exit(1337) #TODO: comment me out!", lines)
 
     def test_threshold_is_loaded_from_phuzz_env_and_forwarded_to_worker(self):

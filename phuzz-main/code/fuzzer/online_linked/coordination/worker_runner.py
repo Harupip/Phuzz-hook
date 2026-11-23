@@ -436,6 +436,7 @@ class WorkerRunner:
             version, container_name=container_name, runtime_slug=runtime_slug, service=self._host.service,
             priority_seed=priority_seed if grant else None,
             fuzzer_node_id=parallel_node_id(version_name, 1) if getattr(self._host, "parallel", False) else None,
+            finding_run_token=getattr(self._host, "finding_run_token", None),
         )
         try:
             timeout = 30 if deadline is None else min(30, max(0.0, deadline - self._host.clock()))

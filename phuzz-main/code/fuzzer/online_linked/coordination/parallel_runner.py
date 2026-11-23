@@ -176,6 +176,7 @@ class ParallelRunner:
                 {**version, "worker_run_id": node["worker_run_id"], "handoff_key": node["handoff_key"]},
                 container_name=node["container_name"], runtime_slug=runtime_slug, service=host.service,
                 priority_seed=None, fuzzer_node_id=parallel_node_id(version_name, node_index),
+                finding_run_token=getattr(host, "finding_run_token", None),
             )
             error = ""
             try:

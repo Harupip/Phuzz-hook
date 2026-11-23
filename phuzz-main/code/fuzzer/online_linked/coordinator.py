@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core.finding_artifact import FINDING_ARTIFACT_ROOT, finding_artifact_key
 from filesystem_paths import check_directory_io, filesystem_path
 from hook_energy.seed_generation.generated_config_runner import (
     STOP_ON_VULN_EXIT_CODE,
@@ -171,6 +172,8 @@ class OnlineLinkedCoordinator:
         parallel: bool = False,
         parallel_nodes: int = 10,
         parallel_seconds: int = 240,
+        finding_run_token: str | None = None,
+        include_tokened_flat: bool = False,
     ) -> None:
         if type(max_seconds) is not int or type(max_versions) is not int:
             raise ValueError("initial candidate budgets must be positive integers")
@@ -204,6 +207,10 @@ class OnlineLinkedCoordinator:
         self.parallel = bool(parallel)
         self.parallel_nodes = int(parallel_nodes)
         self.parallel_seconds = int(parallel_seconds)
+        # Fixed by the batch checkpoint; every worker writes it into its finding artifact.
+        self.finding_run_token = finding_run_token
+        # Resumed batch whose earlier workers wrote flat files with this token (before token folders).
+        self.include_tokened_flat = bool(include_tokened_flat)
         # Nodes 2..N of the active version while the parallel phase runs (ParallelRunner owns it).
         self._parallel_group: dict[str, Any] | None = None
         self._deadline: float | None = None
@@ -505,14 +512,43 @@ class OnlineLinkedCoordinator:
         run_id = str(run_id or version.get("worker_run_id") or "").strip()
         if not run_id:
             return
-        artifact_name = f"{run_id}.json"
-        artifact_path = f"/shared-tmpfs/fuzzer-findings/{artifact_name}"
-        try:
-            finding = self.load_finding_artifact(artifact_name)
-        except Exception as exc:
-            version["finding_artifact_path"] = artifact_path
-            version["finding_artifact_error"] = str(exc)
+        token = self.finding_run_token
+        keys = [finding_artifact_key(run_id, token)]
+        if token and self.include_tokened_flat:
+            keys.append(finding_artifact_key(run_id))
+        errors: list[str] = []
+        finding: Any = None
+        for artifact_name in keys:
+            try:
+                loaded = self.load_finding_artifact(artifact_name)
+            except Exception as exc:
+                errors.append(str(exc))
+                continue
+            # Another batch may use the same worker ID: only this batch's token and worker count.
+            if token and not (isinstance(loaded, Mapping) and loaded.get("run_token") == token
+                              and loaded.get("run_id") == run_id):
+                errors.append(f"FINDING_ARTIFACT_IDENTITY_MISMATCH: {artifact_name}")
+                continue
+            # Same rule as the collector: an own file whose findings is not a list is broken.
+            if token and not isinstance(loaded.get("findings"), list):
+                errors.append(f"FINDING_ARTIFACT_INVALID: {artifact_name}")
+                continue
+            finding = loaded
+            break
+        else:
+            path, error = f"{FINDING_ARTIFACT_ROOT}/{keys[0]}", "; ".join(errors)
+            if "finding_artifact" in version:
+                # Another worker's verified finding keeps its own path; this read's error is kept apart.
+                version.setdefault("finding_artifact_errors", {})[path] = error
+            else:
+                version["finding_artifact_path"] = path
+                version["finding_artifact_error"] = error
             return
+        if "finding_artifact_error" in version:
+            # An earlier worker's failed read moves apart, so path, payload and error never mix workers.
+            version.setdefault("finding_artifact_errors", {})[version.get("finding_artifact_path")] = (
+                version.pop("finding_artifact_error"))
+        artifact_path = f"{FINDING_ARTIFACT_ROOT}/{artifact_name}"
         version["finding_artifact_path"] = artifact_path
         version["finding_artifact"] = finding
         for worker in reversed(self.state.get("workers", [])):

@@ -3476,6 +3476,24 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertEqual(coordinator.state["parallel_settings"], {"enabled": True, "nodes": 3, "seconds": 5})
             self.assertTrue(any(event["kind"] == "PARALLEL_START" for event in coordinator.state["events"]))
 
+    def test_every_worker_stamps_its_findings_with_the_batch_token(self):
+        """Batches sharing tmpfs (even with one --legacy-run-id) tell their findings apart only by this token."""
+        token = "0123456789abcdef0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            log: list[str] = []
+            coordinator = self.make_coordinator(Path(tmp), log, discovers_parameter=False, parallel=True,
+                                                finding_run_token=token)
+            starts = self._parallel_docker(coordinator, log)
+            self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
+            self.assertEqual(len(starts), 3)
+            # Node 1 (worker runner) and nodes 2..3 (parallel runner) share worker_start_command:
+            # each writes into the batch's own token folder.
+            envs = [self._command_env(command) for _, command in starts]
+            self.assertEqual([env.get("HOOKPHUZZ_FINDING_RUN_TOKEN") for env in envs], [token] * 3)
+            self.assertEqual([env["HOOKPHUZZ_FINDING_ARTIFACT"] for env in envs],
+                             [f"/shared-tmpfs/fuzzer-findings/{token}/{run_id}.json"
+                              for run_id in ("run-v0", "run-v0-n2", "run-v0-n3")])
+
     def test_parallel_clock_starts_when_all_nodes_running(self):
         """Slow container start-up must not eat into the parallel fuzzing time."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -4679,6 +4697,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         parallel: bool = False,
         parallel_nodes: int = 3,
         parallel_seconds: int = 5,
+        finding_run_token: str | None = None,
     ) -> OnlineLinkedCoordinator:
         item = seed_item()
         control_root = root / "handoff-control"
@@ -4950,6 +4969,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             parallel=parallel,
             parallel_nodes=parallel_nodes,
             parallel_seconds=parallel_seconds,
+            finding_run_token=finding_run_token,
         )
 
         def light_sender(container_name, **kwargs):

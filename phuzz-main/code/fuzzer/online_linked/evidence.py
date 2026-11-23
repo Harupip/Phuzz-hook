@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from core.finding_artifact import FINDING_ARTIFACT_ROOT, is_finding_run_token
+
 
 class RuntimeBatchTimeout(RuntimeError):
     """The bounded transport did not complete before its timeout."""
@@ -230,6 +232,109 @@ def purge_runtime_artifacts(
     if not isinstance(stats, Mapping):
         raise RuntimeError("RUNTIME_PURGE_INVALID_OUTPUT")
     return dict(stats)
+
+
+FINDING_COLLECT_SCRIPT = r"""
+$prefix = (string) ($argv[1] ?? '');
+$dir = (string) ($argv[2] ?? '');
+// With a batch token: read <dir>/<token>/ and only files carrying that token; optionally also flat
+// files of the same token written before token folders existed.
+$token = (string) ($argv[3] ?? '');
+$withFlat = ($argv[4] ?? '0') === '1';
+$out = ['scanned' => 0, 'unreadable' => 0];
+// One candidate: its run ID itself or a worker run ID after a "-" boundary (v1, v1-n9, ...).
+$owned = function (string $value) use ($prefix): bool {
+    return $value === $prefix || strncmp($value, $prefix . '-', strlen($prefix) + 1) === 0;
+};
+// run ID => original text of each valid artifact of this candidate (with findings or not).
+$scan = function (string $folder, bool $countUnreadable) use ($owned, $token, &$out): array {
+    $found = [];
+    foreach (glob($folder . '/*.json') ?: [] as $path) {
+        if (!is_file($path) || !$owned(basename($path, '.json'))) {
+            continue;
+        }
+        if ($countUnreadable) {
+            $out['scanned']++;
+        }
+        // Decode only to validate. The original text is passed on untouched: re-encoding turns
+        // {} into [] and loses large integers (18446744073709551615 -> 1.8446744073709552e+19).
+        $raw = (string) @file_get_contents($path);
+        $payload = json_decode($raw);
+        // The file's own run ID decides ownership, never its name alone.
+        if (!is_object($payload) || !is_array($payload->findings ?? null) || !is_string($payload->run_id ?? null)) {
+            if ($countUnreadable) {
+                $out['unreadable']++;
+            }
+            continue;
+        }
+        if (($token !== '' && ($payload->run_token ?? null) !== $token) || !$owned($payload->run_id)) {
+            continue;
+        }
+        $found[$payload->run_id] = ['raw' => trim($raw), 'findings' => (bool) $payload->findings];
+    }
+    return $found;
+};
+$found = [];
+if ($prefix !== '' && $dir !== '') {
+    $found = $scan($token === '' ? $dir : $dir . '/' . $token, true);
+    if ($token !== '' && $withFlat) {
+        // Flat files may be any batch's: broken ones are not this candidate's problem, and a valid
+        // token-folder copy of a worker always wins over its flat copy.
+        $found += $scan($dir, false);
+    }
+}
+$raws = [];
+foreach ($found as $artifact) {
+    if ($artifact['findings']) {
+        $raws[] = $artifact['raw'];
+    }
+}
+echo '{"artifacts":[' . implode(',', $raws) . '],"scanned":' . $out['scanned'] . ',"unreadable":' . $out['unreadable'] . '}';
+"""
+
+
+def collect_finding_artifacts(
+    *,
+    run_prefix: str,
+    timeout: float,
+    run_command: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    run_token: str | None = None,
+    include_tokened_flat: bool = False,
+) -> dict[str, Any]:
+    """Read one candidate's worker finding artifacts from the shared tmpfs.
+
+    With run_token only that batch's folder and token count; include_tokened_flat also accepts flat
+    files with the same token (workers of a checkpoint from before token folders).
+    """
+    if not run_prefix:
+        raise ValueError("FINDING_COLLECT_SCOPE_MISSING")
+    if run_token is not None and not is_finding_run_token(run_token):
+        raise ValueError("FINDING_RUN_TOKEN_INVALID")
+    if include_tokened_flat and run_token is None:
+        raise ValueError("FINDING_COLLECT_FLAT_NEEDS_TOKEN")
+    command = [
+        "docker", "compose", "exec", "-T", "web", "php",
+        "-d", "display_errors=0", "-d", "log_errors=1", "-r",
+        FINDING_COLLECT_SCRIPT, "--", str(run_prefix), FINDING_ARTIFACT_ROOT,
+    ]
+    if run_token is not None:
+        command += [run_token, "1" if include_tokened_flat else "0"]
+    try:
+        # PHP prints UTF-8; the host default (cp1252 on Windows) would corrupt or reject payloads.
+        result = run_command(command, timeout=float(timeout), check=False, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"FINDING_COLLECT_FAILED: {exc}") from exc
+    if int(getattr(result, "returncode", 1)) != 0:
+        detail = str(getattr(result, "stderr", "") or "").strip()
+        raise RuntimeError(f"FINDING_COLLECT_FAILED: {detail or 'docker command failed'}")
+    try:
+        collected = json.loads(getattr(result, "stdout", "") or "")
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("FINDING_COLLECT_INVALID_OUTPUT") from exc
+    if not isinstance(collected, Mapping) or not isinstance(collected.get("artifacts"), list):
+        raise RuntimeError("FINDING_COLLECT_INVALID_OUTPUT")
+    return dict(collected)
 
 
 def read_runtime_batch(
