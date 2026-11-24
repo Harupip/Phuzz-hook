@@ -130,6 +130,7 @@ class EvidenceRunner:
         stats["worker_run_id"] = str(version.get("worker_run_id") or "")
         stats["remaining_budget"] = max(0.0, remaining)
         stats["last_attempt_complete"] = True
+        stats["uncorrelated_pairs"] = 0
         self._host.state["evidence_scan"] = stats
         if int(stats.get("missing_zend") or 0) > 0:
             self._host._record_event({
@@ -159,6 +160,7 @@ class EvidenceRunner:
                 continue
             runtime_evidence = correlate_runtime_pair(version, pair, plugin_slug=self._host.plugin_slug)
             if runtime_evidence is None:
+                stats["uncorrelated_pairs"] += 1
                 continue
             runtime_evidence["evidence_origin"] = "worker_poll"
             request_name = runtime_evidence["request_name"]

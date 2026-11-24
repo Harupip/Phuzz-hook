@@ -432,6 +432,8 @@ class OnlineLinkedCoordinator:
                     deadline = self._deadline or deadline
                     if self.state["terminal_status"] in {"PARTIAL", "NOT_VERIFIED", "VULN_FOUND"} or not self._active_container:
                         break
+                    if self._finish_empty_fuzz_candidate():
+                        break
                     worker_exit_code = self._worker_exit_code(timeout=min(30.0, max(0.0, deadline - self.clock())))
                     if worker_exit_code is not None:
                         self._handle_worker_exit(worker_exit_code)
@@ -445,6 +447,10 @@ class OnlineLinkedCoordinator:
                         self.sleeper(min(0.5, remaining))
                 # Opt-in: the quiet window ended, so fuzz this config with N nodes instead of stopping.
                 active = self._version(self._active_version)
+                if active is not None and not self._active_config_has_fuzz_fields():
+                    if self.state["terminal_status"] is None or self.state["terminal_reason"] == "BUDGET_EXPIRED":
+                        self.state.update(terminal_status="PARTIAL", terminal_reason="EMPTY_FUZZ_EVIDENCE_INCOMPLETE")
+                    break
                 if active is None or not self._parallel.can_start() or not self._parallel.start(active):
                     break
                 deadline = self._candidate_deadline()
@@ -573,6 +579,56 @@ class OnlineLinkedCoordinator:
             if self.campaign_deadline is not None:
                 self._deadline = min(self._deadline, self.campaign_deadline)
         return self._deadline
+
+    def _active_config_has_fuzz_fields(self) -> bool:
+        version = self._version(self._active_version)
+        if version is None:
+            return True
+        config = json.loads(filesystem_path(version["config_path"]).read_text(encoding="utf-8-sig"))
+        return any(config.get(section, {}).get("fuzz")
+                   for section in ("query_params", "body_params", "headers", "cookies"))
+
+    def _finish_empty_fuzz_candidate(self) -> bool:
+        if self.state["terminal_status"] is not None or self._active_config_has_fuzz_fields():
+            return False
+        if self.state.get("pending_probe_queue") or self.state.get("pending_runtime_candidates"):
+            return False
+        version = self._version(self._active_version)
+        # A matching pause ACK guarantees there is no request in flight.
+        if not self._pause_parent(version, self._candidate_deadline()):
+            return False
+        try:
+            if int(version.get("pause_ack", {}).get("round_id", 0)) < 1:
+                return False  # The worker has not finished its initial request batch yet.
+            for evidence in self.read_new_runtime_evidence(deadline=self._candidate_deadline()):
+                self.advance_online_version(evidence, deadline=self._candidate_deadline())
+            self._drain_pending_probes()
+            if (self.state["terminal_status"] is not None or self._active_version != version["version"]
+                    or not self._active_container or self._active_config_has_fuzz_fields()
+                    or self.state.get("pending_probe_queue") or self.state.get("pending_runtime_candidates")):
+                return False
+            if any(attempt.get("status") != "accepted" and not (
+                    attempt.get("status") == "failed" and attempt.get("reason") == "PROBE_NO_CORRELATED_READ")
+                   for attempt in self.state.get("probe_attempts", [])):
+                return False
+            if any(event.get("kind") == "PARAMETER_DISCOVERY" and event.get("status") == "REJECTED"
+                   and event.get("version") == version["version"] for event in self.state["events"]):
+                return False
+            scan = self.state.get("evidence_scan", {})
+            if (not scan.get("last_attempt_complete") or scan.get("version") != version["version"]
+                    or scan.get("worker_run_id") != version["worker_run_id"]
+                    or not scan.get("paired_count")
+                    or any(scan.get(key, 0) for key in
+                           ("missing_zend", "invalid_payloads", "temp_files", "uncorrelated_pairs"))):
+                return False
+            self._stop_active_worker("NO_FUZZABLE_INPUTS")
+            if self._active_container or self.state["terminal_status"] is not None:
+                return False
+            self.state.update(terminal_status="BOUNDED_ONLINE_COMPLETE", terminal_reason="NO_FUZZABLE_INPUTS")
+            self._write_state()
+            return True
+        finally:
+            self._resume_parent()
 
     def _extend_progress_budget(self, kind: str, key: str) -> float:
         """Credit semantic progress once; retries cannot buy more time."""

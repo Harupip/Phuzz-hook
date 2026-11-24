@@ -94,6 +94,100 @@ def worker_env(worker: Mapping[str, Any]) -> dict[str, str]:
 
 
 class OnlineLinkedCoordinatorTests(unittest.TestCase):
+    def make_empty_fuzz_coordinator(self, root, log, **kwargs):
+        c = self.make_coordinator(root, log, max_seconds=90, **kwargs)
+        build = c.build_config_fn
+
+        def empty_config(*args, **kwargs):
+            slug, config = build(*args, **kwargs)
+            config['body_params']['fuzz'] = []
+            config['config_type'] = 'replay_only'
+            return slug, config
+
+        c.build_config_fn = empty_config
+        return c
+
+    def test_empty_fuzz_finishes_after_drain_without_parallel_start(self):
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel), tempfile.TemporaryDirectory() as tmp:
+                log = []
+                c = self.make_empty_fuzz_coordinator(Path(tmp), log, discovers_parameter=False,
+                                                     parallel=parallel)
+                c.state['probe_attempts'] = [{'status': 'failed', 'reason': 'PROBE_NO_CORRELATED_READ'}]
+                self.assertEqual(c.run(), 0)
+                self.assertEqual(c.state['terminal_reason'], 'NO_FUZZABLE_INPUTS')
+                self.assertLess(c.clock(), 90)
+                self.assertIn('pause_ack', log)
+                self.assertIn('worker_stop', log)
+                self.assertFalse(any(e['kind'] == 'PARALLEL_START' for e in c.state['events']))
+                self.assertIsNone(c._pause)
+
+    def test_empty_fuzz_waits_for_late_zend_and_initial_requests(self):
+        for parallel in (False, True):
+            for waiting in ('zend', 'initial_requests'):
+                with self.subTest(parallel=parallel, waiting=waiting), tempfile.TemporaryDirectory() as tmp:
+                    c = self.make_empty_fuzz_coordinator(
+                        Path(tmp), [], discovers_parameter=False, parallel=parallel,
+                        pause_ack=lambda request: {**request, 'round_id': int(c.clock() >= 20),
+                                                   'allocated_energy': 1, 'attempts_used': 0})
+                    reader = c.runtime_batch_reader
+
+                    def delayed_reader(**kwargs):
+                        batch = reader(**kwargs)
+                        if waiting == 'zend' and c.clock() < 20:
+                            batch['pairs'] = []
+                            batch['stats']['missing_zend'] = 1
+                        return batch
+
+                    c.runtime_batch_reader = delayed_reader
+                    self.assertEqual(c.run(), 0)
+                    self.assertEqual(c.state['terminal_reason'], 'NO_FUZZABLE_INPUTS')
+                    self.assertGreaterEqual(c.clock(), 20)
+                    self.assertLess(c.clock(), 90)
+                    self.assertEqual(c._deadline, 90)
+                    self.assertIsNone(c._pause)
+
+    def test_empty_fuzz_incomplete_evidence_keeps_window_and_blocks_parallel(self):
+        for parallel in (False, True):
+            for issue in ('missing_zend', 'invalid_payloads', 'temp_files', 'uncorrelated',
+                          'pending_probe', 'pending_runtime', 'probe_timeout', 'convergence'):
+                with self.subTest(parallel=parallel, issue=issue), tempfile.TemporaryDirectory() as tmp:
+                    c = self.make_empty_fuzz_coordinator(Path(tmp), [], discovers_parameter=False,
+                                                         parallel=parallel, convergence_error=issue == 'convergence')
+                    reader = c.runtime_batch_reader
+
+                    def incomplete_reader(**kwargs):
+                        batch = reader(**kwargs)
+                        if issue == 'probe_timeout':
+                            c.state['probe_attempts'] = [{'status': 'failed', 'reason': 'PROBE_REPLAY_FAILED'}]
+                        elif issue in ('pending_probe', 'pending_runtime'):
+                            key = 'pending_probe_queue' if issue == 'pending_probe' else 'pending_runtime_candidates'
+                            c.state[key] = [{'candidate': {'name': 'waiting'}}]
+                        elif issue == 'uncorrelated':
+                            batch['pairs'][0]['request']['request_id'] = 'wrong-id'
+                        else:
+                            batch['stats'][issue] = 1
+                        return batch
+
+                    c.runtime_batch_reader = incomplete_reader
+                    with patch.object(c, '_drain_pending_probes'):
+                        self.assertEqual(c.run(), 0)
+                    self.assertEqual(c.clock(), 90)
+                    self.assertEqual(c.state['terminal_status'], 'PARTIAL')
+                    self.assertNotEqual(c.state['terminal_reason'], 'NO_FUZZABLE_INPUTS')
+                    self.assertFalse(any(e['kind'] == 'PARALLEL_START' for e in c.state['events']))
+
+    def test_empty_v0_with_fuzzable_child_continues_fuzzing(self):
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel), tempfile.TemporaryDirectory() as tmp:
+                c = self.make_empty_fuzz_coordinator(Path(tmp), [], parallel=parallel)
+                c.run()
+                self.assertGreater(len(c.state['versions']), 1)
+                self.assertTrue(c._active_config_has_fuzz_fields())
+                self.assertNotEqual(c.state['terminal_reason'], 'NO_FUZZABLE_INPUTS')
+                self.assertGreaterEqual(c.clock(), 90)
+                self.assertEqual(any(e['kind'] == 'PARALLEL_START' for e in c.state['events']), parallel)
+
     def test_verified_probe_renews_before_checkpoint_and_large_guard_queue_reaches_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
             c, parent, evidence, convergence = self.make_probe_context(Path(tmp), [], names=('a',))
