@@ -29,6 +29,8 @@ ZEND_ARTIFACTS_DIR = "/shared/opcode-events"
 STOP_ON_VULN_EXIT_CODE = 1337 % 256
 ARTIFACT_READ_ATTEMPTS = 3
 ARTIFACT_RETRY_DELAY_SECONDS = 0.05
+# Gate replay early stop: how long to let a replay process report an exit before removal.
+REQUEST_COMPLETED_EXIT_GRACE_SECONDS = 0.5
 METHOD_PROVENANCE_FIELDS = (
     "resolved_method",
     "candidate_methods",
@@ -172,6 +174,16 @@ def _artifact_matches_run(payload: Any, run_id: str) -> bool:
         isinstance(payload, Mapping)
         and str(payload.get("legacy_run_id") or payload.get("run_id") or "").strip() == run_id
     )
+
+
+def _artifact_owned_by_run(payload: Any, run_id: str) -> bool:
+    """Stricter than _artifact_matches_run: a run id is required and every id key present,
+    even an empty one, must agree."""
+    if not run_id or not isinstance(payload, Mapping):
+        return False
+    ids = [str(payload[field] if payload[field] is not None else "").strip()
+           for field in ("legacy_run_id", "run_id") if field in payload]
+    return bool(ids) and all(value == run_id for value in ids)
 
 
 def read_correlated_artifact_pair(
@@ -348,6 +360,7 @@ def run_generated_configs(
     process_factory: ProcessFactory = subprocess.Popen,
     list_zend_artifacts: ArtifactLister = list_zend_artifacts,
     poll_interval_seconds: float = 0.1,
+    stop_on_error_response: bool = False,
 ) -> dict[str, Any]:
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive")
@@ -401,25 +414,25 @@ def run_generated_configs(
                     load_artifact=load_artifact,
                     list_zend_artifacts=list_zend_artifacts,
                     poll_interval_seconds=poll_interval_seconds,
+                    stop_on_error_response=stop_on_error_response,
                 )
             else:
-                result = run_command(
-                    command,
-                    timeout=timeout_seconds,
-                    check=False,
-                )
-                exit_code = result.returncode
-                process_status = _process_status(result.returncode)
-        except subprocess.TimeoutExpired:
-            run_command(
-                ["docker", "rm", "-f", container_name],
-                timeout=30,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            process_status = "window_elapsed"
-            exit_code = None
+                # Only this blocking run's timeout is the replay budget; _run_until_callback
+                # enforces its own, so a TimeoutExpired from it is artifact I/O (runner error).
+                try:
+                    result = run_command(
+                        command,
+                        timeout=timeout_seconds,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    if not _remove_container(container_name, run_command):
+                        raise _cleanup_failed(container_name)
+                    process_status = "window_elapsed"
+                    exit_code = None
+                else:
+                    exit_code = result.returncode
+                    process_status = _process_status(result.returncode)
         except Exception as exc:
             runs.append(_runner_error_row(config, container_name, started_at, str(exc)))
             continue
@@ -678,6 +691,7 @@ def _run_until_callback(
     load_artifact: ArtifactLoader,
     list_zend_artifacts: ArtifactLister,
     poll_interval_seconds: float,
+    stop_on_error_response: bool = False,
 ) -> tuple[str, int | None, str | None]:
     process = process_factory(command)
     deadline = time.monotonic() + timeout_seconds
@@ -695,10 +709,26 @@ def _run_until_callback(
                     name,
                     payload,
                     list_zend_artifacts,
+                    stop_on_error_response=(
+                        stop_on_error_response and _artifact_owned_by_run(payload, legacy_run_id)
+                    ),
                 )
                 if stop_reason is None:
                     continue
-                _terminate_process(process, container_name, run_command)
+                if stop_on_error_response and stop_reason == "request_completed":
+                    # A finished response must not hide a replay process that exits: PHP can
+                    # write the artifact before the fuzzer finishes handling the response.
+                    returncode = process.poll()
+                    grace = min(REQUEST_COMPLETED_EXIT_GRACE_SECONDS, deadline - time.monotonic())
+                    if returncode is None and grace > 0:
+                        try:
+                            returncode = process.wait(timeout=grace)
+                        except subprocess.TimeoutExpired:
+                            returncode = None
+                    if returncode is not None:
+                        return _process_status(returncode), returncode, None
+                if not _terminate_process(process, container_name, run_command):
+                    raise _cleanup_failed(container_name)
                 if stop_reason == "callback_reached":
                     return "stopped_on_callback", None, stop_reason
                 return "stopped_on_request", None, stop_reason
@@ -709,12 +739,16 @@ def _run_until_callback(
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _terminate_process(process, container_name, run_command)
+                if not _terminate_process(process, container_name, run_command):
+                    raise _cleanup_failed(container_name)
                 return "window_elapsed", None, "timeout"
             if poll_interval_seconds:
                 time.sleep(min(poll_interval_seconds, remaining))
-    except Exception:
-        _terminate_process(process, container_name, run_command)
+    except ContainerCleanupError:
+        raise  # cleanup was already attempted; do not run it twice
+    except Exception as exc:
+        if not _terminate_process(process, container_name, run_command):
+            raise ContainerCleanupError(f"{_cleanup_failed(container_name)} (after: {exc})") from exc
         raise
 
 
@@ -723,11 +757,17 @@ def _stop_reason_for_request_artifact(
     name: str,
     payload: Any,
     list_zend_artifacts: ArtifactLister,
+    *,
+    stop_on_error_response: bool = False,
 ) -> str | None:
     if not _request_artifact_is_ready(payload):
         return None
     if not _callback_artifact_is_ready(candidate, payload):
-        return "request_completed" if int(payload["response"]["status_code"]) == 200 else None
+        # Gate replays send one request without following redirects, so any finished
+        # response is final there; other configs may still send the request that hits.
+        if stop_on_error_response or int(payload["response"]["status_code"]) == 200:
+            return "request_completed"
+        return None
     return "callback_reached" if _zend_artifact_matches_request(name, list_zend_artifacts) else None
 
 
@@ -739,19 +779,70 @@ def _zend_artifact_matches_request(name: str, list_zend_artifacts: ArtifactListe
     return Path(name).stem in {Path(item).stem for item in zend_names}
 
 
-def _terminate_process(process: Any, container_name: str, run_command: CommandRunner) -> None:
-    run_command(
-        ["docker", "rm", "-f", container_name],
-        timeout=30,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+class ContainerCleanupError(RuntimeError):
+    """The replay container may still be running after a stop."""
+
+
+def _cleanup_failed(container_name: str) -> ContainerCleanupError:
+    return ContainerCleanupError(f"CONTAINER_CLEANUP_FAILED: {container_name}")
+
+
+def _absence_messages(container_name: str) -> set[str]:
+    return {
+        f"Error: No such container: {container_name}",
+        f"Error response from daemon: No such container: {container_name}",
+    }
+
+
+def _remove_container(container_name: str, run_command: CommandRunner) -> bool:
+    """True once the container is confirmed gone: removed now, or Docker names it as absent.
+
+    Same rule as online_linked.coordination.worker.remove_container: only an exact
+    "No such container: <this name>" proves absence; any other answer is unconfirmed.
+    """
+    removed = _docker_rm(container_name, run_command)
+    if removed is None:
+        return False
+    if removed.returncode == 0 or str(removed.stderr or "").strip() in _absence_messages(container_name):
+        return True
+    return _container_absent(container_name, run_command)
+
+
+def _docker_rm(container_name: str, run_command: CommandRunner) -> Any:
+    """Result of `docker rm -f`, or None when the command itself failed to run."""
+    try:
+        return run_command(
+            ["docker", "rm", "-f", container_name], timeout=30, check=False, capture_output=True, text=True,
+        )
+    except Exception:
+        return None
+
+
+def _container_absent(container_name: str, run_command: CommandRunner) -> bool:
+    absent = _absence_messages(container_name)
+    try:
+        inspected = run_command(
+            ["docker", "container", "inspect", "--format", "{{.State.Status}}", container_name],
+            timeout=30, check=False, capture_output=True, text=True,
+        )
+    except Exception:
+        return False
+    return inspected.returncode != 0 and str(inspected.stderr or "").strip() in absent
+
+
+def _terminate_process(process: Any, container_name: str, run_command: CommandRunner) -> bool:
+    removed = _docker_rm(container_name, run_command)
     try:
         process.wait(timeout=30)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=30)
+    if removed is not None and removed.returncode == 0:
+        return True
+    # Absence seen while the CLI still runs can be stale: compose may create the container
+    # after `rm`, and Docker may still be `removing` it. Once the CLI has exited nothing new
+    # can appear, so remove again: a late container is cleaned up, absence now counts.
+    return _remove_container(container_name, run_command)
 
 
 def _callback_artifact_is_ready(candidate: Mapping[str, str], payload: Any) -> bool:

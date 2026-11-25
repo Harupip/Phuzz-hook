@@ -137,7 +137,8 @@ class GateRunner:
                 legacy_run_id=version["worker_run_id"], run_command=self._host.run_command,
                 list_artifacts=self._host.list_artifacts, load_artifact=self._host.load_artifact,
                 list_zend_artifacts=self._host.list_zend_artifacts, poll_interval_seconds=0, fuzzer_node_id=100,
-                stop_on_callback=True,
+                # replay_only: one request, redirects not followed, so a finished error response is final.
+                stop_on_callback=True, stop_on_error_response=True,
             )
             readiness["runner"] = report
             rows = report.get("runs", [])

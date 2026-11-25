@@ -12,7 +12,9 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
+import hook_energy.seed_generation.generated_config_runner as generated_config_runner_module
 from hook_energy.seed_generation.generated_config_runner import (
+    STOP_ON_VULN_EXIT_CODE,
     classify_expected_auth_skips,
     format_recursive_summary,
     load_generated_configs,
@@ -56,6 +58,51 @@ class FakeProcess:
         return self.returncode
 
 
+class CleanupRunner(FakeRunner):
+    """Docker answers for `rm -f` and `inspect`; a value that is an exception is raised."""
+
+    def __init__(self, results=(), *, rm=(0, ""), inspect=(0, "")):
+        super().__init__(list(results))
+        self.rm, self.inspect = rm, inspect
+
+    def __call__(self, command, **kwargs):
+        if command[:3] in (["docker", "rm", "-f"], ["docker", "container", "inspect"]):
+            self.commands.append(list(command))
+            answer = self.rm if command[1] == "rm" else self.inspect
+            if isinstance(answer, list):  # successive answers; the last one repeats
+                answer = answer.pop(0) if len(answer) > 1 else answer[0]
+            if callable(answer):  # answer depends on state at call time, e.g. whether the CLI exited
+                answer = answer()
+            if isinstance(answer, BaseException):
+                raise answer
+            # "{name}" in a stderr answer stands for the container the runner asked about.
+            return subprocess.CompletedProcess(command, answer[0], "", answer[1].format(name=command[-1]))
+        return super().__call__(command, **kwargs)
+
+
+class StillRunningProcess(FakeProcess):
+    """Keeps running until removed: a short wait times out the way Popen.wait does."""
+
+    def wait(self, timeout=None):
+        if timeout is not None and timeout < 30:
+            self.wait_calls.append(timeout)
+            raise subprocess.TimeoutExpired("docker", timeout)
+        return super().wait(timeout)
+
+
+class ExitsDuringGraceProcess(FakeProcess):
+    """Still running at poll(), exits with `code` while the runner waits for it."""
+
+    def __init__(self, code):
+        super().__init__()
+        self.code = code
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        self.returncode = self.code
+        return self.code
+
+
 def completed(returncode):
     return subprocess.CompletedProcess(["docker"], returncode, "", "")
 
@@ -82,16 +129,316 @@ class FakeArtifacts:
 
 
 class GeneratedConfigRunnerTests(unittest.TestCase):
-    def test_error_response_without_target_callback_keeps_waiting(self):
-        for status_code in (200, 400, 403):
-            with self.subTest(status_code=status_code):
-                payload = {
-                    "response": {"status_code": status_code},
-                    "hook_coverage": {"registered_callbacks": {"cb-one": {"callback_id": "cb-one"}}},
-                }
-                self.assertEqual(_stop_reason_for_request_artifact(
-                    generated_config(), "request-one.json", payload, lambda: {"request-one.json"},
-                ), "request_completed" if status_code == 200 else None)
+    def test_completed_response_without_target_callback_stops_only_when_enabled(self):
+        """The gate replays a replay_only config: one request, redirects not followed
+        (fuzzer.py sends allow_redirects=False), so a finished 3xx/4xx/5xx without the
+        callback is final and waiting 30s adds nothing. The CLI may run configs that
+        send several requests, so by default only HTTP 200 may stop the wait."""
+        for status_code in (200, 302, 400, 403, 500):
+            for enabled in (True, False):
+                with self.subTest(status_code=status_code, enabled=enabled):
+                    payload = {
+                        "response": {"status_code": status_code},
+                        "hook_coverage": {"registered_callbacks": {"cb-one": {"callback_id": "cb-one"}}},
+                    }
+                    kwargs = {"stop_on_error_response": True} if enabled else {}
+                    self.assertEqual(_stop_reason_for_request_artifact(
+                        generated_config(), "request-one.json", payload, lambda: {"request-one.json"}, **kwargs,
+                    ), "request_completed" if enabled or status_code == 200 else None)
+
+    def test_artifact_owned_by_run_requires_every_present_id_to_match(self):
+        """Early stop on an error response needs proof the artifact is this run's:
+        an empty run id accepts any artifact, and a run_id that disagrees with
+        legacy_run_id is the conflict the runner reports as artifact_mismatch."""
+        from hook_energy.seed_generation.generated_config_runner import _artifact_owned_by_run
+
+        cases = (
+            ({"legacy_run_id": "r"}, "r", True),
+            ({"run_id": "r"}, "r", True),
+            ({"legacy_run_id": "r", "run_id": "r"}, "r", True),
+            ({"legacy_run_id": " r ", "run_id": "r"}, "r", True),
+            ({"legacy_run_id": "r", "run_id": "other"}, "r", False),
+            # A present key must match even when empty: a blank id proves nothing.
+            ({"legacy_run_id": "r", "run_id": ""}, "r", False),
+            ({"legacy_run_id": "r", "run_id": None}, "r", False),
+            ({"legacy_run_id": "", "run_id": "r"}, "r", False),
+            ({"legacy_run_id": "other"}, "r", False),
+            ({}, "r", False),
+            ({"legacy_run_id": "r"}, "", False),
+            ("not-a-mapping", "r", False),
+        )
+        for payload, run_id, expected in cases:
+            with self.subTest(payload=payload, run_id=run_id):
+                self.assertIs(_artifact_owned_by_run(payload, run_id), expected)
+
+    def _run_single_artifact(self, payload, *, run_id, process=None, timeout_seconds=0.001, on_artifact=None,
+                             runner=None, **kwargs):
+        process = process or StillRunningProcess()
+        runner = runner or FakeRunner([])
+        request_names = [set(), {"request-one.json"}]
+
+        def list_requests():
+            if not request_names:
+                return {"request-one.json"}
+            names = request_names.pop(0)
+            if names and on_artifact is not None:
+                on_artifact()  # the moment the runner first sees the artifact
+            return names
+
+        report = run_generated_configs(
+            [generated_config()], timeout_seconds=timeout_seconds, legacy_run_id=run_id, stop_on_callback=True,
+            process_factory=lambda *args, **kw: process, list_artifacts=list_requests,
+            load_artifact=lambda name: payload, list_zend_artifacts=lambda: set(),
+            poll_interval_seconds=0, run_command=runner, **kwargs,
+        )
+        return report["runs"][0], runner
+
+    @staticmethod
+    def _error_payload(status_code=400, **ids):
+        # Shape of the astra-sites gate replays: callback neither registered nor executed.
+        return {**ids, "response": {"status_code": status_code},
+                "hook_coverage": {"registered_callbacks": {}, "executed_callbacks": {}, "blindspot_callbacks": {}}}
+
+    def test_stop_on_error_response_stops_after_completed_400_without_expected_callback(self):
+        row, _ = self._run_single_artifact(
+            self._error_payload(legacy_run_id="current-run", run_id="current-run"),
+            run_id="current-run", stop_on_error_response=True,
+        )
+        self.assertEqual(row["process_status"], "stopped_on_request")
+        self.assertEqual(row["stop_reason"], "request_completed")
+        self.assertEqual(row["validation_status"], "not_observed")
+        self.assertFalse(row["callback_reached"])
+        self.assertEqual(row["requests_created"], 1)
+
+    def test_completed_response_keeps_process_exit_verdict(self):
+        """A finished response must not hide a replay process that already exited:
+        the gate reads `failed` as V0_REPLAY_PROCESS_FAILED, not a plugin result."""
+        for status_code, code, expected in (
+            (400, 1, "failed"), (400, STOP_ON_VULN_EXIT_CODE, "vuln_found"), (400, 0, "exited"),
+            (200, 1, "failed"), (200, 0, "exited"),
+        ):
+            with self.subTest(status_code=status_code, code=code):
+                process = FakeProcess()
+                process.returncode = code
+                row, runner = self._run_single_artifact(
+                    self._error_payload(status_code, legacy_run_id="current-run", run_id="current-run"),
+                    run_id="current-run", process=process, stop_on_error_response=True,
+                    finding_artifact_loader=lambda name: {},
+                )
+                self.assertEqual(row["process_status"], expected)
+                self.assertEqual(row["exit_code"], code)
+                self.assertIsNone(row["stop_reason"])
+                self.assertFalse(any(command[:3] == ["docker", "rm", "-f"] for command in runner.commands))
+                if expected == "vuln_found":
+                    # The finding is only read for vuln_found, so the early stop must not skip it.
+                    self.assertEqual(row["finding_artifact"], {})
+
+    def test_exit_grace_wait_never_exceeds_replay_deadline(self):
+        """The grace wait is part of the replay budget, so the gate's own timeout
+        still bounds the replay: full 0.5 s with room, capped to what is left,
+        skipped once the deadline has passed. A fake clock pins each case."""
+        for case, elapsed_at_artifact, expected_waits in (
+            ("full grace", 0.0, [0.5]),
+            ("capped by deadline", 4.8, [0.2]),
+            ("deadline passed", 6.0, []),
+        ):
+            with self.subTest(case=case):
+                clock = {"now": 100.0}
+                process = StillRunningProcess()
+
+                def reach_artifact(elapsed=elapsed_at_artifact):
+                    clock["now"] = 100.0 + elapsed
+
+                with patch.object(generated_config_runner_module.time, "monotonic", lambda: clock["now"]):
+                    row, _ = self._run_single_artifact(
+                        self._error_payload(legacy_run_id="current-run", run_id="current-run"),
+                        run_id="current-run", process=process, stop_on_error_response=True,
+                        timeout_seconds=5, on_artifact=reach_artifact,
+                    )
+                self.assertEqual(row["process_status"], "stopped_on_request")
+                grace_waits = [timeout for timeout in process.wait_calls if timeout is not None and timeout < 30]
+                self.assertEqual(len(grace_waits), len(expected_waits), grace_waits)
+                for actual, expected in zip(grace_waits, expected_waits):
+                    self.assertAlmostEqual(actual, expected, places=6)
+
+    def test_stop_reports_runner_error_when_container_cleanup_fails(self):
+        """A stop is only a stop once the container is gone. If `docker rm -f` fails
+        and the container may still run, the replay keeps hitting WordPress, so the
+        row must read as an infrastructure failure (gate: V0_REPLAY_PROCESS_FAILED)."""
+        daemon_down = (1, "error during connect: dockerDesktopLinuxEngine")
+        for stop, cleanup in (
+            ("request_completed", {"rm": (1, "cannot remove container"), "inspect": (0, "")}),
+            ("request_completed", {"rm": (1, "cannot remove container"), "inspect": daemon_down}),
+            ("request_completed", {"rm": subprocess.TimeoutExpired("docker", 30), "inspect": (0, "")}),
+            # Absence of some other container proves nothing about this one.
+            ("request_completed", {"rm": (1, "removal of container {name} is already in progress"),
+                                   "inspect": (1, "Error: No such container: {name}-other")}),
+            ("window_elapsed", {"rm": (1, "cannot remove container"), "inspect": (0, "")}),
+        ):
+            with self.subTest(stop=stop, cleanup=cleanup):
+                kwargs = {"stop_on_error_response": True} if stop == "request_completed" else {}
+                row, _ = self._run_single_artifact(
+                    self._error_payload(legacy_run_id="current-run", run_id="current-run"),
+                    run_id="current-run", runner=CleanupRunner(**cleanup), **kwargs,
+                )
+                self.assertEqual(row["process_status"], "runner_error")
+                self.assertTrue(row["validation_reason"].startswith("CONTAINER_CLEANUP_FAILED"),
+                                row["validation_reason"])
+
+    def test_stop_keeps_verdict_when_failed_rm_finds_container_gone(self):
+        """`docker rm -f` also fails when the container already exited and was removed;
+        that is a clean stop, so the verdict must not turn into an infrastructure error.
+        Docker still has to confirm the absence after the CLI exits (inspect)."""
+        gone = {"rm": (1, "Error response from daemon: No such container: {name}"),
+                "inspect": (1, "Error: No such container: {name}")}
+        for stop, expected, cleanup in (
+            ("request_completed", "stopped_on_request", gone),
+            ("window_elapsed", "window_elapsed", gone),
+            ("request_completed", "stopped_on_request",
+             {"rm": (1, "Error response from daemon: removal of container {name} is already in progress"),
+              "inspect": (1, "Error: No such container: {name}")}),
+        ):
+            with self.subTest(stop=stop, cleanup=cleanup):
+                kwargs = {"stop_on_error_response": True} if stop == "request_completed" else {}
+                row, _ = self._run_single_artifact(
+                    self._error_payload(legacy_run_id="current-run", run_id="current-run"),
+                    run_id="current-run", runner=CleanupRunner(**cleanup), **kwargs,
+                )
+                self.assertEqual(row["process_status"], expected)
+
+    def test_stop_keeps_verdict_when_container_removal_finishes_while_cli_exits(self):
+        """Docker can still be `removing` the container while the CLI runs and finish
+        while the runner waits for the CLI. Absence confirmed after that wait is a clean
+        stop; only a container still present after the CLI exit is a cleanup failure."""
+        process = StillRunningProcess()
+        row, _ = self._run_single_artifact(
+            self._error_payload(legacy_run_id="current-run", run_id="current-run"),
+            run_id="current-run", process=process, stop_on_error_response=True,
+            runner=CleanupRunner(
+                rm=(1, "Error response from daemon: removal of container {name} is already in progress"),
+                inspect=lambda: (1, "Error: No such container: {name}") if process.returncode is not None
+                else (0, "removing"),
+            ),
+        )
+        self.assertEqual(row["process_status"], "stopped_on_request")
+
+    def test_container_appearing_after_rm_is_removed_once_cli_exits(self):
+        """`docker rm -f` can answer "No such container" while the CLI is still creating
+        the container; the container then runs on after the stop. Absence only proves
+        cleanup once the CLI has exited, and a container that showed up is removed then.
+        Only if that removal fails too does the row read CONTAINER_CLEANUP_FAILED."""
+        absent = (1, "Error response from daemon: No such container: {name}")
+        for case, rm_after_exit, expected in (
+            ("late container removed", (0, ""), "window_elapsed"),
+            ("late container survives", (1, "cannot remove container"), "runner_error"),
+        ):
+            with self.subTest(case=case):
+                process = StillRunningProcess()
+
+                def exited(after, before, process=process):
+                    return lambda: after if process.returncode is not None else before
+
+                runner = CleanupRunner(rm=exited(rm_after_exit, absent), inspect=exited((0, "running"), absent))
+                row, _ = self._run_single_artifact(
+                    self._error_payload(legacy_run_id="current-run", run_id="current-run"),
+                    run_id="current-run", process=process, runner=runner,
+                )
+                self.assertEqual(row["process_status"], expected)
+                self.assertEqual(sum(command[:3] == ["docker", "rm", "-f"] for command in runner.commands), 2)
+                if expected == "runner_error":
+                    self.assertTrue(row["validation_reason"].startswith("CONTAINER_CLEANUP_FAILED"),
+                                    row["validation_reason"])
+
+    def _run_with_failing_artifact_poll(self, error, runner):
+        listings = [set(), error, set()]
+
+        def list_requests():
+            answer = listings.pop(0) if len(listings) > 1 else listings[0]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        report = run_generated_configs(
+            [generated_config()], timeout_seconds=5, legacy_run_id="current-run", stop_on_callback=True,
+            process_factory=lambda *args, **kw: StillRunningProcess(), list_artifacts=list_requests,
+            load_artifact=lambda name: {}, list_zend_artifacts=lambda: set(),
+            poll_interval_seconds=0, run_command=runner,
+        )
+        return report["runs"][0]
+
+    def test_artifact_poll_error_keeps_cleanup_failure_and_original_error(self):
+        """A polling error must not hide a container that may still be running: the row
+        has to read CONTAINER_CLEANUP_FAILED (gate: V0_REPLAY_PROCESS_FAILED) and still
+        name the polling error that started the stop."""
+        row = self._run_with_failing_artifact_poll(
+            RuntimeError("Could not list hook coverage request artifacts"),
+            CleanupRunner(rm=(1, "cannot remove container"), inspect=(0, "running")),
+        )
+        self.assertEqual(row["process_status"], "runner_error")
+        self.assertTrue(row["validation_reason"].startswith("CONTAINER_CLEANUP_FAILED"), row["validation_reason"])
+        self.assertIn("Could not list hook coverage request artifacts", row["validation_reason"])
+
+    def test_artifact_poll_timeout_is_runner_error_not_replay_budget(self):
+        """A `docker compose exec` timeout while reading artifacts is an I/O failure, not
+        the replay budget running out. Read as window_elapsed, the gate would report
+        V0_REPLAY_NO_ARTIFACT for a replay it never observed."""
+        runner = CleanupRunner()
+        row = self._run_with_failing_artifact_poll(subprocess.TimeoutExpired("docker", 30), runner)
+        self.assertEqual(row["process_status"], "runner_error")
+        self.assertEqual(sum(command[:3] == ["docker", "rm", "-f"] for command in runner.commands), 1)
+
+    def test_blocking_run_timeout_reports_runner_error_when_container_cleanup_fails(self):
+        """The non-callback path removes the container after subprocess timeout too."""
+        runner = CleanupRunner([subprocess.TimeoutExpired("docker", 1)],
+                               rm=(1, "cannot remove container"), inspect=(0, ""))
+        report = run_generated_configs(
+            [generated_config()], timeout_seconds=1, run_command=runner,
+            list_artifacts=lambda: set(), list_zend_artifacts=lambda: set(),
+        )
+        row = report["runs"][0]
+        self.assertEqual(row["process_status"], "runner_error")
+        self.assertTrue(row["validation_reason"].startswith("CONTAINER_CLEANUP_FAILED"), row["validation_reason"])
+
+    def test_completed_response_keeps_exit_during_grace_verdict(self):
+        """PHP can write the request artifact before the fuzzer finishes the response.
+        A crash right after that must still read as a process failure, not as
+        V0_CALLBACK_NOT_REACHED, so the stop waits briefly for an exit first."""
+        process = ExitsDuringGraceProcess(1)
+        row, runner = self._run_single_artifact(
+            self._error_payload(legacy_run_id="current-run", run_id="current-run"),
+            # Budget left for the grace wait; the fake exits at once, so the test stays fast.
+            run_id="current-run", process=process, stop_on_error_response=True, timeout_seconds=5,
+        )
+        self.assertEqual(row["process_status"], "failed")
+        self.assertEqual(row["exit_code"], 1)
+        self.assertIsNone(row["stop_reason"])
+        self.assertFalse(any(command[:3] == ["docker", "rm", "-f"] for command in runner.commands))
+
+    def test_completed_200_without_flag_keeps_legacy_stop(self):
+        """The CLI leaves the flag off and keeps its existing 200 stop unchanged."""
+        process = FakeProcess()
+        process.returncode = 1
+        row, _ = self._run_single_artifact(
+            self._error_payload(200, legacy_run_id="current-run", run_id="current-run"),
+            run_id="current-run", process=process,
+        )
+        self.assertEqual(row["process_status"], "stopped_on_request")
+        self.assertEqual(row["stop_reason"], "request_completed")
+
+    def test_error_response_keeps_waiting_without_enabled_owned_run(self):
+        for case, ids, run_id, kwargs in (
+            # Dropped earlier by _artifact_matches_run; guards the base run filter, not ownership.
+            ("foreign run (base filter)", {"legacy_run_id": "other-run"}, "current-run",
+             {"stop_on_error_response": True}),
+            # The next two pass _artifact_matches_run and are stopped only by _artifact_owned_by_run.
+            ("empty run id (ownership)", {"legacy_run_id": "current-run"}, "", {"stop_on_error_response": True}),
+            ("id conflict (ownership)", {"legacy_run_id": "current-run", "run_id": "other-run"}, "current-run",
+             {"stop_on_error_response": True}),
+            ("flag off (CLI default)", {"legacy_run_id": "current-run", "run_id": "current-run"}, "current-run", {}),
+        ):
+            with self.subTest(case=case):
+                row, _ = self._run_single_artifact(self._error_payload(**ids), run_id=run_id, **kwargs)
+                self.assertEqual(row["process_status"], "window_elapsed")
 
     def test_error_response_stops_reached_callback_only_with_matching_zend(self):
         for status_code in (400, 403):

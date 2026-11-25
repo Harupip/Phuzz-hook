@@ -188,6 +188,27 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 self.assertGreaterEqual(c.clock(), 90)
                 self.assertEqual(any(e['kind'] == 'PARALLEL_START' for e in c.state['events']), parallel)
 
+    def test_v0_gate_replay_enables_error_response_stop(self):
+        """The gate replays a replay_only config, so it may stop on a finished error
+        response; the flag must reach run_generated_configs or the gate waits 30s."""
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self.make_coordinator(Path(tmp), [], discovers_parameter=False)
+            replay = c.replay_runner
+            calls = []
+
+            def recording_replay(rows, **kwargs):
+                calls.append(kwargs)
+                return replay(rows, **kwargs)
+
+            c.replay_runner = recording_replay
+            c.run()
+            gate_calls = [kw for kw in calls
+                          if kw.get('stop_on_callback') and '-probe-' not in str(kw.get('legacy_run_id'))]
+            self.assertTrue(gate_calls)
+            for gate_kwargs in gate_calls:
+                self.assertIs(gate_kwargs['stop_on_callback'], True)
+                self.assertIs(gate_kwargs['stop_on_error_response'], True)
+
     def test_verified_probe_renews_before_checkpoint_and_large_guard_queue_reaches_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
             c, parent, evidence, convergence = self.make_probe_context(Path(tmp), [], names=('a',))
