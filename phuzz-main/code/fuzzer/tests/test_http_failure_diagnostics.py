@@ -419,8 +419,11 @@ class HttpFailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(skipped["diagnostics"]["http"]["category"], "server_error_after_callback")
         self.assertEqual(skipped["diagnostics"]["http"]["body"], "fatal details")
         self.assertIn("readiness_evidence", skipped)
+        # Since the callback-baseline gate (a992d8ec) the export also reports the gate's
+        # verification policy and baseline proof; this legacy fixture has neither.
         self.assertEqual(skipped["readiness_evidence"], {
             "config_type": "fuzzing_ready", "gate_passed": False,
+            "verification_policy": None, "baseline_evidence": None,
             "pass2_verification": {"accepted": 1, "total": 1},
         })
 

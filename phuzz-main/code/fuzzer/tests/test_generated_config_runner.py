@@ -1272,12 +1272,14 @@ class GeneratedConfigPowerShellContractTests(unittest.TestCase):
         script_path = FUZZER_DIR.parent / "web" / "applications" / "wordpress" / "init.sh"
         script = script_path.read_text(encoding="utf-8-sig")
 
+        # Plugin ZIPs are resolved via resolve_plugin_zip since 66d67fdd; the dependency
+        # must still be resolved and installed before the target plugin.
         self.assertIn("${WP_TARGET_PLUGIN} == 'country-state-city-auto-dropdown'", script)
-        self.assertIn("./wp-cli.phar plugin install ./_plugins/contact-form-7.zip --activate", script)
-        self.assertLess(
-            script.index("./wp-cli.phar plugin install ./_plugins/contact-form-7.zip --activate"),
-            script.index("./wp-cli.phar plugin install ./_plugins/${WP_TARGET_PLUGIN}.zip --activate"),
-        )
+        self.assertIn("contact_form_zip=$(resolve_plugin_zip contact-form-7)", script)
+        dependency = './wp-cli.phar plugin install "${contact_form_zip}" --activate'
+        target = './wp-cli.phar plugin install "${target_plugin_zip}" --activate'
+        self.assertIn(dependency, script)
+        self.assertLess(script.index(dependency), script.index(target))
 
 
 
