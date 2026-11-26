@@ -1,0 +1,101 @@
+{
+  "scope": "6 plugin ZIPs, batch-01 and batch-02; textual matches, not execution evidence; vendor directories excluded",
+  "rows": [
+    {
+      "batch": "batch-01",
+      "plugin": "all-in-one-wp-security-and-firewall.zip",
+      "kind": "method_gate",
+      "file": "all-in-one-wp-security-and-firewall/classes/firewall/rule/rules/6g/rule-request-method-6g.php",
+      "line": 50,
+      "code": "return isset($_SERVER['REQUEST_METHOD']) && in_array(strtoupper($_SERVER['REQUEST_METHOD']), $this->blocked_methods);"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "all-in-one-wp-security-and-firewall.zip",
+      "kind": "whole_empty_isset",
+      "file": "all-in-one-wp-security-and-firewall/includes/simba-tfa/includes/tfa_frontend.php",
+      "line": 31,
+      "code": "if (empty($_POST) || empty($_POST['subaction']) || !isset($_POST['nonce']) || !is_user_logged_in() || !wp_verify_nonce($_POST['nonce'], 'tfa_frontend_nonce')) die('Security check');"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "all-in-one-wp-security-and-firewall.zip",
+      "kind": "method_gate",
+      "file": "all-in-one-wp-security-and-firewall/other-includes/wp-security-rename-login-feature.php",
+      "line": 422,
+      "code": "$http_post     = ('POST' === $_SERVER['REQUEST_METHOD']);"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "all-in-one-wp-security-and-firewall.zip",
+      "kind": "whole_empty_isset",
+      "file": "all-in-one-wp-security-and-firewall/other-includes/wp-security-rename-login-feature.php",
+      "line": 1198,
+      "code": "if (empty($_POST) && $errors->get_error_codes() === array('empty_username', 'empty_password')) {"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "all-in-one-wp-security-and-firewall.zip",
+      "kind": "method_gate",
+      "file": "all-in-one-wp-security-and-firewall/other-includes/wp-security-rename-login-feature-pre-5-2.php",
+      "line": 470,
+      "code": "$http_post = ('POST' == $_SERVER['REQUEST_METHOD']);"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "all-in-one-wp-security-and-firewall.zip",
+      "kind": "method_gate",
+      "file": "all-in-one-wp-security-and-firewall/other-includes/wp-security-rename-login-feature-pre-5-7.php",
+      "line": 564,
+      "code": "$http_post     = ('POST' === $_SERVER['REQUEST_METHOD']);"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "all-in-one-wp-security-and-firewall.zip",
+      "kind": "whole_empty_isset",
+      "file": "all-in-one-wp-security-and-firewall/other-includes/wp-security-rename-login-feature-pre-5-7.php",
+      "line": 1340,
+      "code": "if (empty($_POST) && $errors->get_error_codes() === array('empty_username', 'empty_password')) {"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "coming-soon.zip",
+      "kind": "local_alias",
+      "file": "coming-soon/app/lpage.php",
+      "line": 604,
+      "code": "$sp_post         = $_POST;"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "coming-soon.zip",
+      "kind": "whole_empty_isset",
+      "file": "coming-soon/resources/views/debug.php",
+      "line": 20,
+      "code": "} elseif ( ! empty( $_POST ) ) {"
+    },
+    {
+      "batch": "batch-01",
+      "plugin": "coming-soon.zip",
+      "kind": "whole_empty_isset",
+      "file": "coming-soon/resources/views/debug.php",
+      "line": 28,
+      "code": "<?php if ( ! empty( ! empty( $_POST ) ) ) { ?>"
+    },
+    {
+      "batch": "batch-02",
+      "plugin": "essential-addons-for-elementor-lite.zip",
+      "kind": "whole_empty_isset",
+      "file": "essential-addons-for-elementor-lite/includes/Template/Woocommerce/Checkout/Woo_Checkout_Helper.php",
+      "line": 44,
+      "code": "if ( empty( $_POST ) && wc_notice_count( 'error' ) > 0 ) { // WPCS: input var ok, CSRF ok."
+    },
+    {
+      "batch": "batch-02",
+      "plugin": "ewww-image-optimizer.zip",
+      "kind": "whole_empty_isset",
+      "file": "ewww-image-optimizer/classes/class-ewww-flag.php",
+      "line": 82,
+      "code": "if ( ! empty( $_POST ) && empty( $_REQUEST['ewww_reset'] ) ) {"
+    }
+  ]
+}
