@@ -117,7 +117,8 @@ class ZendDiscoveryTests(unittest.TestCase):
         self.assertEqual(raw, original)
         self.assertEqual(post["seed"]["method"], "POST")
         self.assertEqual(post["seed"]["query_params"], {"action": "demo_fetch_items"})
-        self.assertEqual(post["seed"]["body"], {"term": "probe"})
+        # The GET -> POST transition carries the fixed selector so $_POST is never empty.
+        self.assertEqual(post["seed"]["body"], {"action": "demo_fetch_items", "term": "probe"})
         self.assertEqual(post["seed"]["method_source"], "bootstrap_probe")
         self.assertEqual(probes[0]["probe_method"], "POST")
         get_candidate = candidate_from_seed_item(raw, plugin_slug="demo-plugin", legacy_run_id="legacy-1")
@@ -147,6 +148,37 @@ class ZendDiscoveryTests(unittest.TestCase):
         self.assertEqual(final["method_evidence"]["request_id"], "post-request")
         self.assertEqual(final["method_evidence"]["run_id"], "post-run")
         self.assertEqual(final["method_source"], "runtime_observed")
+
+    def test_ajax_get_to_post_transition_carries_fixed_action_in_body(self) -> None:
+        # A callback guarded by empty($_POST) dies before reading any field, so a
+        # GET -> POST discovery probe must not send an empty form body. WordPress
+        # routes on $_REQUEST['action']; repeating the same selector keeps routing.
+        method_probe = {"name": "", "source": "POST", "location": "form",
+                        "method_probe": True, "request_method": "GET"}
+        named_probe = {"name": "term", "source": "POST", "location": "form", "request_method": "GET"}
+        for case, pending, body, fixed, method, expected in (
+            ("method probe", method_probe, {}, ["action"], "GET", {"action": "demo_fetch_items"}),
+            ("named probe", named_probe, {}, ["action"], "GET", {"action": "demo_fetch_items", "term": "probe"}),
+            ("no overwrite", method_probe, {"action": "other"}, ["action"], "GET", {"action": "other"}),
+            ("selector not fixed", method_probe, {}, [], "GET", {}),
+            ("seed already POST", method_probe, {}, ["action"], "POST", {}),
+        ):
+            with self.subTest(case=case):
+                raw = self.raw_seed_item()
+                raw["seed"].update({
+                    "method": method, "resolved_method": method, "method_source": "bootstrap_probe",
+                    "method_confidence": "bootstrap_probe", "body": dict(body),
+                    "query_params": {"action": "demo_fetch_items"}, "fixed_params": list(fixed),
+                })
+                original = copy.deepcopy(raw)
+                merged, _ = _materialize_ajax_runtime_probes({"suggested_seeds": [raw]}, [pending])
+                post = merged["suggested_seeds"][0]
+                self.assertEqual(raw, original)
+                self.assertEqual(post["seed"]["method"], "POST")
+                self.assertEqual(post["seed"]["query_params"], {"action": "demo_fetch_items"})
+                self.assertEqual(post["seed"]["body"], expected)
+                self.assertNotIn("action", post["probe_request"]["parameters"])
+                self.assertEqual(post["seed"]["fuzzable_params"], [])
 
     def test_ajax_proven_get_method_is_not_switched_by_post_parameter_source(self) -> None:
         raw = self.raw_seed_item()
@@ -199,9 +231,29 @@ class ZendDiscoveryTests(unittest.TestCase):
             self.assertTrue(first["pending_probes"][0]["method_probe"])
             post = first["merged_suggested_seeds"]["suggested_seeds"][0]
             self.assertEqual(post["seed"]["method"], "POST")
-            self.assertEqual(post["seed"]["body"], {})
+            # empty($_POST) guards die before any field read, so the transition
+            # carries the fixed selector; the probe still runs only once.
+            self.assertEqual(post["seed"]["body"], {"action": "demo_fetch_items"})
+            self.assertEqual(post["seed"]["method_transition"], {"from": "GET", "to": "POST"})
             second = replay(post, "POST", [])
             self.assertEqual(second["pending_probes"], [])
+            # Once $_POST is non-empty the callback reads its real fields; those are
+            # admitted while the body selector stays fixed, never a fuzz parameter.
+            subaction = {"source": "POST", "path": ["subaction"], "helper_depth": 0,
+                         "observed_count": 1, "access_forms": ["empty"]}
+            events = [{"source": "POST", "path": ["subaction"], "operation": "empty",
+                       "callback_context": {"attributed": True, "root_callback": "Demo::fetch", "depth": 0}}]
+            admitted = replay(post, "POST", [subaction], events)
+            admitted_names = (
+                [row["name"] for row in admitted["pending_probes"]]
+                + [row["name"] for row in admitted["observed_parameters"]]
+            )
+            self.assertIn("subaction", admitted_names)
+            self.assertNotIn("action", [row["name"] for row in admitted["observed_parameters"]])
+            self.assertTrue(admitted["merged_suggested_seeds"]["suggested_seeds"])
+            for next_item in admitted["merged_suggested_seeds"]["suggested_seeds"]:
+                self.assertEqual(next_item["seed"]["body"].get("action"), "demo_fetch_items")
+                self.assertNotIn("action", next_item["seed"].get("fuzzable_params", []))
             # A fixed route selector can still guard access to the next POST input.
             for source, callback, attributed, needs_action in (
                 ("POST", "Demo::fetch", True, True),
@@ -216,8 +268,10 @@ class ZendDiscoveryTests(unittest.TestCase):
                                "callback_context": {"attributed": attributed, "root_callback": callback, "depth": 0}}]
                     result = replay(raw, "GET", [guard], events)
                     action_probe = result["merged_suggested_seeds"]["suggested_seeds"][0]
-                    self.assertEqual(action_probe["seed"]["body"],
-                                     {"action": "demo_fetch_items"} if needs_action else {})
+                    # Every row here is a GET -> POST transition, which now always
+                    # carries the fixed selector, with or without a POST action read.
+                    self.assertEqual(action_probe["seed"]["method_transition"], {"from": "GET", "to": "POST"})
+                    self.assertEqual(action_probe["seed"]["body"], {"action": "demo_fetch_items"})
                     self.assertEqual(raw["seed"]["body"], {})
                     if needs_action:
                         next_guard = {"source": "POST", "path": ["cn_param"], "helper_depth": 0,

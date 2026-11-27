@@ -63,6 +63,9 @@ def build_config_for_seed_item(
 
     fixed_params = _string_set(seed.get("fixed_params", []))
     fuzzable_params = _string_set(seed.get("fuzzable_params", []))
+    # admin-ajax/admin-post route on $_REQUEST['action'] and request_order=GP lets
+    # the body win, so a mutated action calls another hook and never this callback.
+    routed_by_action = _endpoint_type(str(seed_item.get("hook_name", "")), seed_item, config) in {"ajax", "admin_post"}
 
     sections = (
         ("body", "body_params"),
@@ -82,9 +85,11 @@ def build_config_for_seed_item(
 
         section = _build_param_section(
             values,
-            fixed_params=fixed_params,
+            fixed_params=fixed_params | {"action"} if config_key == "body_params" and routed_by_action else fixed_params,
             fuzzable_params=section_fuzzable_params,
-            fuzz_action=config_key == "body_params" and not replay_only and not probe_variant,
+            fuzz_action=(
+                config_key == "body_params" and not replay_only and not probe_variant and not routed_by_action
+            ),
         )
         config[config_key] = section
         if config_key in {"body_params", "query_params"} or (

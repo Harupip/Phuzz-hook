@@ -571,10 +571,9 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                     query = {row["name"]: row["value"] for row in config["query_params"]["data"]}
                     body = {row["name"]: row["value"] for row in config.get("body_params", {}).get("data", [])}
                     self.assertEqual(query["action"], "fixture")
-                    if post_action:
-                        self.assertEqual(body["action"], "fixture")
-                    else:
-                        self.assertNotIn("action", body)
+                    # The GET -> POST probe always carries the fixed selector so an
+                    # empty($_POST) guard cannot stop the callback before discovery.
+                    self.assertEqual(body["action"], "fixture")
                     request_id, run_id = kwargs["request_id"], kwargs["run_id"]
                     candidate_item = copy.deepcopy(raw)
                     candidate_item["seed"]["method"] = candidate_item["seed"]["resolved_method"] = method
@@ -673,9 +672,11 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 final = json.loads(Path(child["config_path"]).read_text())
                 self.assertEqual(final["methods"], ["POST"])
                 self.assertIn("body_key", final["body_params"]["fuzz"])
-                if post_action:
-                    self.assertNotIn("action", final["body_params"]["fixed"])
-                    self.assertIn("action", final["body_params"]["fuzz"])
+                # Body action is a routing selector (request_order=GP: POST wins in
+                # $_REQUEST), so a mutation would call another wp_ajax_ hook; it stays
+                # fixed whether or not the callback reads $_POST['action'].
+                self.assertIn("action", final["body_params"]["fixed"])
+                self.assertNotIn("action", final["body_params"]["fuzz"])
                 if not method_only:
                     # The first 400 exposes this key; only a later correlated
                     # probe and strict replay may promote it alongside body_key.
@@ -826,7 +827,10 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             final = json.loads(Path(versions["v2"]["config_path"]).read_text(encoding="utf-8"))
             self.assertIn("action", final["query_params"]["fixed"])
             self.assertIn("cn_nonce", final["body_params"]["fixed"])
-            self.assertTrue({"action", "cn_param"} <= set(final["body_params"]["fuzz"]))
+            # Body action stays a fixed routing selector (request_order=GP).
+            self.assertIn("cn_param", final["body_params"]["fuzz"])
+            self.assertIn("action", final["body_params"]["fixed"])
+            self.assertNotIn("action", final["body_params"]["fuzz"])
             self.assertNotIn("cn_nonce", final["body_params"]["fuzz"])
             # cn_nonce is proven but fixed in v2: only cn_param gets priority attempts.
             descriptor = json.loads(worker_env(coordinator.state["workers"][-1])["HOOKPHUZZ_PRIORITY_SEED"])
@@ -2128,7 +2132,9 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             },
         }
         _, config = build_config_for_seed_item(item)
-        self.assertEqual(config["body_params"]["fuzz"], ["action", "payload"])
+        # Body action stays a fixed routing selector (request_order=GP).
+        self.assertEqual(config["body_params"]["fuzz"], ["payload"])
+        self.assertIn("action", config["body_params"]["fixed"])
         self.assertIn("payload", config["query_params"]["fixed"])
         self.assertEqual(config["headers"]["fuzz"], [])
         self.assertEqual(config["cookies"]["fuzz"], [])

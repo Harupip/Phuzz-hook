@@ -672,6 +672,12 @@ def _materialize_ajax_runtime_probes(
             })
             seed["method_transition"] = {"from": "GET", "to": "POST"}
             seed.pop("observed_request_method", None)
+            # An empty($_POST) guard dies before any field read; the same fixed
+            # selector keeps WordPress routing and makes $_POST non-empty.
+            query = seed.get("query_params")
+            fixed = seed.get("fixed_params") if isinstance(seed.get("fixed_params"), list) else []
+            if isinstance(query, Mapping) and "action" in query and "action" in fixed:
+                seed.setdefault("body", {}).setdefault("action", query["action"])
         if source == "POST":
             seed.setdefault("headers", {})["Content-Type"] = "application/x-www-form-urlencoded"
         variant = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"zend_probe_{source.lower()}_{name}").strip("-.")

@@ -32,6 +32,12 @@ def build_config_for_candidate(candidate: Mapping[str, Any], *, target_base: str
         "print_timestamps": True,
     }
 
+    # admin-ajax/admin-post route on $_REQUEST['action'] and request_order=GP lets
+    # the body win, so a mutated action calls another hook and never this callback.
+    hook_name = str(candidate.get("hook_name") or "")
+    routed_by_action = hook_name.startswith(("wp_ajax_", "admin_post_")) or any(
+        endpoint in path for endpoint in ("admin-ajax.php", "admin-post.php")
+    )
     fuzz_count = 0
     for source_key, config_key in (
         ("headers", "headers"),
@@ -44,7 +50,7 @@ def build_config_for_candidate(candidate: Mapping[str, Any], *, target_base: str
             continue
         section, section_fuzz_count = _build_param_section(
             values, allow_fuzz=config_key in {"query_params", "body_params"},
-            fuzz_action=config_key == "body_params",
+            fuzz_action=config_key == "body_params" and not routed_by_action,
         )
         config[config_key] = section
         fuzz_count += section_fuzz_count
@@ -54,7 +60,7 @@ def build_config_for_candidate(candidate: Mapping[str, Any], *, target_base: str
         values = _section_values(config.get(placeholder_section, {}))
         values["hookphuzz_probe"] = "fuzz"
         config[placeholder_section], _ = _build_param_section(
-            values, allow_fuzz=True, fuzz_action=placeholder_section == "body_params",
+            values, allow_fuzz=True, fuzz_action=placeholder_section == "body_params" and not routed_by_action,
         )
 
     config["metadata"] = {
