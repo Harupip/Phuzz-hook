@@ -2667,6 +2667,46 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertEqual(replay_values["payload[mode]"], "deep")
             self.assertIs(replay_values["payload[enabled]"], False)
 
+    def test_observation_pair_is_discarded_once_convergence_has_read_it(self):
+        # Convergence reads each runtime pair once by name; export and resume use state.json.
+        # Keeping every pair made observation/ ~90% of a run's disk without feeding configs or fuzzing.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = self.make_coordinator(Path(tmp), [])
+            converge = coordinator.converge_fn
+            observed = []
+
+            def converge_reading_pair(**kwargs):
+                name = kwargs["pass_run_summary"]["runs"][0]["matched_artifact"]
+                if "observation" in Path(kwargs["pass_artifacts_dir"]).parts:
+                    self.assertTrue((kwargs["pass_artifacts_dir"] / name).is_file())
+                    self.assertTrue((kwargs["zend_events_dir"] / name).is_file())
+                    observed.append(name)
+                return converge(**kwargs)
+
+            coordinator.converge_fn = converge_reading_pair
+            self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
+            self.assertTrue(observed)
+            self.assertTrue(coordinator.state["versions"][1]["replay_result"]["passed"])
+            kept = [path for path in coordinator.run_dir.rglob("*.json") if "observation" in path.parts]
+            self.assertEqual(kept, [])
+
+    def test_rejected_observation_pair_is_not_kept(self):
+        # A pair convergence rejects is recorded in events; its raw files are not kept either.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = self.make_coordinator(Path(tmp), [])
+            converge = coordinator.converge_fn
+
+            def rejecting_converge(**kwargs):
+                if "observation" not in Path(kwargs["pass_artifacts_dir"]).parts:
+                    return converge(**kwargs)  # The v0 gate must still pass to reach observation.
+                raise RuntimeError("REPLAY_FAILED: matched Zend artifact is missing")
+
+            coordinator.converge_fn = rejecting_converge
+            coordinator.run()
+            self.assertIn("CORRELATION_OR_PROVENANCE_INCOMPLETE", json.dumps(coordinator.state["events"]))
+            kept = [path for path in coordinator.run_dir.rglob("*.json") if "observation" in path.parts]
+            self.assertEqual(kept, [])
+
     def test_failed_child_replay_does_not_confirm_parent_parameters(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [], replay_passes=False)
@@ -8625,13 +8665,24 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 return replay_runner(rows, **kwargs)
 
             coordinator.replay_runner = replay_with_existing_config
+            converge = coordinator.converge_fn
+            observed = []
+
+            def converge_checking_evidence(**kwargs):
+                # The observation pair exists only while convergence reads it, so check it here.
+                path = kwargs["pass_artifacts_dir"] / kwargs["pass_run_summary"]["runs"][0]["matched_artifact"]
+                if "observation" in path.parts:
+                    self.assertLess(len(str(path.resolve())), 260, path)
+                    observed.append(json.loads(path.read_text()))
+                return converge(**kwargs)
+
+            coordinator.converge_fn = converge_checking_evidence
             self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
             self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
             self.assertTrue(coordinator.state["versions"][1]["replay_result"]["passed"])
             state = json.loads(coordinator.state_path.read_text())
             self.assertEqual(state["legacy_run_id"], run_id)
-            evidence = next((coordinator.run_dir / "versions/v0/observation/request").glob("*.json"))
-            self.assertEqual(json.loads(evidence.read_text())["legacy_run_id"], run_id + "-v0")
+            self.assertEqual(observed[0]["legacy_run_id"], run_id + "-v0")
             for worker in state["workers"]:
                 slug = next(arg.split("=", 1)[1] for arg in worker["command"] if arg.startswith("FUZZER_CONFIG="))
                 self.assertTrue((coordinator.config_root / (slug + ".json")).is_file())

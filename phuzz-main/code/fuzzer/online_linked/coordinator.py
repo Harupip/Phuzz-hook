@@ -720,8 +720,9 @@ class OnlineLinkedCoordinator:
         observation_dir = self.run_dir / "versions" / str(parent["version"]) / "observation"
         request_dir = observation_dir / "request"
         zend_dir = observation_dir / "zend"
-        self._copy_json(request_dir / request_name, evidence.get("request"))
-        self._copy_json(zend_dir / zend_name, evidence.get("zend"))
+        observation_paths = (request_dir / request_name, zend_dir / zend_name)
+        self._copy_json(observation_paths[0], evidence.get("request"))
+        self._copy_json(observation_paths[1], evidence.get("zend"))
         seed = parent.get("seed_item") if isinstance(parent.get("seed_item"), Mapping) else {}
         seed_variant_id = str((seed.get("seed") or {}).get("seed_variant_id") or "") if isinstance(seed.get("seed"), Mapping) else ""
         evidence_run_id = str(evidence.get("worker_run_id") or "")
@@ -762,6 +763,10 @@ class OnlineLinkedCoordinator:
                 "detail": str(exc),
             })
             return None
+        finally:
+            # Convergence reads this pair once; export and resume use state.json, so no copy is kept.
+            for path in observation_paths:
+                filesystem_path(path).unlink(missing_ok=True)
         if deadline is not None and self.clock() >= deadline:
             self._record_event({
                 "kind": "PARAMETER_DISCOVERY",
