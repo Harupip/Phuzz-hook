@@ -30,6 +30,7 @@ def bare_coordinator(root: Path, now: float = 100.0) -> OnlineLinkedCoordinator:
     coordinator.legacy_run_id = "run-a"
     coordinator.clock = lambda: now
     coordinator._active_version = None
+    coordinator._timeline_worker_starts = []
     return coordinator
 
 
@@ -102,6 +103,60 @@ class TimelineRenderTests(unittest.TestCase):
                 append_timeline_row(Path(tmp), row("gate v0", 1.0, "useful"))  # a directory, not a file
             self.assertIn("TIMELINE_WRITE_FAILED", stderr.getvalue())
 
+    def test_unreadable_timeline_warns_without_raising(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for error in (PermissionError("locked"), UnicodeDecodeError("utf-8", b"\xc3", 0, 1, "truncated")):
+                with self.subTest(error=type(error).__name__), redirect_stderr(io.StringIO()) as stderr, \
+                        patch.object(Path, "read_text", side_effect=error):
+                    try:
+                        render_timeline_markdown(root / "timeline.jsonl", root / "timeline.md", titles={})
+                    except (OSError, UnicodeError) as exc:
+                        self.fail(f"diagnostic read error escaped: {exc}")
+                    self.assertIn("TIMELINE_READ_FAILED", stderr.getvalue())
+
+    def test_resume_findings_are_assigned_to_the_invocation_that_found_them(self):
+        for first_count, second_count, expected in ((0, 1, ["no_result", "useful"]),
+                                                     (1, 1, ["useful", "no_result"])):
+            with self.subTest(first=first_count, second=second_count):
+                rows = []
+                for attempt, count in enumerate((first_count, second_count)):
+                    rows += [{**row("fuzz (1 worker)", 10, "no_result", "NO_NEW_PROGRESS"),
+                              "started_at": 100 + attempt * 100},
+                             {**row("collect findings + purge", 1, "ok"),
+                              "started_at": 110 + attempt * 100, "findings_fuzz": count, "findings_parallel": 0}]
+                text = self.render(rows)
+                fuzz_lines = [line for line in text.splitlines() if "| fuzz (1 worker) |" in line]
+                self.assertEqual([line.split(" | ")[4] for line in fuzz_lines], expected)
+
+    def test_findings_stay_with_the_worker_phase_that_produced_them(self):
+        text = self.render([
+            {**row("parallel", 5, "no_result", "HANDOFF_TO_v1"), "worker_run_ids": ["run-v0-n2"]},
+            {**row("parallel", 5, "no_result", "NO_NEW_PROGRESS"), "worker_run_ids": ["run-v1-n2"]},
+            {**row("collect findings + purge", 1, "ok"), "findings_parallel": 1,
+             "findings_by_run": {"run-v0-n2": 0, "run-v1-n2": 1}},
+        ])
+        parallel_lines = [line for line in text.splitlines() if "| parallel |" in line]
+        self.assertIn("| no_result | HANDOFF_TO_v1", parallel_lines[0])
+        self.assertIn("| useful | NO_NEW_PROGRESS; 1 finding(s)", parallel_lines[1])
+
+    def test_late_collection_attaches_an_old_workers_finding_to_its_original_phase(self):
+        text = self.render([
+            {**row("fuzz (1 worker)", 10, "no_result", "NO_NEW_PROGRESS"),
+             "started_at": 100, "worker_run_ids": ["run-v0"]},
+            {**row("collect findings + purge", 1, "error", "FINDING_COLLECT_BUDGET_EXPIRED"),
+             "started_at": 110, "findings_fuzz": 0, "findings_parallel": 0, "findings_by_run": {}},
+            {**row("fuzz (1 worker)", 10, "no_result", "NO_NEW_PROGRESS"),
+             "started_at": 200, "worker_run_ids": ["run-v0-resume-1"]},
+            {**row("collect findings + purge", 1, "ok"), "started_at": 210,
+             "findings_fuzz": 1, "findings_parallel": 0,
+             "findings_by_run": {"run-v0": 1, "run-v0-resume-1": 0}},
+        ])
+        fuzz_lines = [line for line in text.splitlines() if "| fuzz (1 worker) |" in line]
+        self.assertIn("| useful |", fuzz_lines[0])
+        self.assertIn("| no_result |", fuzz_lines[1])
+        self.assertEqual(text.count("1 finding(s) from base worker"), 1)
+
 
 class CoordinatorTimelineTests(unittest.TestCase):
     def test_probe_that_times_out_is_recorded_as_no_result_with_its_reason(self):
@@ -148,14 +203,164 @@ class CoordinatorTimelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = bare_coordinator(Path(tmp), now=160.0)
             coordinator._fuzz_started_at = 100.0
+            coordinator._timeline_worker_starts = [("v0", 100.0, "run-v0"), ("v1", 120.0, "run-v1")]
             coordinator.state.update(terminal_status="BOUNDED_ONLINE_COMPLETE", terminal_reason="NO_NEW_PROGRESS",
                                      versions=[{"version": "v0"}, {"version": "v1"}])
             coordinator._timeline_fuzz_rows()
             [fuzz] = read_rows(Path(tmp) / "timeline.jsonl")
             self.assertEqual((fuzz["result"], fuzz["seconds"]), ("useful", 60.0))
 
+    def test_failed_child_replay_does_not_make_fuzz_useful(self):
+        from test_online_linked_coordinator import OnlineLinkedCoordinatorTests
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = OnlineLinkedCoordinatorTests().make_coordinator(Path(tmp), [], replay_passes=False)
+            self.assertEqual(coordinator.run(), 0)
+            self.assertEqual(coordinator.state["versions"][1]["status"], "replay_failed")
+            [fuzz] = [item for item in read_rows(coordinator.timeline_path) if item["step"] == "fuzz (1 worker)"]
+            self.assertEqual(fuzz["result"], "no_result")
+
+    def test_parallel_before_handoff_keeps_its_own_interval(self):
+        from test_online_linked_coordinator import OnlineLinkedCoordinatorTests
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, _ = OnlineLinkedCoordinatorTests()._parallel_handoff_run(Path(tmp), [], max_versions=2)
+            advance = coordinator.advance_online_version
+
+            def delayed_advance(*args, **kwargs):
+                if coordinator._parallel.active() and coordinator._active_version == "v0":
+                    coordinator.clock.sleep(1)
+                return advance(*args, **kwargs)
+
+            coordinator.advance_online_version = delayed_advance
+            self.assertEqual(coordinator.run(), 0)
+            phases = [item for item in read_rows(coordinator.timeline_path)
+                      if item["step"] in {"fuzz (1 worker)", "parallel"}]
+            self.assertEqual([(item["step"], item["seconds"]) for item in phases],
+                             [("fuzz (1 worker)", 2), ("parallel", 1), ("fuzz (1 worker)", 2), ("parallel", 5)])
+            self.assertEqual(phases[1]["result"], "useful")
+            self.assertEqual(phases[1]["worker_run_ids"], ["run-v0-n2", "run-v0-n3"])
+            self.assertEqual(phases[2]["worker_run_ids"], ["run-v1"])
+
+    def test_resume_does_not_emit_a_parallel_interval_from_the_previous_invocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = bare_coordinator(Path(tmp), now=500.0)
+            old_parallel = {"started_at": 420, "ended_at": 450, "nodes": []}
+            coordinator._fuzz_started_at = 400
+            coordinator._active_version = "v0"
+            coordinator._timeline_parallel_before = {id(old_parallel)}
+            coordinator.state.update(terminal_status="BOUNDED_ONLINE_COMPLETE", terminal_reason="NO_NEW_PROGRESS",
+                                     versions=[{"version": "v0", "parallel": old_parallel}])
+            coordinator._timeline_fuzz_rows()
+            self.assertEqual([(item["step"], item["seconds"]) for item in read_rows(coordinator.timeline_path)],
+                             [("fuzz (1 worker)", 100)])
+
+    def test_slow_handoff_does_not_assign_a_base_finding_to_two_phases(self):
+        from test_online_linked_coordinator import OnlineLinkedCoordinatorTests
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, _ = OnlineLinkedCoordinatorTests()._parallel_handoff_run(Path(tmp), [], max_versions=2)
+            start_worker = coordinator._start_worker
+
+            def delayed_start(version, **kwargs):
+                if version["version"] == "v1":
+                    coordinator.clock.sleep(0.25)
+                return start_worker(version, **kwargs)
+
+            coordinator._start_worker = delayed_start
+            self.assertEqual(coordinator.run(), 0)
+            ids = [run_id for item in read_rows(coordinator.timeline_path)
+                   if item["step"] == "fuzz (1 worker)" for run_id in item["worker_run_ids"]]
+            self.assertEqual(ids, ["run-v0", "run-v1"])
+
+    def test_worker_starting_at_a_phase_boundary_belongs_to_the_next_phase(self):
+        from test_online_linked_coordinator import OnlineLinkedCoordinatorTests
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, _ = OnlineLinkedCoordinatorTests()._parallel_handoff_run(Path(tmp), [], max_versions=2)
+            self.assertEqual(coordinator.run(), 0)
+            self.assertEqual([item["worker_run_ids"] for item in read_rows(coordinator.timeline_path)
+                              if item["step"] == "fuzz (1 worker)"], [["run-v0"], ["run-v1"]])
+
+    def test_zero_length_single_phase_keeps_its_parallel_base_workers_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = bare_coordinator(Path(tmp), now=200)
+            coordinator._fuzz_started_at = 100
+            coordinator._active_version = "v0"
+            coordinator._timeline_worker_starts = [("v0", 100, "run-v0")]
+            coordinator.state.update(terminal_status="BOUNDED_ONLINE_COMPLETE", terminal_reason="NO_NEW_PROGRESS",
+                                     versions=[{"version": "v0", "parallel": {
+                                         "started_at": 100, "ended_at": 200,
+                                         "nodes": [{"node_index": 1, "worker_run_id": "run-v0"}]}}])
+            coordinator._timeline_fuzz_rows()
+            first, _ = read_rows(coordinator.timeline_path)
+            self.assertEqual((first["seconds"], first["worker_run_ids"]), (0, ["run-v0"]))
+
+    def test_late_vulnerability_does_not_make_earlier_quiet_time_useful(self):
+        from test_online_linked_coordinator import OnlineLinkedCoordinatorTests
+        from online_linked.coordination.parallel_runner import ParallelRunner
+        from hook_energy.seed_generation.generated_config_runner import STOP_ON_VULN_EXIT_CODE
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, _ = OnlineLinkedCoordinatorTests()._parallel_handoff_run(Path(tmp), [], max_versions=2)
+            poll = ParallelRunner.poll_exits
+
+            def finding(runner):
+                if coordinator._active_version == "v1" and runner.active():
+                    coordinator._handle_worker_exit(STOP_ON_VULN_EXIT_CODE)
+                    return STOP_ON_VULN_EXIT_CODE
+                return poll(runner)
+
+            with patch.object(ParallelRunner, "poll_exits", finding):
+                self.assertEqual(coordinator.run(), 0)
+            phases = [item for item in read_rows(coordinator.timeline_path)
+                      if item["step"] in {"fuzz (1 worker)", "parallel"}]
+            self.assertEqual(coordinator.state["terminal_status"], "VULN_FOUND")
+            self.assertEqual([item["result"] for item in phases], ["no_result", "useful", "useful", "useful"])
+
+    def test_resume_keeps_findings_identity_for_every_parent_reactivation(self):
+        from test_online_linked_coordinator import OnlineLinkedCoordinatorTests
+        original = OnlineLinkedCoordinator._timeline_fuzz_rows
+        observed = []
+
+        def record(coordinator):
+            original(coordinator)
+            observed.extend(run_id for item in read_rows(coordinator.timeline_path)
+                            if item["step"] == "fuzz (1 worker)" for run_id in item["worker_run_ids"])
+
+        with patch.object(OnlineLinkedCoordinator, "_timeline_fuzz_rows", record):
+            OnlineLinkedCoordinatorTests().test_resume_deferred_probe_from_ancestor_revalidates_saved_parent()
+        self.assertEqual(observed, ["run-v1-resume-1", "run-v0-resume-1-activation-1", "run-v2",
+                                    "run-v0-resume-1-activation-2", "run-v3"])
+
 
 class CampaignTimelineTests(unittest.TestCase):
+    def test_timeline_render_failure_does_not_prevent_real_export(self):
+        for error in (PermissionError("locked timeline"), ValueError("invalid timeline timestamp")):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                suggested, registry = root / "suggested.json", root / "registry.json"
+                suggested.write_text(json.dumps({"suggested_seeds": [{
+                    "hook_name": "wp_ajax_fixture", "callback_id": "cb", "seed": {"method": "POST"}}]}))
+                registry.write_text("{}")
+
+                class Candidate:
+                    def __init__(self, **kwargs):
+                        self.state_path = root / "state.json"
+                        self.state = {"legacy_run_id": kwargs["legacy_run_id"], "plugin_slug": "fixture",
+                                      "terminal_status": "BOUNDED_ONLINE_COMPLETE", "terminal_reason": "NO_NEW_PROGRESS",
+                                      "versions": [], "candidate_queue": []}
+
+                    def run(self):
+                        self.state_path.write_text(json.dumps(self.state))
+                        return 0
+
+                args = SimpleNamespace(suggested_seeds=str(suggested), bootstrap_config="",
+                    config_root=str(root / "configs"), output_root=str(root / "output"), plugin_slug="fixture",
+                    legacy_run_id="run", max_seconds=2, max_versions=2, callback_registry=str(registry), service="fixture")
+                with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", Candidate), \
+                        patch("online_linked.coordination.campaign.render_timeline_markdown", side_effect=error), \
+                        redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(run_online_linked(args), 0)
+                summary = json.loads((root / "output/online-linked/run/final-config-summary.json").read_text())
+                self.assertTrue(summary)
+                self.assertIn("TIMELINE_RENDER_FAILED", stderr.getvalue())
+
     def test_findings_from_extra_parallel_nodes_make_the_parallel_row_useful(self):
         # Real fixture run (2026-11-27): 3 of 5 findings came from -n3/-n8 nodes, yet the table
         # reported the 277s parallel phase as wasted because the verdict was not VULN_FOUND.

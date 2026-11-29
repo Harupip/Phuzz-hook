@@ -362,6 +362,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
             "status": "failed" if errors or unreadable else "done", "count": sum(by_type.values()),
             "by_type": dict(sorted(by_type.items())),
             "by_worker": {"base": by_worker["base"], "parallel_nodes": by_worker["parallel_nodes"]},
+            "by_run": {run_id: len(artifact.get("findings") or []) for run_id, (artifact, _) in artifacts.items()},
             "artifacts": [str(path) for _, (_, path) in sorted(artifacts.items()) if path is not None],
             "unreadable": unreadable, **({"error": "; ".join(errors)} if errors else {}),
         }
@@ -587,7 +588,8 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 "result": "error" if failed else "ok", "reason": "; ".join(failed),
                 "note": f"{(findings or {}).get('count', 0)} finding(s)" if findings else "",
                 **({"findings_fuzz": findings["by_worker"]["base"],
-                    "findings_parallel": findings["by_worker"]["parallel_nodes"]}
+                    "findings_parallel": findings["by_worker"]["parallel_nodes"],
+                    "findings_by_run": findings.get("by_run", {})}
                    if findings and isinstance(findings.get("by_worker"), Mapping) else {}),
             })
         if (candidate_record.get("terminal_status") == "PARTIAL"
@@ -612,9 +614,12 @@ def run_online_linked(args: argparse.Namespace) -> int:
         ]))
 
     checkpoint()
-    render_timeline_markdown(batch_dir / "timeline.jsonl", batch_dir / "timeline.md", titles={
-        str(row.get("run_id")): f"#{row.get('index')} {row.get('hook_name') or ''} ({row.get('terminal_status')})"
-        for row in batch_state["candidates"]})
+    try:
+        render_timeline_markdown(batch_dir / "timeline.jsonl", batch_dir / "timeline.md", titles={
+            str(row.get("run_id")): f"#{row.get('index')} {row.get('hook_name') or ''} ({row.get('terminal_status')})"
+            for row in batch_state["candidates"]})
+    except Exception as exc:
+        print(f"TIMELINE_RENDER_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
     try:
         export_online_linked_batch(batch_state_path)
     except Exception as exc:

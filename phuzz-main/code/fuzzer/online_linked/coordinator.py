@@ -307,6 +307,7 @@ class OnlineLinkedCoordinator:
         self._failure = False
 
     def run(self) -> int:
+        self._timeline_worker_starts: list[tuple[str, float, str]] = []
         try:
             result = self._run_candidate()
         finally:
@@ -321,7 +322,7 @@ class OnlineLinkedCoordinator:
         return 1 if self.state.get("terminal_reason") == "PARALLEL_CLEANUP_PENDING" else result
 
     def _timeline(self, step: str, started: float, result: str, reason: str = "", note: str = "",
-                  *, ended: float | None = None) -> None:
+                  *, ended: float | None = None, worker_run_ids: Sequence[str] | None = None) -> None:
         """Append one finished step to the batch timeline (notes only, see coordination/timeline.py)."""
         path = getattr(self, "timeline_path", None)
         if path is None:
@@ -331,6 +332,7 @@ class OnlineLinkedCoordinator:
             "run_id": self.legacy_run_id, "step": step, "started_at": time.time() - (now - started),
             "seconds": round(max(0.0, (now if ended is None else ended) - started), 3),
             "result": result, "reason": str(reason or ""), "note": note,
+            **({"worker_run_ids": list(worker_run_ids)} if worker_run_ids is not None else {}),
         })
 
     def _timeline_fuzz_rows(self) -> None:
@@ -339,18 +341,49 @@ class OnlineLinkedCoordinator:
             return
         self._fuzz_started_at = None
         status, reason = self.state.get("terminal_status"), self.state.get("terminal_reason")
-        versions = len(self.state.get("versions", []))
-        note = f"{versions} version(s), status {status}"
-        fuzz_result = "useful" if status == "VULN_FOUND" or versions > 1 else "no_result"
-        parallel = (self._version(self._active_version) or {}).get("parallel") if self._active_version else None
-        if not isinstance(parallel, Mapping) or parallel.get("started_at") is None:
-            self._timeline("fuzz (1 worker)", started, fuzz_result, reason, note)
-            return
-        self._timeline("fuzz (1 worker)", started, fuzz_result, reason, note, ended=float(parallel["started_at"]))
-        self._timeline("parallel", float(parallel["started_at"]),
-                       "useful" if status == "VULN_FOUND" else "no_result",
-                       parallel.get("end_reason") or reason, f"{len(parallel.get('nodes') or [])} node(s)",
-                       ended=float(parallel["ended_at"]) if parallel.get("ended_at") is not None else None)
+        workers = getattr(self, "_timeline_worker_starts", [])
+        handoffs = [(name, at) for name, at, _ in workers[1:] if name != workers[0][0]]
+        old_parallel = getattr(self, "_timeline_parallel_before", set())
+        parallels = sorted((version["parallel"] for version in self.state.get("versions", [])
+                            if isinstance(version.get("parallel"), Mapping)
+                            and id(version["parallel"]) not in old_parallel
+                            and version["parallel"].get("started_at") is not None),
+                           key=lambda item: float(item["started_at"]))
+        active_parallel = (self._version(self._active_version) or {}).get("parallel") if self._active_version else None
+        assigned_runs: set[str] = set()
+
+        def single(begin: float, end: float, *, found: bool = False, final: bool = False,
+                   base_run_id: str = "") -> None:
+            preceding = [worker for worker in workers if worker[1] < begin]
+            running = [worker for worker in workers if begin <= worker[1] < end or final and worker[1] == end]
+            if begin == end and base_run_id:
+                running = [worker for worker in workers if worker[2] == base_run_id]
+            if not running or running[0][1] > begin:
+                running = preceding[-1:] + running
+            running = [worker for worker in running if worker[2] not in assigned_runs]
+            assigned_runs.update(run_id for _, _, run_id in running)
+            useful = found or any(begin <= at < end for _, at in handoffs)
+            self._timeline("fuzz (1 worker)", begin, "useful" if useful else "no_result", reason,
+                           f"{len({name for name, _, _ in running})} started version(s), status {status}", ended=end,
+                           worker_run_ids=[run_id for _, _, run_id in running])
+
+        cursor, now = started, self.clock()
+        for parallel in parallels:
+            begin = max(cursor, float(parallel["started_at"]))
+            end = max(begin, float(parallel["ended_at"]) if parallel.get("ended_at") is not None else now)
+            nodes = parallel.get("nodes") or []
+            single(cursor, begin, base_run_id=next((str(node["worker_run_id"]) for node in nodes
+                                                   if node.get("node_index") == 1), ""))
+            end_reason = parallel.get("end_reason") or reason
+            useful = ((status == "VULN_FOUND" and parallel is active_parallel)
+                      or any(end_reason == "HANDOFF_TO_" + name for name, _ in handoffs))
+            self._timeline("parallel", begin, "useful" if useful else "no_result", end_reason,
+                           f"{len(nodes)} node(s)", ended=end,
+                           worker_run_ids=[str(node["worker_run_id"]) for node in nodes if node.get("node_index", 0) >= 2])
+            cursor = end
+        # A handoff can restart single-worker discovery after an earlier parallel phase.
+        if not parallels or any(at >= cursor for _, at, _ in workers):
+            single(cursor, now, found=status == "VULN_FOUND", final=True)
 
     def _mark_parallel_cleanup_pending(self) -> bool:
         if not self._parallel.active() and not (self._active_container and self._ran_parallel()):
@@ -448,6 +481,8 @@ class OnlineLinkedCoordinator:
                 return 1
             self._timeline("start worker", step_started, "ok")
             self._fuzz_started_at = self.clock()
+            self._timeline_parallel_before = {id(version["parallel"]) for version in self.state["versions"]
+                                              if "parallel" in version}
             self._consume_gate_evidence(version, deadline=deadline)
             self._drain_pending_probes()
             if not self._active_container or self.state["terminal_status"] in {"VULN_FOUND", "NOT_VERIFIED"}:
@@ -1279,7 +1314,13 @@ class OnlineLinkedCoordinator:
         self, version: dict[str, Any], *, deadline: float | None = None,
         priority_seed: Mapping[str, Any] | None = None,
     ) -> bool:
-        return self._worker_runner.start_worker(version, deadline=deadline, priority_seed=priority_seed)
+        started = self._worker_runner.start_worker(version, deadline=deadline, priority_seed=priority_seed)
+        if started:
+            if not hasattr(self, "_timeline_worker_starts"):
+                self._timeline_worker_starts = []
+            self._timeline_worker_starts.append((str(version["version"]), self._worker_started_at[str(version["version"])],
+                                                 str(version["worker_run_id"])))
+        return started
 
     def _worker_exit_code(self, timeout: float | None = None) -> int | None:
         return worker_exit_code(self._active_container, timeout=timeout, run_command=self.run_command)
