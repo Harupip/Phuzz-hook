@@ -8,13 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from core.finding_artifact import FINDING_ARTIFACT_ROOT, is_finding_run_token
+from artifacts.request_artifacts import PHP_DESCRIPTOR_COLLECTOR, expand_request_artifact
 
 
 class RuntimeBatchTimeout(RuntimeError):
     """The bounded transport did not complete before its timeout."""
 
 
-RUNTIME_BATCH_SCRIPT = r'''
+RUNTIME_BATCH_SCRIPT = PHP_DESCRIPTOR_COLLECTOR + r'''
 $runId = (string) ($argv[1] ?? '');
 $pluginSlug = (string) ($argv[2] ?? '');
 $startedAt = microtime(true);
@@ -98,10 +99,6 @@ foreach ($files as $requestPath) {
     }
     $stats['run_plugin_matches']++;
     $zendName = $requestId . '.json';
-    if (!$validRequestId($requestId)) {
-        $invalid($stats, 'INVALID_ZEND_FILENAME');
-        continue;
-    }
     $zendPath = $zendDir . '/' . $zendName;
     if (!is_file($zendPath)) {
         $stats['missing_zend']++;
@@ -131,6 +128,12 @@ foreach ($files as $requestPath) {
         $invalid($stats, 'ZEND_RUN_ID_MISMATCH');
         continue;
     }
+    try {
+        $collectDescriptors($request, $requestDir);
+    } catch (Throwable $error) {
+        $invalid($stats, $error->getMessage());
+        continue;
+    }
     $pairs[] = [
         'request_name' => $requestName,
         'request_json' => $rawRequest,
@@ -141,7 +144,7 @@ foreach ($files as $requestPath) {
 $stats['paired_count'] = count($pairs);
 $stats['duration_ms'] = round((microtime(true) - $startedAt) * 1000, 2);
 echo json_encode(
-    ['pairs' => $pairs, 'stats' => $stats],
+    ['pairs' => $pairs, 'stats' => $stats, 'descriptor_jsons' => (object) $descriptorJsons],
     JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION
 );
 '''
@@ -373,6 +376,9 @@ def read_runtime_batch(
         raise RuntimeError("RUNTIME_BATCH_INVALID_OUTPUT") from exc
     if not isinstance(envelope, Mapping) or not isinstance(envelope.get("pairs"), list):
         raise RuntimeError("RUNTIME_BATCH_INVALID_OUTPUT")
+    descriptors = envelope.pop("descriptor_jsons", {})
+    if not isinstance(descriptors, Mapping):
+        raise RuntimeError("RUNTIME_BATCH_INVALID_OUTPUT")
     for pair in envelope["pairs"]:
         if not isinstance(pair, Mapping):
             raise RuntimeError("RUNTIME_BATCH_INVALID_OUTPUT")
@@ -382,7 +388,8 @@ def read_runtime_batch(
             raise RuntimeError("RUNTIME_BATCH_INVALID_OUTPUT")
         try:
             # Decode original bytes on the host: PHP numbers can lose precision.
-            pair["request"] = json.loads(pair.pop("request_json"))
+            pair["request"] = expand_request_artifact(json.loads(pair.pop("request_json")),
+                                                       descriptor_jsons=descriptors)
             pair["zend"] = json.loads(pair.pop("zend_json"))
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("RUNTIME_BATCH_INVALID_OUTPUT") from exc

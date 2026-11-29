@@ -254,23 +254,6 @@ function __is_target_app_code(): bool  //check xem có phải code của app c�
     return false;
 }
 
-function __get_caller_info(): string
-{
-    // Lấy file:line gần nhất thuộc target app để log gọn và dễ đọc.
-    foreach (__uopz_limit_backtrace(12) as $frame) {
-        if (isset($frame['file']) && __uopz_path_matches_target($frame['file'])) {
-            return basename($frame['file']) . ':' . ($frame['line'] ?? '?');
-        }
-    }
-
-    return 'framework-core';
-}
-
-function __uopz_safe_json($data): string
-{
-    return json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-}
-
 function __uopz_now_iso8601(): string
 {
     return gmdate('c');
@@ -368,15 +351,6 @@ function __uopz_callback_repr($callback): string
     }
 
     return 'unknown_callback';
-}
-
-// callback_id la khoa de gom du lieu coverage o muc callback.
-function __uopz_callback_id($callback, $hookName = '', $priority = null): string
-{
-    $repr = __uopz_callback_repr($callback);
-
-    // callback-level identity, gắn thêm hook + priority để phân biệt cùng callback đăng ký ở nhiều nơi
-    return sha1($hookName . '|' . (string) $priority . '|' . $repr);
 }
 
 function __uopz_callback_stable_id($callback): string
@@ -785,11 +759,6 @@ function __uopz_unregister_all_callbacks(string $hookName, $priority = false, st
         $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['removed_from'] = $source;
         $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['status'] = 'removed';
     }
-}
-
-function __uopz_has_registered_callbacks(): bool
-{
-    return !empty($GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks']);
 }
 
 function __uopz_rest_hook_name(string $namespace, string $route): string
@@ -1413,12 +1382,12 @@ function __uopz_compute_blindspots(): void
 }
 
 // Ghi file qua temp + rename de tranh JSON dang do khi request bi ngat giua chung.
-function __uopz_write_json_atomic(string $path, array $data): void
+function __uopz_write_json_atomic(string $path, array $data): bool
 {
     $json = json_encode($data, JSON_UNESCAPED_UNICODE);
     if ($json === false) {
         error_log('HOOKPHUZZ_ARTIFACT_JSON_ENCODE_FAILED path=' . $path . ' reason=' . json_last_error_msg());
-        return;
+        return false;
     }
     $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
     $written = @file_put_contents($tmp, $json);
@@ -1427,13 +1396,75 @@ function __uopz_write_json_atomic(string $path, array $data): void
         @unlink($tmp);
         error_log('HOOKPHUZZ_ARTIFACT_WRITE_FAILED path=' . $path . ' expected_bytes=' . strlen($json)
             . ' written_bytes=' . ($written === false ? 'false' : $written) . ' reason=' . $reason);
-        return;
+        return false;
     }
     if (!@rename($tmp, $path)) {
         $reason = error_get_last()['message'] ?? 'rename failed';
         @unlink($tmp);
         error_log('HOOKPHUZZ_ARTIFACT_RENAME_FAILED path=' . $path . ' reason=' . $reason);
+        return false;
     }
+    return true;
+}
+
+// Descriptors are immutable; request state stays inline so later requests cannot rewrite evidence.
+function __uopz_externalize_callbacks(array $payload, string $directory): array
+{
+    if (!is_dir($directory) && !@mkdir($directory, 0777, true) && !is_dir($directory)) {
+        error_log('HOOKPHUZZ_DESCRIPTOR_WRITE_FAILED path=' . $directory);
+        return $payload;
+    }
+    $volatile = array_flip([
+        'request_id', 'endpoint', 'input_signature', 'registered_at', 'removed_at', 'removed_from',
+        'is_active', 'status', 'executed_count', 'first_seen', 'last_seen',
+        'callback_runtime_id', 'runtime_id',
+    ]);
+    $shared = $payload;
+    foreach (['registered_callbacks', 'executed_callbacks'] as $section) {
+        foreach (($payload['hook_coverage'][$section] ?? []) as $callbackId => $entry) {
+            if (!is_array($entry) || ($entry['callback_id'] ?? null) !== $callbackId
+                || array_key_exists('descriptor_hash', $entry)) {
+                return $payload;
+            }
+            $descriptor = array_diff_key($entry, $volatile);
+            $state = array_intersect_key($entry, $volatile);
+            $requestFields = [];
+            foreach (['request_id', 'endpoint', 'input_signature'] as $field) {
+                if (array_key_exists($field, $state) && array_key_exists($field, $payload)
+                    && $state[$field] === $payload[$field]) {
+                    $requestFields[] = $field;
+                    unset($state[$field]);
+                }
+            }
+            foreach (['is_active' => true, 'status' => 'registered_only', 'removed_at' => null, 'removed_from' => null] as $field => $default) {
+                if (array_key_exists($field, $state)) {
+                    $descriptor[$field] = $default;
+                    if ($state[$field] === $default) { unset($state[$field]); }
+                }
+            }
+            if (is_array($descriptor['parent_callback'] ?? null)
+                && array_key_exists('runtime_id', $descriptor['parent_callback'])) {
+                $state['parent_callback'] = ['runtime_id' => $descriptor['parent_callback']['runtime_id']];
+                unset($descriptor['parent_callback']['runtime_id']);
+            }
+            $record = ['callback' => $descriptor, 'request_fields' => $requestFields];
+            $json = json_encode($record, JSON_UNESCAPED_UNICODE);
+            if ($json === false) {
+                error_log('HOOKPHUZZ_DESCRIPTOR_WRITE_FAILED reason=encoding');
+                return $payload;
+            }
+            $hash = hash('sha256', $json);
+            $path = $directory . '/' . $hash . '.json';
+            if (!is_file($path) && !__uopz_write_json_atomic($path, $record)) {
+                error_log('HOOKPHUZZ_DESCRIPTOR_WRITE_FAILED path=' . $path);
+                return $payload;
+            }
+            $shared['hook_coverage'][$section][$callbackId] =
+                ['descriptor_hash' => $hash] + $state;
+        }
+    }
+    $shared['schema_version'] = 'uopz-request-v6';
+    return $shared;
 }
 
 // Static callbacks repeat the same full descriptor in every request artifact and can fill
@@ -1664,16 +1695,17 @@ register_shutdown_function(function () {
         return;
     }
 
-    // ĐÔNG LẠNH: Vô hiệu hóa việc PHP tự tính Total Coverage! 
-    // Python (energy.py) bây giờ mới là người giữ state in-memory và tự merge 
-    // để nhổ tận gốc cái nút thắt file I/O & JSON decode khổng lồ này.
     __uopz_update_total_coverage();
 
     // Cho phép tắt log request bằng biến môi trường để tránh nghẽn I/O (mặc định vẫn bật để xem)
     $enableRequestLog = getenv('FUZZER_ENABLE_REQUEST_LOG') !== '0' && getenv('FUZZER_ENABLE_REQUEST_LOG') !== 'false';
     if ($enableRequestLog) {
         $requestFile = $requestsDir . '/' . $GLOBALS['__uopz_request']['request_id'] . '.json';
-        __uopz_write_json_atomic($requestFile, __uopz_build_request_export());
+        $payload = __uopz_build_request_export();
+        if (in_array(strtolower((string) getenv('FUZZER_COMPACT_REQUEST_ARTIFACTS')), ['1', 'true', 'yes', 'on'], true)) {
+            $payload = __uopz_externalize_callbacks($payload, dirname($requestsDir) . '/callback-descriptors');
+        }
+        __uopz_write_json_atomic($requestFile, $payload);
     }
 });
 
@@ -1863,9 +1895,4 @@ function __uopz_describe_callback_origin($callback): array
 function __uopz_is_target_callback($callback): bool
 {
     return (bool) (__uopz_describe_callback_origin($callback)['is_target'] ?? false);
-}
-
-function __uopz_get_callback_origin_label($callback): string
-{
-    return (string) (__uopz_describe_callback_origin($callback)['caller_info'] ?? 'framework-core');
 }

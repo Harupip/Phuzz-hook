@@ -639,7 +639,8 @@ def _response_size(response: Any) -> int:
 
 def _load_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        from artifacts.request_artifacts import load_request_artifact_file
+        return load_request_artifact_file(path)
     except (OSError, json.JSONDecodeError):
         return None
 

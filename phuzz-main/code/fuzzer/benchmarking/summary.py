@@ -39,7 +39,8 @@ def _epoch_from_coverage_id(coverage_id: str) -> datetime | None:
 
 def _load_json(path: Path) -> dict[str, Any] | list[Any] | None:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        from artifacts.request_artifacts import load_request_artifact_file
+        payload = load_request_artifact_file(path)
     except (OSError, json.JSONDecodeError):
         return None
     if isinstance(payload, (dict, list)):

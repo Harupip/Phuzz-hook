@@ -853,10 +853,9 @@ class GeneratedConfigRunnerTests(unittest.TestCase):
         run_command.return_value = subprocess.CompletedProcess([], 0, '{"request_id":"one"}', "")
 
         self.assertEqual(load_request_artifact("one.json"), {"request_id": "one"})
-        self.assertEqual(
-            run_command.call_args.args[0],
-            ["docker", "compose", "exec", "-T", "web", "cat", "/shared-tmpfs/hook-coverage/requests/one.json"],
-        )
+        command = run_command.call_args.args[0]
+        self.assertEqual(command[:6], ["docker", "compose", "exec", "-T", "web", "php"])
+        self.assertEqual(command[-2:], ["--", "/shared-tmpfs/hook-coverage/requests/one.json"])
 
     @patch("hook_energy.seed_generation.generated_config_runner.time.sleep")
     def test_runner_retries_transient_artifact_read(self, sleep):

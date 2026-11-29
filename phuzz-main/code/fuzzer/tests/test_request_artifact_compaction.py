@@ -234,7 +234,8 @@ class CompactRegisteredCallbackTests(unittest.TestCase):
 
     def export(self, payload, flag):
         encoded = base64.b64encode(json.dumps(payload).encode()).decode()
-        setenv = "" if flag is None else f"putenv('FUZZER_COMPACT_REQUEST_ARTIFACTS={flag}');\n"
+        setenv = ("putenv('FUZZER_COMPACT_REQUEST_ARTIFACTS');\n" if flag is None else
+                  f"putenv('FUZZER_COMPACT_REQUEST_ARTIFACTS={flag}');\n")
         actual, _ = self.php(
             setenv + f"$GLOBALS['__uopz_request'] = json_decode(base64_decode('{encoded}'), true);\n"
             "echo json_encode(__uopz_build_request_export());"

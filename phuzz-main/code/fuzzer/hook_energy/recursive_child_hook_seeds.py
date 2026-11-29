@@ -148,7 +148,8 @@ def run_recursive_child_hook_seeds(
             artifact_path = Path(hook_coverage_dir) / str(relative_path)
             if not artifact_path.is_file():
                 continue
-            payload = json.loads(artifact_path.read_text(encoding="utf-8-sig"))
+            from artifacts.request_artifacts import load_request_artifact_file
+            payload = load_request_artifact_file(artifact_path)
             if not isinstance(payload, Mapping):
                 continue
             discovered = build_recursive_seed_report([payload], max_hook_depth=max_hook_depth)
@@ -239,7 +240,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.skip_validation and (not args.base_url or not args.hook_coverage_dir):
         raise SystemExit("--base-url and --hook-coverage-dir are required unless --skip-validation is used")
 
-    payloads = [json.loads(Path(path).read_text(encoding="utf-8-sig")) for path in args.input_file]
+    from artifacts.request_artifacts import load_request_artifact_file
+    payloads = [load_request_artifact_file(Path(path)) for path in args.input_file]
     if args.skip_validation:
         report = build_recursive_seed_report(payloads, max_hook_depth=args.max_hook_depth)
         validation = {"schema_version": 1, "summary": {"total": 0, "callback_reached": 0}, "validations": []}

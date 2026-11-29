@@ -313,7 +313,11 @@ def _registry_from_request_artifacts(hook_coverage_dir: Path) -> dict[str, Any]:
     blindspots: dict[str, dict[str, Any]] = {}
     requests_dir = hook_coverage_dir / "requests"
     for artifact in sorted(requests_dir.glob("*.json")) if requests_dir.exists() else []:
-        payload = _load_json(artifact)
+        from artifacts.request_artifacts import load_request_artifact_file
+        try:
+            payload = load_request_artifact_file(artifact)
+        except (OSError, json.JSONDecodeError):
+            continue
         if not isinstance(payload, Mapping):
             continue
         coverage = payload.get("hook_coverage", {})

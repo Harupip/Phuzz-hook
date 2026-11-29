@@ -15,6 +15,42 @@ UOPZ registration/execution and request evidence live under
 `/shared-tmpfs/hook-coverage/requests/`. The runner mounts the shared volume at
 both roots and resets runtime artifacts before a campaign.
 
+With `FUZZER_COMPACT_REQUEST_ARTIFACTS=1` (the Compose default), new request
+artifacts use `uopz-request-v6`. Immutable callback descriptors are written once
+under `hook-coverage/callback-descriptors/<sha256>.json`; request callback maps
+contain `descriptor_hash` plus request-specific state. A changed descriptor gets
+a new hash, so later requests cannot change earlier evidence. Files are published
+atomically before the request; descriptor write failure falls back to a
+self-contained v4 request. Setting the flag to `0` retains full v4 artifacts.
+
+V6 descriptors wrap static metadata in `callback` and declare `request_fields`
+bindings for `request_id`, `endpoint` and `input_signature` when their values
+strictly match the request root. Those values are restored from the root rather
+than repeated per callback. Present default state values are stored once in the
+descriptor; callback-specific exceptions remain inline. Key presence, value types
+and parent runtime lineage survive expansion unchanged.
+
+Python consumers use `artifacts.request_artifacts.load_request_artifact_file()`
+to restore v4 evidence, including runtime registration lineage and REST metadata.
+Missing, corrupt or mismatched descriptors are rejected. Docker batch and replay
+readers restore full requests before archiving them, preserving large JSON
+integers. When copying raw v5/v6 requests, copy `callback-descriptors/` beside the
+`requests/` directory as well; the benchmark and WordPress proof archivers do
+this automatically. Candidate cleanup keeps shared descriptors; campaign reset
+removes the entire hook-coverage directory. Existing v3/v4/v5 files still load.
+
+On 2026-11-29, an offline round-trip check of 40 recorded WPForms requests reduced
+request JSON from 22,420,645 to 8,560,422 bytes. Shared descriptors added 421,653
+bytes (506 files); total JSON reduction was 59.94%. Including descriptor file
+block allocation, the measured reduction was 52.57%. These measurements cover
+the request format change, not a new fuzz campaign or cleanup of existing files.
+
+A second 40-request check on 2026-11-29 verified the v6 refinement against live
+v5 artifacts: request JSON fell from 8,254,550 to 5,673,474 bytes (31.27% more).
+V6 shared descriptors added 488,382 JSON bytes across 517 files. All expanded
+payloads matched their original v4 equivalents exactly. Existing live artifacts
+were only read; they were not migrated or removed.
+
 By default, the container is built using the PHP version 8, but a PHP 7 version also exists. If you need PHP 7, change `dockerfile: Dockerfile` to `dockerfile: Dockerfile.php7` in the docker-compose.yml.
 
 ## Applications

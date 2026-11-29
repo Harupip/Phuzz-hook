@@ -334,6 +334,60 @@ function Copy-WebRequestArtifact {
         if ($LASTEXITCODE -ne 0) { continue }
         try { $artifact = (($raw -join "`n") | ConvertFrom-Json) } catch { continue }
         if ([string]$artifact.request_id -eq $RequestId) {
+            if ($artifact.schema_version -in @('uopz-request-v5', 'uopz-request-v6')) {
+                $descriptorDir = Join-Path (Split-Path -Parent (Split-Path -Parent $OutputPath)) 'callback-descriptors'
+                New-Item -ItemType Directory -Path $descriptorDir -Force | Out-Null
+                $webId = (& $ComposeArgs[0] $ComposeArgs[1..($ComposeArgs.Count - 1)] ps -q web).Trim()
+                docker cp "${webId}:/shared-tmpfs/hook-coverage/callback-descriptors/." $descriptorDir | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'Could not archive callback descriptors for request proof.' }
+                foreach ($section in @('registered_callbacks', 'executed_callbacks')) {
+                    if ($artifact.hook_coverage.$section -is [array] -and $artifact.hook_coverage.$section.Count -eq 0) {
+                        continue
+                    }
+                    foreach ($entry in $artifact.hook_coverage.$section.PSObject.Properties) {
+                        $state = $entry.Value
+                        $hash = [string]$state.descriptor_hash
+                        if ($hash -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid callback descriptor hash.' }
+                        $descriptorPath = Join-Path $descriptorDir "$hash.json"
+                        if ((Get-FileHash -LiteralPath $descriptorPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
+                            throw 'Callback descriptor hash mismatch.'
+                        }
+                        $record = Get-Content -LiteralPath $descriptorPath -Raw | ConvertFrom-Json
+                        $descriptor = $record
+                        if ($artifact.schema_version -eq 'uopz-request-v6') {
+                            $descriptor = $record.callback
+                            if ($descriptor -isnot [pscustomobject] -or $record.request_fields -isnot [array]) {
+                                throw 'Invalid callback descriptor context.'
+                            }
+                            $boundFields = @{}
+                            foreach ($contextField in $record.request_fields) {
+                                if ($contextField -isnot [string] -or @('request_id', 'endpoint', 'input_signature') -cnotcontains $contextField -or $boundFields.ContainsKey($contextField)) {
+                                    throw 'Invalid callback descriptor context field.'
+                                }
+                                $contextValue = $artifact.PSObject.Properties[$contextField]
+                                if ($null -eq $contextValue -or $null -ne $state.PSObject.Properties[$contextField] -or $null -ne $descriptor.PSObject.Properties[$contextField]) {
+                                    throw 'Missing or conflicting callback descriptor context.'
+                                }
+                                $descriptor | Add-Member -NotePropertyName $contextField -NotePropertyValue $contextValue.Value
+                                $boundFields[$contextField] = $true
+                            }
+                        }
+                        if ($descriptor.callback_id -cne $entry.Name) { throw 'Callback descriptor identity mismatch.' }
+                        foreach ($field in $state.PSObject.Properties) {
+                            if ($field.Name -eq 'parent_callback' -and $descriptor.parent_callback) {
+                                foreach ($parentField in $field.Value.PSObject.Properties) {
+                                    $descriptor.parent_callback | Add-Member -NotePropertyName $parentField.Name -NotePropertyValue $parentField.Value -Force
+                                }
+                                continue
+                            }
+                            if ($field.Name -ne 'descriptor_hash') {
+                                $descriptor | Add-Member -NotePropertyName $field.Name -NotePropertyValue $field.Value -Force
+                            }
+                        }
+                        $entry.Value = $descriptor
+                    }
+                }
+            }
             New-Item -ItemType Directory -Path (Split-Path -Parent $OutputPath) -Force | Out-Null
             ($raw -join "`n") | Set-Content -LiteralPath $OutputPath -Encoding UTF8
             return $artifact

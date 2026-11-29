@@ -124,11 +124,10 @@ class HookEnergyTracker:
             path_str = str(path)
             if path_str in self._indexed_request_files:
                 continue
-            self._indexed_request_files.add(path_str)
-
             payload = self._read_json(path)
             if payload is None:
                 continue
+            self._indexed_request_files.add(path_str)
 
             coverage_id = self._extract_coverage_id(payload)
             if not coverage_id:
@@ -152,7 +151,8 @@ class HookEnergyTracker:
 
     def _read_json(self, path: Path) -> Optional[dict]:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            from artifacts.request_artifacts import load_request_artifact_file
+            payload = load_request_artifact_file(path)
         except (OSError, json.JSONDecodeError):
             return None
         return payload if isinstance(payload, dict) else None

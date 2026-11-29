@@ -89,10 +89,13 @@ def list_request_artifacts() -> set[str]:
 
 
 def load_request_artifact(name: str) -> Any:
+    from artifacts.request_artifacts import REQUEST_READ_SCRIPT, decode_request_transport
+
     if Path(name).name != name:
         raise ValueError(f"Invalid request artifact name: {name}")
     result = subprocess.run(
-        ["docker", "compose", "exec", "-T", "web", "cat", f"{REQUESTS_DIR}/{name}"],
+        ["docker", "compose", "exec", "-T", "web", "php", "-d", "display_errors=0",
+         "-d", "log_errors=1", "-r", REQUEST_READ_SCRIPT, "--", f"{REQUESTS_DIR}/{name}"],
         timeout=30,
         check=False,
         capture_output=True,
@@ -101,7 +104,7 @@ def load_request_artifact(name: str) -> Any:
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"Could not read request artifact: {name}")
     try:
-        return json.loads(result.stdout)
+        return decode_request_transport(result.stdout)
     except json.JSONDecodeError as exc:
         size = len(result.stdout.encode("utf-8"))
         raise RuntimeError(f"REQUEST_JSON_INVALID path={REQUESTS_DIR}/{name} bytes={size} reason={exc}") from exc
@@ -221,7 +224,8 @@ def read_correlated_artifact_pair(
     request_path = Path(request_dir) / f"{request_id}.json"
     zend_path = Path(zend_dir) / f"{request_id}.json"
     try:
-        request_payload = json.loads(filesystem_path(request_path).read_text(encoding="utf-8-sig"))
+        from artifacts.request_artifacts import load_request_artifact_file
+        request_payload = load_request_artifact_file(request_path)
     except FileNotFoundError:
         return reject("missing_request_artifact")
     except (OSError, ValueError, json.JSONDecodeError):
