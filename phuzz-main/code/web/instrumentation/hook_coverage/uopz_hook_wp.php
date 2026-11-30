@@ -1455,7 +1455,8 @@ function __uopz_externalize_callbacks(array $payload, string $directory): array
             }
             $hash = hash('sha256', $json);
             $path = $directory . '/' . $hash . '.json';
-            if (!is_file($path) && !__uopz_write_json_atomic($path, $record)) {
+            // The name is the content hash, so a file another publisher created holds the same bytes.
+            if (!is_file($path) && !__uopz_write_json_atomic($path, $record) && !is_file($path)) {
                 error_log('HOOKPHUZZ_DESCRIPTOR_WRITE_FAILED path=' . $path);
                 return $payload;
             }
