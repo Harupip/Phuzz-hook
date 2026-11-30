@@ -48,6 +48,7 @@ from online_linked.coordination.probe_results import (
 )
 from online_linked.coordination.replay_request import restore_request_values
 from online_linked.coordination.runtime_discovery import merge_registry_callback
+from online_linked.coordination.timeline import append_timeline_row
 from online_linked.coordination.version_record import new_version_record
 from online_linked.coordination.request_matching import (
     _is_ajax,
@@ -245,6 +246,8 @@ class OnlineLinkedCoordinator:
         storage_id = hashlib.sha256(self.legacy_run_id.encode("utf-8")).hexdigest()[:16]
         evidence_root = Path(campaign_dir) / "campaigns" if campaign_dir is not None else self.output_root / "online-linked"
         self.run_dir = evidence_root / storage_id
+        # One timeline per batch; a standalone candidate keeps its own.
+        self.timeline_path = (Path(campaign_dir) if campaign_dir is not None else self.run_dir) / "timeline.jsonl"
         self.config_dir = self.config_root / "online-linked" / self.plugin_slug / storage_id
         if registry is not None:
             self.registry = dict(registry)
@@ -304,6 +307,7 @@ class OnlineLinkedCoordinator:
         self._failure = False
 
     def run(self) -> int:
+        self._timeline_worker_starts: list[tuple[str, float, str]] = []
         try:
             result = self._run_candidate()
         finally:
@@ -314,7 +318,75 @@ class OnlineLinkedCoordinator:
                 finally:
                     # Mark even when stopping raised, so the campaign sees nodes may still run.
                     self._mark_parallel_cleanup_pending()
+            try:
+                self._timeline_fuzz_rows()
+            except Exception as exc:  # notes only: never change the verdict or hide the candidate's error
+                print(f"TIMELINE_ROWS_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1 if self.state.get("terminal_reason") == "PARALLEL_CLEANUP_PENDING" else result
+
+    def _timeline(self, step: str, started: float, result: str, reason: str = "", note: str = "",
+                  *, ended: float | None = None, worker_run_ids: Sequence[str] | None = None) -> None:
+        """Append one finished step to the batch timeline (notes only, see coordination/timeline.py)."""
+        path = getattr(self, "timeline_path", None)
+        if path is None:
+            return
+        now = self.clock()
+        append_timeline_row(path, {
+            "run_id": self.legacy_run_id, "step": step, "started_at": time.time() - (now - started),
+            "seconds": round(max(0.0, (now if ended is None else ended) - started), 3),
+            "result": result, "reason": str(reason or ""), "note": note,
+            **({"worker_run_ids": list(worker_run_ids)} if worker_run_ids is not None else {}),
+        })
+
+    def _timeline_fuzz_rows(self) -> None:
+        started = getattr(self, "_fuzz_started_at", None)
+        if started is None:
+            return
+        self._fuzz_started_at = None
+        status, reason = self.state.get("terminal_status"), self.state.get("terminal_reason")
+        workers = getattr(self, "_timeline_worker_starts", [])
+        handoffs = [(name, at) for name, at, _ in workers[1:] if name != workers[0][0]]
+        old_parallel = getattr(self, "_timeline_parallel_before", set())
+        parallels = sorted((version["parallel"] for version in self.state.get("versions", [])
+                            if isinstance(version.get("parallel"), Mapping)
+                            and id(version["parallel"]) not in old_parallel
+                            and version["parallel"].get("started_at") is not None),
+                           key=lambda item: float(item["started_at"]))
+        active_parallel = (self._version(self._active_version) or {}).get("parallel") if self._active_version else None
+        assigned_runs: set[str] = set()
+
+        def single(begin: float, end: float, *, found: bool = False, final: bool = False,
+                   base_run_id: str = "") -> None:
+            preceding = [worker for worker in workers if worker[1] < begin]
+            running = [worker for worker in workers if begin <= worker[1] < end or final and worker[1] == end]
+            if begin == end and base_run_id:
+                running = [worker for worker in workers if worker[2] == base_run_id]
+            if not running or running[0][1] > begin:
+                running = preceding[-1:] + running
+            running = [worker for worker in running if worker[2] not in assigned_runs]
+            assigned_runs.update(run_id for _, _, run_id in running)
+            useful = found or any(begin <= at < end for _, at in handoffs)
+            self._timeline("fuzz (1 worker)", begin, "useful" if useful else "no_result", reason,
+                           f"{len({name for name, _, _ in running})} started version(s), status {status}", ended=end,
+                           worker_run_ids=[run_id for _, _, run_id in running])
+
+        cursor, now = started, self.clock()
+        for parallel in parallels:
+            begin = max(cursor, float(parallel["started_at"]))
+            end = max(begin, float(parallel["ended_at"]) if parallel.get("ended_at") is not None else now)
+            nodes = parallel.get("nodes") or []
+            single(cursor, begin, base_run_id=next((str(node["worker_run_id"]) for node in nodes
+                                                   if node.get("node_index") == 1), ""))
+            end_reason = parallel.get("end_reason") or reason
+            useful = ((status == "VULN_FOUND" and parallel is active_parallel)
+                      or any(end_reason == "HANDOFF_TO_" + name for name, _ in handoffs))
+            self._timeline("parallel", begin, "useful" if useful else "no_result", end_reason,
+                           f"{len(nodes)} node(s)", ended=end,
+                           worker_run_ids=[str(node["worker_run_id"]) for node in nodes if node.get("node_index", 0) >= 2])
+            cursor = end
+        # A handoff can restart single-worker discovery after an earlier parallel phase.
+        if not parallels or any(at >= cursor for _, at, _ in workers):
+            single(cursor, now, found=status == "VULN_FOUND", final=True)
 
     def _mark_parallel_cleanup_pending(self) -> bool:
         if not self._parallel.active() and not (self._active_container and self._ran_parallel()):
@@ -373,6 +445,7 @@ class OnlineLinkedCoordinator:
                 self.state["terminal_status"] = "NOT_VERIFIED"
                 self.state["terminal_reason"] = "V0_PREREQUISITE_GATE_FAILED"
                 self._write_state()
+                self._timeline("config v0", config_generation_started_at, "no_result", "V0_PREREQUISITE_GATE_FAILED")
                 return 2
             if not resumed:
                 item, config, target_key = selected
@@ -391,16 +464,28 @@ class OnlineLinkedCoordinator:
                 if initial_identity not in self.state["queued_candidate_ids"]:
                     self.state["queued_candidate_ids"].append(initial_identity)
                 deadline = self._candidate_deadline()
+                self._timeline("config v0", config_generation_started_at, "ok")
+            step_started = self.clock()
             if not self._gate_v0(version, config, deadline=deadline):
                 self._mark_campaign_expired_if_needed()
                 self._write_state()
-                return 0 if self.state["terminal_status"] == "VULN_FOUND" else 2
+                found = self.state["terminal_status"] == "VULN_FOUND"
+                self._timeline("gate v0 (callback baseline)", step_started, "useful" if found else "no_result",
+                               self.state["terminal_reason"] or version.get("terminal_reason"))
+                return 0 if found else 2
+            self._timeline("gate v0 (callback baseline)", step_started, "useful")
+            step_started = self.clock()
             if not self._start_worker(version, deadline=deadline):
                 self._mark_campaign_expired_if_needed()
                 self.state["terminal_status"] = "NOT_VERIFIED"
                 self.state["terminal_reason"] = version.get("terminal_reason") or "V0_WORKER_START_FAILED"
                 self._write_state()
+                self._timeline("start worker", step_started, "error", self.state["terminal_reason"])
                 return 1
+            self._timeline("start worker", step_started, "ok")
+            self._fuzz_started_at = self.clock()
+            self._timeline_parallel_before = {id(version["parallel"]) for version in self.state["versions"]
+                                              if "parallel" in version}
             self._consume_gate_evidence(version, deadline=deadline)
             self._drain_pending_probes()
             if not self._active_container or self.state["terminal_status"] in {"VULN_FOUND", "NOT_VERIFIED"}:
@@ -973,8 +1058,9 @@ class OnlineLinkedCoordinator:
             ], parent)
             self._record_event({**discovery, "event_id": "", "status": "DEFERRED", "reason": defer_reason})
             return None
+        replay_started, child, active_before = self.clock(), None, self._active_version
         try:
-            return self._build_and_hand_off_child(
+            child = self._build_and_hand_off_child(
                 parent=parent, evidence=evidence, raw_report=raw_report, result=result, seed=seed,
                 deadline=deadline, discovery=discovery, new_parameters=new_parameters,
                 proposed_parameters=proposed_parameters, evidence_by_parameter=evidence_by_parameter,
@@ -983,6 +1069,17 @@ class OnlineLinkedCoordinator:
         finally:
             if owns_pause:
                 self._resume_parent()
+        if owns_pause:  # a nested replay is part of the outer handoff's row
+            # Useful only when a new version took over the worker; a child that never got built
+            # leaves its reason on the last recorded event.
+            passed = self._active_version != active_before
+            reason = (child.get("terminal_reason") or child.get("status")) if isinstance(child, Mapping) else (
+                (self.state["events"][-1] if self.state["events"] else {}).get("reason"))
+            self._timeline(f"replay handoff from {parent['version']}", replay_started,
+                           "useful" if passed else "no_result", "" if passed else reason,
+                           f"-> {self._active_version}, +{len(new_parameters)} param(s)" if passed
+                           else f"+{len(new_parameters)} param(s)")
+        return child
 
     def _build_and_hand_off_child(
         self,
@@ -1225,7 +1322,13 @@ class OnlineLinkedCoordinator:
         self, version: dict[str, Any], *, deadline: float | None = None,
         priority_seed: Mapping[str, Any] | None = None,
     ) -> bool:
-        return self._worker_runner.start_worker(version, deadline=deadline, priority_seed=priority_seed)
+        started = self._worker_runner.start_worker(version, deadline=deadline, priority_seed=priority_seed)
+        if started:
+            if not hasattr(self, "_timeline_worker_starts"):
+                self._timeline_worker_starts = []
+            self._timeline_worker_starts.append((str(version["version"]), self._worker_started_at[str(version["version"])],
+                                                 str(version["worker_run_id"])))
+        return started
 
     def _worker_exit_code(self, timeout: float | None = None) -> int | None:
         return worker_exit_code(self._active_container, timeout=timeout, run_command=self.run_command)
@@ -1285,6 +1388,13 @@ class OnlineLinkedCoordinator:
         filesystem_path(self.events_path.parent).mkdir(parents=True, exist_ok=True)
         with filesystem_path(self.events_path).open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+        if item.get("kind") == "PARAMETER_PROBE" and isinstance(item.get("timing"), Mapping):
+            # Only finished probes carry timing; start and skip events are not trials.
+            parameter = item.get("parameter")
+            name = parameter.get("name") if isinstance(parameter, Mapping) else parameter
+            useful = item.get("status") == "ACCEPTED"
+            self._timeline(f"probe {name or '?'}", self.clock() - float(item["timing"].get("total") or 0.0),
+                           "useful" if useful else "no_result", "" if useful else item.get("reason"))
         if checkpoint:
             self._write_state()
         return item

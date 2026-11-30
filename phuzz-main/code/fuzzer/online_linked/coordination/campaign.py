@@ -32,6 +32,7 @@ from online_linked.coordination.parallel_runner import (
     checkpoint_parallel_cleanup_pending,
 )
 from core.finding_artifact import is_finding_run_token
+from online_linked.coordination.timeline import append_timeline_row, render_timeline_markdown
 from online_linked.evidence import collect_finding_artifacts, purge_runtime_artifacts
 from online_linked.export import export_online_linked_batch
 
@@ -352,12 +353,16 @@ def run_online_linked(args: argparse.Namespace) -> int:
                         continue
                     artifacts[run_id] = (artifact, path)
         by_type: Counter = Counter()
-        for artifact, _ in artifacts.values():
+        by_worker: Counter = Counter()  # extra parallel nodes are named <base run ID>-n<index>
+        for run_id, (artifact, _) in artifacts.items():
             by_type.update(str(finding.get("vuln_type") or "unknown") if isinstance(finding, Mapping) else "unknown"
                            for finding in artifact.get("findings") or [])
+            by_worker["parallel_nodes" if re.search(r"-n\d+$", run_id) else "base"] += len(artifact.get("findings") or [])
         record["vulnerability_findings"] = {
             "status": "failed" if errors or unreadable else "done", "count": sum(by_type.values()),
             "by_type": dict(sorted(by_type.items())),
+            "by_worker": {"base": by_worker["base"], "parallel_nodes": by_worker["parallel_nodes"]},
+            "by_run": {run_id: len(artifact.get("findings") or []) for run_id, (artifact, _) in artifacts.items()},
             "artifacts": [str(path) for _, (_, path) in sorted(artifacts.items()) if path is not None],
             "unreadable": unreadable, **({"error": "; ".join(errors)} if errors else {}),
         }
@@ -557,6 +562,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
         active_entry = None
         if candidate_record not in batch_state["candidates"]:
             batch_state["candidates"].append(candidate_record)
+        post_started = time.monotonic()
         # Programmatic callers without the attribute skip it; the CLI defaults to collecting.
         if getattr(args, "collect_findings", False):
             collect_candidate_findings(candidate_record)
@@ -571,6 +577,21 @@ def run_online_linked(args: argparse.Namespace) -> int:
         checkpoint()
         if purge_due:
             purge_candidate_artifacts(candidate_record)
+        findings, purge = candidate_record.get("vulnerability_findings"), candidate_record.get("runtime_artifact_purge")
+        if findings or purge:
+            failed = [record.get("error") or "FAILED" for record in (findings, purge)
+                      if record and record.get("status") == "failed"]
+            append_timeline_row(batch_dir / "timeline.jsonl", {
+                "run_id": candidate_record["run_id"], "step": "collect findings + purge",
+                "started_at": time.time() - (time.monotonic() - post_started),
+                "seconds": round(time.monotonic() - post_started, 3),
+                "result": "error" if failed else "ok", "reason": "; ".join(failed),
+                "note": f"{(findings or {}).get('count', 0)} finding(s)" if findings else "",
+                **({"findings_fuzz": findings["by_worker"]["base"],
+                    "findings_parallel": findings["by_worker"]["parallel_nodes"],
+                    "findings_by_run": findings.get("by_run", {})}
+                   if findings and isinstance(findings.get("by_worker"), Mapping) else {}),
+            })
         if (candidate_record.get("terminal_status") == "PARTIAL"
                 and candidate_record.get("terminal_reason") == "PARALLEL_CLEANUP_PENDING"):
             batch_state["campaign_status"] = "PARALLEL_CLEANUP_PENDING"
@@ -593,6 +614,12 @@ def run_online_linked(args: argparse.Namespace) -> int:
         ]))
 
     checkpoint()
+    try:
+        render_timeline_markdown(batch_dir / "timeline.jsonl", batch_dir / "timeline.md", titles={
+            str(row.get("run_id")): f"#{row.get('index')} {row.get('hook_name') or ''} ({row.get('terminal_status')})"
+            for row in batch_state["candidates"]})
+    except Exception as exc:
+        print(f"TIMELINE_RENDER_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
     try:
         export_online_linked_batch(batch_state_path)
     except Exception as exc:
