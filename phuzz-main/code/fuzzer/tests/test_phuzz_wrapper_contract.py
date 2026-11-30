@@ -2,11 +2,69 @@ import unittest
 import shutil
 import subprocess
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parents[2]
 
 class PhuzzWrapperContractTests(unittest.TestCase):
+
+    def test_admin_init_bootstrap_accepts_unknown_action_before_seed_snapshot(self):
+        source = (CODE_DIR / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("function Invoke-ZendAdminInitBootstrap", source)
+        function = "function Invoke-ZendAdminInitBootstrap" + source.split(
+            "function Invoke-ZendAdminInitBootstrap", 1
+        )[1].split("\nfunction ", 1)[0]
+        call = 'Invoke-ZendAdminInitBootstrap -Url "http://localhost:8080" -LegacyRunId $legacyRunId'
+        self.assertLess(source.index(call), source.index("Export-LiveSeedSuggestions -ScriptRoot"))
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            status = 400
+
+            def do_GET(self):
+                requests.append((self.path, dict(self.headers)))
+                self.send_response(self.status)
+                self.end_headers()
+                self.wfile.write(b"0")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                probe = Path(directory) / "admin-init-bootstrap.ps1"
+                probe.write_text(
+                    '$ErrorActionPreference = "Stop"\n' + function +
+                    f'\nInvoke-ZendAdminInitBootstrap -Url "http://127.0.0.1:{server.server_port}" -LegacyRunId "test-run"\n',
+                    encoding="utf-8",
+                )
+                for shell in ("powershell", "pwsh"):
+                    for status in (200, 400, 500):
+                        with self.subTest(shell=shell, status=status):
+                            Handler.status = status
+                            result = subprocess.run(
+                                [shell, "-NoProfile", "-NonInteractive", "-File", str(probe)],
+                                capture_output=True, text=True, timeout=30,
+                            )
+                            if status == 500:
+                                self.assertNotEqual(result.returncode, 0)
+                            else:
+                                self.assertEqual(result.returncode, 0, result.stderr)
+                                self.assertIn(f"status={status}", result.stdout)
+                            path, headers = requests[-1]
+                            self.assertEqual(path, "/wp-admin/admin-ajax.php?action=hookphuzz_admin_init_probe")
+                            self.assertEqual(headers["X-HookPhuzz-Run-ID"], "test-run")
+                            self.assertEqual(headers["X-Fuzzer-Covid"], "test-run-admin-init-bootstrap")
+                            self.assertEqual(headers["X-HookPhuzz-Auth-Context"], "authenticated")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_comparison_prompt_env_and_success_only_handoff(self):
         with tempfile.TemporaryDirectory() as directory:

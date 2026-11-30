@@ -208,6 +208,34 @@ function Invoke-ZendRestRouteBootstrap {
     throw "Zend REST route bootstrap failed for ${Url}: unexpected HTTP status $($response.StatusCode)"
 }
 
+function Invoke-ZendAdminInitBootstrap {
+    param([string]$Url, [string]$LegacyRunId)
+
+    $requestId = "$LegacyRunId-admin-init-bootstrap"
+    $headers = @{
+        "X-Fuzzer-Covid" = $requestId
+        "X-HookPhuzz-Request-ID" = $requestId
+        "X-HookPhuzz-Run-ID" = $LegacyRunId
+        "X-HookPhuzz-Auth-Context" = "authenticated"
+    }
+    try {
+        $response = Invoke-WebRequest `
+            -Uri "$Url/wp-admin/admin-ajax.php?action=hookphuzz_admin_init_probe" `
+            -Headers $headers -UseBasicParsing -TimeoutSec 20
+    } catch {
+        $response = $_.Exception.Response
+        if ($null -eq $response) {
+            throw "Zend admin_init bootstrap request failed: $($_.Exception.Message)"
+        }
+    }
+    $statusCode = [int]$response.StatusCode
+    # WordPress calls admin_init before rejecting the unknown probe action with HTTP 400.
+    if ($statusCode -notin @(200, 400)) {
+        throw "Zend admin_init bootstrap request failed: status=$statusCode"
+    }
+    Write-Host "Zend admin_init bootstrap request completed: status=$statusCode request_id=$requestId"
+}
+
 function Invoke-ZendAdminPostFixtureProbe {
     param(
         [string]$Url,
@@ -807,6 +835,7 @@ try {
 
     if ($UseZendDiscovery) {
         Invoke-ZendRestRouteBootstrap -Url "http://localhost:8080/?rest_route=/"
+        Invoke-ZendAdminInitBootstrap -Url "http://localhost:8080" -LegacyRunId $legacyRunId
         if ($PluginSlug -eq "hp-ap") {
             Invoke-ZendAdminPostFixtureProbe -Url "http://localhost:8080" -LegacyRunId $legacyRunId
         }
