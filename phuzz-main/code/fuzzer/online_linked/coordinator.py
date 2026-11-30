@@ -318,7 +318,10 @@ class OnlineLinkedCoordinator:
                 finally:
                     # Mark even when stopping raised, so the campaign sees nodes may still run.
                     self._mark_parallel_cleanup_pending()
-            self._timeline_fuzz_rows()
+            try:
+                self._timeline_fuzz_rows()
+            except Exception as exc:  # notes only: never change the verdict or hide the candidate's error
+                print(f"TIMELINE_ROWS_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1 if self.state.get("terminal_reason") == "PARALLEL_CLEANUP_PENDING" else result
 
     def _timeline(self, step: str, started: float, result: str, reason: str = "", note: str = "",

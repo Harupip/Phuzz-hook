@@ -329,6 +329,43 @@ class CoordinatorTimelineTests(unittest.TestCase):
                                     "run-v0-resume-1-activation-2", "run-v3"])
 
 
+class TimelineNeverBreaksRunTests(unittest.TestCase):
+    """Timeline rows are notes: a bug in them must not change a candidate's verdict or hide its error."""
+
+    def run_with_broken_rows(self, run_candidate):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = bare_coordinator(Path(tmp))
+            coordinator._run_candidate = run_candidate
+            coordinator._mark_parallel_cleanup_pending = lambda: False
+
+            def broken_rows():
+                raise KeyError("worker_run_id")
+
+            coordinator._timeline_fuzz_rows = broken_rows
+            stderr = io.StringIO()
+            with patch.object(OnlineLinkedCoordinator, "_parallel",
+                              new=property(lambda self: SimpleNamespace(active=lambda: False))), \
+                    redirect_stderr(stderr):
+                try:
+                    return coordinator.run(), None, stderr.getvalue()
+                except Exception as exc:  # noqa: BLE001 - the test inspects what escaped
+                    return None, exc, stderr.getvalue()
+
+    def test_broken_timeline_rows_keep_the_candidate_result(self):
+        # Before the guard, run() raised and the campaign recorded CANDIDATE_FAILED / NOT_VERIFIED.
+        result, error, stderr = self.run_with_broken_rows(lambda: 0)
+        self.assertEqual((result, error), (0, None))
+        self.assertIn("TIMELINE_ROWS_FAILED", stderr)
+
+    def test_broken_timeline_rows_do_not_hide_the_candidates_own_error(self):
+        def failing_candidate():
+            raise ValueError("candidate boom")
+
+        _, error, _ = self.run_with_broken_rows(failing_candidate)
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(str(error), "candidate boom")
+
+
 class CampaignTimelineTests(unittest.TestCase):
     def test_timeline_render_failure_does_not_prevent_real_export(self):
         for error in (PermissionError("locked timeline"), ValueError("invalid timeline timestamp")):
