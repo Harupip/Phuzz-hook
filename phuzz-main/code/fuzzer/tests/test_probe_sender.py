@@ -544,6 +544,8 @@ class ProbeSenderTests(unittest.TestCase):
             self.assertIn("send_http", result["timing"])
             self.assertIn("wait_artifacts", result["timing"])
             self.assertIn("total", result["timing"])
+            # The child replay redirect gate compares the Location origin to this URL; without it every 3xx fails.
+            self.assertEqual(result["target_url"], "http://web/admin-ajax.php")
 
     def test_send_and_wait_does_not_follow_redirect_and_preserves_request_identity(self):
         hits = []

@@ -437,13 +437,15 @@ def send_and_wait(
         "callback_reached": bool(validation["expected_callback_reached"]),
         "validation_status": validation["status"],
         "validation_reason": validation["reason"],
+        # The child replay redirect gate checks the Location origin against the URL actually sent.
+        "target_url": str(getattr(prepared, "url", "") or ""),
     })
     request_response = pair["request"].get("response")
     request_identity_conflict = any(
         item.get("artifact") == "request" for item in correlation.get("identity_conflicts", [])
     )
     result["diagnostics"] = http_diagnostics(
-        **response_info, target_url=str(getattr(prepared, "url", "") or ""),
+        **response_info, target_url=result["target_url"],
         callback_reached=result["callback_reached"] if candidate["callback_id"] and not request_identity_conflict
         and has_callback_execution_evidence(pair["request"]) else None,
         transport_outcome=transport_outcome,
