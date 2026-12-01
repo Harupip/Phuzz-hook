@@ -208,6 +208,36 @@ function Invoke-ZendRestRouteBootstrap {
     throw "Zend REST route bootstrap failed for ${Url}: unexpected HTTP status $($response.StatusCode)"
 }
 
+function Invoke-ZendAdminAjaxBootstrap {
+    param([string]$Url)
+
+    # Only admin-ajax.php sets DOING_AJAX and then fires admin_init, so plugins that register
+    # wp_ajax_* hooks only for AJAX requests do it here. The unknown action ends with 400 "0".
+    $endpoint = "$Url/wp-admin/admin-ajax.php"
+    $statusCode = $null
+    try {
+        $response = Invoke-WebRequest `
+            -Uri $endpoint `
+            -Method Post `
+            -Body @{ action = "hookphuzz_registry_probe" } `
+            -UseBasicParsing `
+            -TimeoutSec 30
+        $statusCode = [int]$response.StatusCode
+    } catch {
+        if ($_.Exception.Response) {
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
+        }
+        if ($null -eq $statusCode) {
+            throw "Zend admin-ajax bootstrap failed for ${endpoint}: $($_.Exception.Message)"
+        }
+    }
+    if ($statusCode -ge 500) {
+        Write-Warning "Zend admin-ajax bootstrap got status=$statusCode from ${endpoint}; hooks a plugin registers after the error are missing from the registry."
+        return
+    }
+    Write-Host "Zend admin-ajax bootstrap completed: $endpoint status=$statusCode"
+}
+
 function Invoke-ZendAdminPostFixtureProbe {
     param(
         [string]$Url,
@@ -807,6 +837,7 @@ try {
 
     if ($UseZendDiscovery) {
         Invoke-ZendRestRouteBootstrap -Url "http://localhost:8080/?rest_route=/"
+        Invoke-ZendAdminAjaxBootstrap -Url "http://localhost:8080"
         if ($PluginSlug -eq "hp-ap") {
             Invoke-ZendAdminPostFixtureProbe -Url "http://localhost:8080" -LegacyRunId $legacyRunId
         }
