@@ -47,4 +47,24 @@ $expectedEvents[] = [
 if (($GLOBALS['__uopz_request']['guard_redirect_events'] ?? []) !== $expectedEvents) {
     throw new Exception('missing or unexpected guard and redirect evidence');
 }
+// wp_verify_nonce($_REQUEST['nonce'], ...) alone (e.g. Ninja Forms OAuth): the gate needs the
+// override's own read of that field to know when the guard ran. Name it only when one field holds the value.
+$GLOBALS['callback_metadata'] = ['callback_id' => 'fixture'];
+$GLOBALS['__uopz_request']['guard_redirect_events'] = [];
+$_REQUEST = ['nonce' => 'nonce-value', 'client_id' => 'client'];
+wp_verify_nonce($_REQUEST['nonce'], 'action');
+$_REQUEST = ['nonce' => 'same', 'client_id' => 'same']; // ambiguous: which field is the nonce?
+wp_verify_nonce('same', 'action');
+$_REQUEST = ['client_id' => 'client']; // nonce not from the request
+wp_verify_nonce('stored', 'action');
+$nonceFields = array_values(array_filter(
+    $GLOBALS['__uopz_request']['guard_redirect_events'], static fn($event) => $event['kind'] === 'nonce_field'
+));
+$expectedNonceFields = $strict ? [] : [[
+    'kind' => 'nonce_field', 'function' => 'wp_verify_nonce', 'field' => 'nonce', 'scalar' => true,
+    'file' => '99-wordpress.php', 'line' => $nonceFields[0]['line'] ?? null, 'callback_id' => 'fixture',
+]];
+if ($nonceFields !== $expectedNonceFields || (!$strict && !is_int($nonceFields[0]['line']))) {
+    throw new Exception('wp_verify_nonce must name the one request field it verified: ' . json_encode($nonceFields));
+}
 echo "guard override check passed: " . $argv[2] . "\n";

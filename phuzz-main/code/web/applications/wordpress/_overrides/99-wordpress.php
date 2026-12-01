@@ -41,7 +41,13 @@ if ( getenv( 'HOOKPHUZZ_STRICT_NONCE_PROOF' ) !== '1' ) {
         $__hookphuzz_read_nonce_field('check_admin_referer', [$query_arg]);
         return 1;
     }, true);
-    uopz_set_return('wp_verify_nonce', function($nonce, $action) {
+    uopz_set_return('wp_verify_nonce', function($nonce, $action) use ($__hookphuzz_read_nonce_field) {
+        // Only the value arrives here; name the field when exactly one request field holds it.
+        $fields = is_string($nonce) && $nonce !== '' && is_array($_REQUEST ?? null)
+            ? array_keys($_REQUEST, $nonce, true) : [];
+        if (count($fields) === 1) {
+            $__hookphuzz_read_nonce_field('wp_verify_nonce', $fields);
+        }
         return 1; // valid, generated 0-12h ago
     }, true);
     $__hookphuzz_overridden_guards[] = 'check_admin_referer';

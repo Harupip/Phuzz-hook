@@ -102,6 +102,39 @@ class RedirectGateTests(unittest.TestCase):
         self.assertFalse(self.guarded_check(events, {**field, 'callback_id': 'other'}))
         self.assertFalse(self.guarded_check(events, {**field, 'line': 27}))
 
+    def verify_nonce_check(self, events):
+        """Only wp_verify_nonce() guards the callback; its override names the field it read (`nonce`)."""
+        p = self.proof()
+        p['guard_redirect_events'][1]['function'] = 'wp_verify_nonce'
+        p['guard_redirect_events'][2].update(function='wp_verify_nonce')
+        zend = self.zend()
+        ctx = zend['events'][0]['callback_context']
+        zend['events'] = [{'source': 'REQUEST', 'operation': 'read', 'callback_context': ctx, **event}
+                          for event in events]
+        return verified_redirect(
+            p, callback_id='cb', request_id='request', run_id='run', status=302,
+            location='http://web/wp-admin/admin.php?page=forms',
+            target='http://web/wp-admin/admin-ajax.php', zend=zend,
+        )
+
+    def test_wp_verify_nonce_override_read_marks_the_guard_step(self):
+        """Ninja Forms OAuth: wp_verify_nonce($_REQUEST['nonce']) then isset/read client_id, then redirect."""
+        events = [
+            {'path': ['nonce'], 'file': '/p/oauth.php', 'line': 87},  # argument, read before the guard runs
+            {'path': ['nonce'], **self.GUARD_READ},                    # the override's read inside the guard
+            {'path': ['client_id'], 'file': '/p/oauth.php', 'line': 89},
+        ]
+        self.assertTrue(self.verify_nonce_check(events))
+
+    def test_wp_verify_nonce_after_business_reads_stays_blocked(self):
+        """$n = $_POST['nonce']; read client_id; wp_verify_nonce($n); redirect: nothing ran after the guard."""
+        events = [
+            {'path': ['nonce'], 'file': '/p/plugin.php', 'line': 5},
+            {'path': ['client_id'], 'file': '/p/plugin.php', 'line': 6},
+            {'path': ['nonce'], **self.GUARD_READ},
+        ]
+        self.assertFalse(self.verify_nonce_check(events))
+
     def test_same_named_read_before_guard_is_not_the_guard_step(self):
         """read security -> read client_id -> guard reads security -> redirect must not pass."""
         field = {'kind': 'nonce_field', 'function': 'check_ajax_referer', 'field': 'security',

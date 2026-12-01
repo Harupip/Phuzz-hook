@@ -82,8 +82,10 @@ The [redirect gate](redirect_gate.py) accepts `301/302/303/307/308` with
 same-origin redirect evidence, request-scoped guard checks under the harness
 overrides, and an attributed Zend input access after the recorded referer guard
 read. The child replay also matches the sender's status and `Location` to the
-artifact. A direct `wp_verify_nonce()` call alone does not establish the guard
-boundary. Older redirect artifacts without this evidence may fail re-export.
+artifact. A direct `wp_verify_nonce()` call establishes the guard boundary only
+when exactly one request field holds the verified value: the override then reads
+that field the way the referer guards do. Otherwise it stays blocked. Older
+redirect artifacts without this evidence may fail re-export.
 
 Handoffs discovered while a worker fuzzes (`evidence_origin: worker_poll`) use
 `verification_policy: parameter_replay_v1`:
