@@ -142,6 +142,82 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertAlmostEqual(plugin["metrics"]["classification_agreement"], 2 / 3)
         self.assertEqual(plugin["metrics"]["match_count"], 0)
 
+    def test_same_callback_and_param_names_is_param_match_despite_strict_mismatch(self) -> None:
+        # Reviewers judge a config by "right callback + right params". Placeholder spelling
+        # (fuzz/FUZZ), weight, the always-present Content-Type header and fixed/fuzz choice
+        # must not hide that: strict MATCH stays MISMATCH, the name-level verdict passes.
+        ref = ajax_config("p-a", [{"name": "nonce", "value": "fuzz"}, {"name": "other", "value": "fuzz"}], ["nonce"], ["option_id", "other"])
+        actual = ajax_config(
+            "p-a",
+            [{"name": "nonce", "value": "FUZZ"}, {"name": "other", "value": "x"}, {"name": "option_id", "value": "fuzz"}],
+            ["nonce", "other"],
+            ["option_id"],
+            header=True,
+        )
+        actual["body_params"]["weight"] = 3
+        write_reference(self.refs, "1000-pi.zip", "a", ref)
+        write_run(self.runs, "pi", "20261101T000000Z", "complete", {"wp_ajax_p-a": actual})
+
+        plugin = self.score()["plugins"]["pi"]
+        pair = plugin["pairs"][0]
+
+        self.assertEqual(pair["comparison_status"], "MISMATCH")
+        self.assertTrue(pair["param_match"])
+        self.assertEqual(plugin["metrics"]["match_count"], 0)
+        self.assertEqual(plugin["metrics"]["param_match_count"], 1)
+
+    def test_missing_or_extra_param_name_is_not_param_match(self) -> None:
+        ref = ajax_config("q-a", [{"name": "nonce", "value": "x"}, {"name": "id", "value": "x"}], ["nonce"], ["id"])
+        write_reference(self.refs, "1000-tau.zip", "a", ref)
+        write_reference(self.refs, "1000-tau.zip", "b", ajax_config("q-b", [{"name": "id", "value": "x"}], [], ["id"]))
+        write_run(self.runs, "tau", "20261101T000000Z", "complete", {
+            "wp_ajax_q-a": ajax_config("q-a", [{"name": "nonce", "value": "x"}], ["nonce"], []),
+            "wp_ajax_q-b": ajax_config("q-b", [{"name": "id", "value": "x"}, {"name": "debug", "value": "x"}], [], ["id"]),
+        })
+
+        plugin = self.score()["plugins"]["tau"]
+        pairs = {pair["hook"]: pair for pair in plugin["pairs"]}
+
+        self.assertFalse(pairs["wp_ajax_q-a"]["param_match"])  # missing id
+        self.assertFalse(pairs["wp_ajax_q-b"]["param_match"])  # extra debug
+        self.assertEqual(plugin["metrics"]["param_match_count"], 0)
+
+    def test_body_action_beside_query_action_is_ignored_on_both_sides(self) -> None:
+        # admin-ajax dispatches on $_REQUEST['action']; a body copy next to the query action names
+        # the same hook, so it is a transport detail, not a discovered parameter. References add it
+        # inconsistently (fuzz in one, absent in others), so it is dropped from both sides.
+        ref_without = ajax_config("u-a", [{"name": "id", "value": "x"}], [], ["id"])
+        ref_with = ajax_config("u-b", [{"name": "action", "value": "fuzz"}, {"name": "id", "value": "x"}], [], ["action", "id"])
+        write_reference(self.refs, "1000-ups.zip", "a", ref_without)
+        write_reference(self.refs, "1000-ups.zip", "b", ref_with)
+        write_run(self.runs, "ups", "20261101T000000Z", "complete", {
+            "wp_ajax_u-a": ajax_config("u-a", [{"name": "action", "value": "u-a"}, {"name": "id", "value": "x"}], ["action"], ["id"]),
+            "wp_ajax_u-b": ajax_config("u-b", [{"name": "id", "value": "x"}], [], ["id"]),
+        })
+
+        plugin = self.score()["plugins"]["ups"]
+        pairs = {pair["hook"]: pair for pair in plugin["pairs"]}
+
+        self.assertTrue(pairs["wp_ajax_u-a"]["param_match"])
+        self.assertEqual(pairs["wp_ajax_u-a"]["ignored_params"], ["body_params:action"])
+        self.assertTrue(pairs["wp_ajax_u-b"]["param_match"])
+        self.assertEqual(plugin["metrics"]["param_match_count"], 2)
+
+    def test_body_action_without_query_action_still_counts(self) -> None:
+        # Without a query action the body action is the dispatch parameter itself: dropping it
+        # would hide a config that cannot reach its callback.
+        ref = ajax_config("v-a", [{"name": "id", "value": "x"}], [], ["id"])
+        body_only = {"target": AJAX, "methods": ["POST"], "body_params": {"weight": 1, "fixed": ["action"], "fuzz": ["id"], "data": [
+            {"name": "action", "value": "v-a"}, {"name": "id", "value": "x"}]}}
+        write_reference(self.refs, "1000-phi.zip", "a", ref)
+        write_run(self.runs, "phi", "20261101T000000Z", "complete", {"wp_ajax_v-a": body_only})
+
+        pair = self.score()["plugins"]["phi"]["pairs"][0]
+
+        self.assertFalse(pair["param_match"])
+        self.assertEqual(pair["missing_params"], ["query_params:action"])
+        self.assertEqual(pair["extra_params"], ["body_params:action"])
+
     def test_request_metric_ignores_query_vs_body_transport(self) -> None:
         # Plugins reading $_REQUEST accept a param from GET or POST; the strict metric still
         # tells them apart (needed for query `action` fixed vs body `action` fuzz), the request metric does not.

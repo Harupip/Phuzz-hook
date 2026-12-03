@@ -26,7 +26,7 @@ from .online_linked import COMPARISON_POLICY, _VALID_CAMPAIGN_STATUSES, _output_
 SECTIONS = ("query_params", "body_params", "headers", "cookies")
 METRICS = (
     "hook_recall", "param_recall", "param_precision", "classification_agreement", "match_count",
-    "request_param_recall", "request_param_precision",
+    "request_param_recall", "request_param_precision", "param_match_count",
 )
 _REFERENCE_DIR = re.compile(r"^\d+-(?P<slug>.+?)(?:\.\d[\w.]*)?\.zip$")
 
@@ -39,6 +39,15 @@ def reference_slug(dirname: str) -> str | None:
 def _is_ignored(source: str, name: str) -> bool:
     # Generated configs always declare Content-Type; references never do. Not a discovery signal.
     return source == "headers" and name.lower() == "content-type"
+
+
+def _counted_params(config: NormalizedConfig) -> set[tuple[str, str]]:
+    params = {p for p in _declared_params(config) if not _is_ignored(*p)}
+    # admin-ajax/admin-post dispatch on $_REQUEST['action']: a body copy beside the query action
+    # names the same hook. References add it inconsistently, so it is not a discovery signal.
+    if ("query_params", "action") in params:
+        params.discard(("body_params", "action"))
+    return params
 
 
 def _literal_name(pattern: str) -> str | None:
@@ -117,6 +126,8 @@ def _metrics(counts: Counter) -> dict[str, Any]:
         "match_count": counts["match_count"],
         "request_param_recall": _ratio(counts["request_hit_params"], counts["request_reference_params"]),
         "request_param_precision": _ratio(counts["request_hit_params"], counts["request_actual_params"]),
+        # Same callback (pairing) and same (section, name) set; values, weight, fixed/fuzz ignored.
+        "param_match_count": counts["param_match_count"],
     }
 
 
@@ -196,9 +207,9 @@ def _load_exports(run_dir: Path, errors: list[str], counts: Counter) -> list[tup
 def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[str, Path, dict, NormalizedConfig], counts: Counter) -> dict:
     ref_path, ref_raw, ref_config = reference
     hook, path, raw, config = export
-    ref_params = {p for p in _declared_params(ref_config) if not _is_ignored(*p)}
+    ref_params = _counted_params(ref_config)
     all_actual = _declared_params(config)
-    actual_params = {p for p in all_actual if not _is_ignored(*p)}
+    actual_params = _counted_params(config)
     shared = ref_params & actual_params
     mismatched = sorted(p for p in shared if _classify(ref_config, *p) != _classify(config, *p))
     status = compare_configs(ref_raw, raw, COMPARISON_POLICY).status
@@ -214,12 +225,14 @@ def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[st
         "shared_params": len(shared),
         "agreed_params": len(shared) - len(mismatched),
         "match_count": int(status == Status.MATCH),
+        "param_match_count": int(ref_params == actual_params),
     })
     return {
         "hook": hook,
         "config": str(path),
         "reference": str(ref_path),
         "comparison_status": status.value,
+        "param_match": ref_params == actual_params,
         "missing_params": sorted(map(_label, ref_params - actual_params)),
         "extra_params": sorted(map(_label, actual_params - ref_params)),
         "ignored_params": sorted(map(_label, all_actual - actual_params)),
@@ -330,7 +343,7 @@ def build_report(runs_dir: Path, references_dir: Path) -> dict:
     return {
         "runs_dir": str(runs_dir),
         "references_dir": str(references_dir),
-        "policy": "semantic; params by (section, name), request_* merge query+body; headers:Content-Type ignored",
+        "policy": "semantic; params by (section, name), request_* merge query+body; headers:Content-Type and body action beside query action ignored",
         "aggregate": {
             "status_counts": dict(sorted(Counter(p["status"] for p in plugins.values()).items())),
             "counts": dict(totals),
@@ -374,7 +387,7 @@ def _print_summary(report: dict, output: Path) -> None:
             m = plugin["metrics"]
             print(f"{slug}: hooks={_fmt(m['hook_recall'])} recall={_fmt(m['param_recall'])} "
                   f"precision={_fmt(m['param_precision'])} class={_fmt(m['classification_agreement'])} "
-                  f"match={m['match_count']} req_recall={_fmt(m['request_param_recall'])} "
+                  f"match={m['match_count']} param_match={m['param_match_count']} req_recall={_fmt(m['request_param_recall'])} "
                   f"req_precision={_fmt(m['request_param_precision'])} errors={len(plugin['errors'])} run={plugin['run']}")
     agg = report["aggregate"]
     print(f"Status: {agg['status_counts']}")
