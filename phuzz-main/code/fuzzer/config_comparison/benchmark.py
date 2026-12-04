@@ -1,9 +1,8 @@
 """Score existing online-linked runs against experiment reference configs.
 
 Offline only: reads ``output/online-linked/*`` and the experiment reference
-directories, reuses ``compare_configs`` for MATCH status, and adds
-name-level recall/precision and fixed/fuzz agreement so changes can be
-compared against a saved baseline report.
+directories, and scores name-level param match, recall/precision and fixed/fuzz
+agreement so changes can be compared against a saved baseline report.
 """
 from __future__ import annotations
 
@@ -16,16 +15,15 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .cli import _load_json
-from .comparator import compare_configs
 from .identity import request_identity
-from .models import NormalizedConfig, Status
+from .models import NormalizedConfig
 from .normalizer import normalize_config
 from .online_linked import COMPARISON_POLICY, _VALID_CAMPAIGN_STATUSES, _output_conflicts, _write_json_atomic
 
 
 SECTIONS = ("query_params", "body_params", "headers", "cookies")
 METRICS = (
-    "hook_recall", "param_recall", "param_precision", "classification_agreement", "match_count",
+    "hook_recall", "param_recall", "param_precision", "classification_agreement",
     "request_param_recall", "request_param_precision", "param_match_count",
 )
 _REFERENCE_DIR = re.compile(r"^\d+-(?P<slug>.+?)(?:\.\d[\w.]*)?\.zip$")
@@ -123,7 +121,6 @@ def _metrics(counts: Counter) -> dict[str, Any]:
         "param_recall": _ratio(counts["hit_params"], counts["reference_params"]),
         "param_precision": _ratio(counts["hit_params"], counts["actual_params"]),
         "classification_agreement": _ratio(counts["agreed_params"], counts["shared_params"]),
-        "match_count": counts["match_count"],
         "request_param_recall": _ratio(counts["request_hit_params"], counts["request_reference_params"]),
         "request_param_precision": _ratio(counts["request_hit_params"], counts["request_actual_params"]),
         # Same callback (pairing) and same (section, name) set; values, weight, fixed/fuzz ignored.
@@ -131,21 +128,43 @@ def _metrics(counts: Counter) -> dict[str, Any]:
     }
 
 
-def _load_config(path: Path) -> tuple[dict | None, NormalizedConfig | None, str | None]:
+def _collapse_placeholder_action(raw: Any) -> bool:
+    """Drop "fuzz" placeholder copies of the query action when exactly one real value remains.
+
+    Some experiment references list query `action` twice (hook name + "fuzz") with `action` in both
+    fixed and fuzz. PHUZZ applies fixed before fuzz, so action is never mutated: the placeholder row
+    only adds a request to `wp_ajax_fuzz`. Anything else stays a duplicate_parameter error.
+    """
+    section = raw.get("query_params") if isinstance(raw, dict) else None
+    data = section.get("data") if isinstance(section, dict) else None
+    if not isinstance(data, list):
+        return False
+    actions = [row for row in data if isinstance(row, dict) and row.get("name") == "action"]
+    real = [row for row in actions if row.get("value") != "fuzz"]
+    if len(actions) < 2 or len(real) != 1:
+        return False
+    section["data"] = [row for row in data if not (isinstance(row, dict) and row.get("name") == "action") or row is real[0]]
+    return True
+
+
+def _load_config(path: Path, adjustments: list[str] | None = None) -> tuple[dict | None, NormalizedConfig | None, str | None]:
     raw, error = _load_json(path)
     if error is not None:
         return None, None, error["message"]
+    if adjustments is not None and _collapse_placeholder_action(raw):
+        adjustments.append(f"{path}: dropped duplicate query_params:action \"fuzz\" row")
     result = normalize_config(raw, COMPARISON_POLICY)
     if result.errors:
         return None, None, "; ".join(f"{e.path} {e.message}" for e in result.errors)
     return raw, result.config, None
 
 
-def _load_references(directory: Path, errors: list[str]) -> dict[tuple[str, str], tuple[Path, dict, NormalizedConfig]]:
+def _load_references(directory: Path, errors: list[str], adjustments: list[str] | None = None) -> dict[tuple[str, str], tuple[Path, dict, NormalizedConfig]]:
     references: dict[tuple[str, str], tuple[Path, dict, NormalizedConfig]] = {}
     duplicates: set[tuple[str, str]] = set()
+    adjustments = [] if adjustments is None else adjustments
     for path in sorted(directory.rglob("fuzzer-config*.json")):
-        raw, config, error = _load_config(path)
+        raw, config, error = _load_config(path, adjustments)
         if error is None:
             try:
                 key = (_hook_key(config), _reference_auth(path))
@@ -205,14 +224,13 @@ def _load_exports(run_dir: Path, errors: list[str], counts: Counter) -> list[tup
 
 
 def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[str, Path, dict, NormalizedConfig], counts: Counter) -> dict:
-    ref_path, ref_raw, ref_config = reference
-    hook, path, raw, config = export
+    ref_path, _, ref_config = reference
+    hook, path, _, config = export
     ref_params = _counted_params(ref_config)
     all_actual = _declared_params(config)
     actual_params = _counted_params(config)
     shared = ref_params & actual_params
     mismatched = sorted(p for p in shared if _classify(ref_config, *p) != _classify(config, *p))
-    status = compare_configs(ref_raw, raw, COMPARISON_POLICY).status
     ref_request, actual_request = _request_view(ref_params), _request_view(actual_params)
 
     counts.update({
@@ -224,14 +242,12 @@ def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[st
         "hit_params": len(shared),
         "shared_params": len(shared),
         "agreed_params": len(shared) - len(mismatched),
-        "match_count": int(status == Status.MATCH),
         "param_match_count": int(ref_params == actual_params),
     })
     return {
         "hook": hook,
         "config": str(path),
         "reference": str(ref_path),
-        "comparison_status": status.value,
         "param_match": ref_params == actual_params,
         "missing_params": sorted(map(_label, ref_params - actual_params)),
         "extra_params": sorted(map(_label, actual_params - ref_params)),
@@ -242,7 +258,8 @@ def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[st
 
 def _score_plugin(run_dir: Path, batch: dict, reference_dir: Path) -> dict:
     errors: list[str] = []
-    references = _load_references(reference_dir, errors)
+    adjustments: list[str] = []
+    references = _load_references(reference_dir, errors, adjustments)
     counts: Counter = Counter({"reference_hooks": len(references), "unexported_candidates": 0})
     errors_before_exports = len(errors)
     exports = _load_exports(run_dir, errors, counts)
@@ -281,6 +298,7 @@ def _score_plugin(run_dir: Path, batch: dict, reference_dir: Path) -> dict:
         "metrics": _metrics(counts),
         "terminal_reasons": dict(sorted(reasons.items())),
         "pairs": sorted(pairs, key=lambda p: p["hook"]),
+        "reference_adjustments": adjustments,
         "missing_hooks": sorted(map(_hook_label, set(references) - paired_keys)),
         "unreferenced_exports": sorted(unreferenced),
         "errors": errors,
@@ -387,7 +405,7 @@ def _print_summary(report: dict, output: Path) -> None:
             m = plugin["metrics"]
             print(f"{slug}: hooks={_fmt(m['hook_recall'])} recall={_fmt(m['param_recall'])} "
                   f"precision={_fmt(m['param_precision'])} class={_fmt(m['classification_agreement'])} "
-                  f"match={m['match_count']} param_match={m['param_match_count']} req_recall={_fmt(m['request_param_recall'])} "
+                  f"param_match={m['param_match_count']} req_recall={_fmt(m['request_param_recall'])} "
                   f"req_precision={_fmt(m['request_param_precision'])} errors={len(plugin['errors'])} run={plugin['run']}")
     agg = report["aggregate"]
     print(f"Status: {agg['status_counts']}")

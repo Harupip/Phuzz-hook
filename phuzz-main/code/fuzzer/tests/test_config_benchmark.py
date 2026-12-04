@@ -111,7 +111,7 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertEqual(plugin["metrics"]["param_recall"], 1.0)
         self.assertEqual(plugin["metrics"]["param_precision"], 1.0)
         self.assertEqual(plugin["metrics"]["classification_agreement"], 1.0)
-        self.assertEqual(plugin["metrics"]["match_count"], 1)
+        self.assertEqual(plugin["metrics"]["param_match_count"], 1)
 
     def test_missing_param_and_wrong_classification_lower_scores(self) -> None:
         # Reference: nonce fixed, other fuzz, option_id fuzz via selector only (no data entry).
@@ -140,12 +140,12 @@ class PairingAndMetricsTests(BenchmarkFixture):
         # Shared: action(fixed/fixed), nonce(fixed/fixed), option_id(fuzz/fixed) -> 2/3 agree.
         self.assertEqual(pair["classification_mismatches"], ["body_params:option_id"])
         self.assertAlmostEqual(plugin["metrics"]["classification_agreement"], 2 / 3)
-        self.assertEqual(plugin["metrics"]["match_count"], 0)
+        self.assertEqual(plugin["metrics"]["param_match_count"], 0)
 
-    def test_same_callback_and_param_names_is_param_match_despite_strict_mismatch(self) -> None:
+    def test_same_callback_and_param_names_is_param_match_despite_value_differences(self) -> None:
         # Reviewers judge a config by "right callback + right params". Placeholder spelling
         # (fuzz/FUZZ), weight, the always-present Content-Type header and fixed/fuzz choice
-        # must not hide that: strict MATCH stays MISMATCH, the name-level verdict passes.
+        # must not hide that.
         ref = ajax_config("p-a", [{"name": "nonce", "value": "fuzz"}, {"name": "other", "value": "fuzz"}], ["nonce"], ["option_id", "other"])
         actual = ajax_config(
             "p-a",
@@ -161,9 +161,7 @@ class PairingAndMetricsTests(BenchmarkFixture):
         plugin = self.score()["plugins"]["pi"]
         pair = plugin["pairs"][0]
 
-        self.assertEqual(pair["comparison_status"], "MISMATCH")
         self.assertTrue(pair["param_match"])
-        self.assertEqual(plugin["metrics"]["match_count"], 0)
         self.assertEqual(plugin["metrics"]["param_match_count"], 1)
 
     def test_missing_or_extra_param_name_is_not_param_match(self) -> None:
@@ -217,6 +215,40 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertFalse(pair["param_match"])
         self.assertEqual(pair["missing_params"], ["query_params:action"])
         self.assertEqual(pair["extra_params"], ["body_params:action"])
+
+    def test_reference_with_placeholder_copy_of_query_action_is_scored(self) -> None:
+        # 12 experiment references list query `action` twice: the hook name and a "fuzz" placeholder,
+        # with `action` in both fixed and fuzz. PHUZZ lets fixed win, so action is never mutated;
+        # dropping the placeholder row is what the fuzzer effectively runs, and the hook can be scored.
+        ref = ajax_config("w-a", [{"name": "nonce", "value": "fuzz"}], [], ["nonce"])
+        ref["query_params"] = {"weight": 1, "fixed": ["action", "nonce"], "fuzz": ["action"], "data": [
+            {"name": "action", "value": "w-a"}, {"name": "action", "value": "fuzz"}]}
+        actual = ajax_config("w-a", [{"name": "nonce", "value": "fuzz"}], [], ["nonce"])
+        actual["query_params"] = {"weight": 1, "fixed": ["action", "nonce"], "fuzz": ["action"], "data": [
+            {"name": "action", "value": "w-a"}]}
+        write_reference(self.refs, "1000-omega.zip", "a", ref)
+        write_run(self.runs, "omega", "20261101T000000Z", "complete", {"wp_ajax_w-a": actual})
+
+        plugin = self.score()["plugins"]["omega"]
+
+        self.assertEqual(plugin["errors"], [])
+        self.assertEqual(plugin["metrics"]["hook_recall"], 1.0)
+        self.assertTrue(plugin["pairs"][0]["param_match"])
+        self.assertEqual(len(plugin["reference_adjustments"]), 1)
+        self.assertIn("query_params:action", plugin["reference_adjustments"][0])
+
+    def test_reference_with_two_real_query_actions_stays_an_error(self) -> None:
+        # Two different hook names cannot be resolved by dropping a placeholder: fail loud.
+        ref = ajax_config("x-a", [], [], [])
+        ref["query_params"]["data"].append({"name": "action", "value": "x-b"})
+        write_reference(self.refs, "1000-chi.zip", "a", ref)
+        write_run(self.runs, "chi", "20261101T000000Z", "complete", {"wp_ajax_x-a": ajax_config("x-a", [], [], [])})
+
+        plugin = self.score()["plugins"]["chi"]
+
+        self.assertEqual(plugin["reference_adjustments"], [])
+        self.assertTrue(any("duplicate_parameter" in e for e in plugin["errors"]))
+        self.assertEqual(plugin["metrics"]["hook_recall"], None)
 
     def test_request_metric_ignores_query_vs_body_transport(self) -> None:
         # Plugins reading $_REQUEST accept a param from GET or POST; the strict metric still
@@ -298,7 +330,7 @@ class PairingAndMetricsTests(BenchmarkFixture):
         plugin = self.score()["plugins"]["kappa"]
 
         self.assertEqual(plugin["errors"], [])
-        self.assertEqual(plugin["metrics"]["match_count"], 1)
+        self.assertEqual(plugin["metrics"]["param_match_count"], 1)
 
     def test_unexported_candidate_is_missing_hook_not_error(self) -> None:
         write_reference(self.refs, "1000-lam.zip", "a", ajax_config("l-a", [], [], []))
