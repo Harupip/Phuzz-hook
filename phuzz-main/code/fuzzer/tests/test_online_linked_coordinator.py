@@ -3637,6 +3637,37 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertEqual(coordinator.state["parallel_settings"], {"enabled": True, "nodes": 3, "seconds": 5})
             self.assertTrue(any(event["kind"] == "PARALLEL_START" for event in coordinator.state["events"]))
 
+    def test_parent_check_near_quiet_window_end_does_not_abort_candidate(self):
+        """docker inspect takes ~0.2s; when the quiet window has less left, the check must not time out.
+
+        Bounding the inspect by the remaining window made it time out at the window's end, which
+        turned a healthy candidate into NOT_VERIFIED (COORDINATOR_ERROR) and skipped the parallel phase.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            log: list[str] = []
+            coordinator = self.make_coordinator(Path(tmp), log, discovers_parameter=False, parallel=True)
+            self._parallel_docker(coordinator, log)
+            base = coordinator.run_command
+            timeouts: list[float] = []
+
+            def run_command(command, **kwargs):
+                if command[:3] == ["docker", "inspect", "-f"] and command[3].startswith("{{if .State.Running}}"):
+                    timeouts.append(kwargs["timeout"])
+                    latency = 0.2
+                    if kwargs["timeout"] < latency:
+                        coordinator.clock.now += kwargs["timeout"]
+                        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                    coordinator.clock.now += latency
+                return base(command, **kwargs)
+
+            coordinator.run_command = run_command
+            coordinator.sleeper = lambda seconds: coordinator.clock.sleep(min(seconds, 0.45))
+
+            self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
+            self.assertNotIn("COORDINATOR_ERROR", str(coordinator.state["terminal_reason"]))
+            self.assertTrue(any(event["kind"] == "PARALLEL_START" for event in coordinator.state["events"]))
+            self.assertTrue(timeouts and min(timeouts) >= 0.2, timeouts)
+
     def test_every_worker_stamps_its_findings_with_the_batch_token(self):
         """Batches sharing tmpfs (even with one --legacy-run-id) tell their findings apart only by this token."""
         token = "0123456789abcdef0123456789abcdef"

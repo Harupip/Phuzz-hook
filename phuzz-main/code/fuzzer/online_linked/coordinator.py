@@ -114,6 +114,7 @@ def _budget_pair(name: str, initial: int, hard: int | None, default: int,
 
 
 _VULN_VERDICT = {"terminal_status": "VULN_FOUND", "terminal_reason": "VULN_FOUND"}
+_PARENT_CHECK_MIN_SECONDS = 5.0
 
 
 def _found_vulnerability(state: Mapping[str, Any], active_version: str | None) -> bool:
@@ -503,7 +504,7 @@ class OnlineLinkedCoordinator:
                     deadline = self._candidate_deadline()
                     if self.state["terminal_status"] is not None or not self._active_container or self.clock() >= deadline:
                         break
-                    worker_exit_code = self._observe_parent_exit(timeout=min(30.0, max(0.0, deadline - self.clock())))
+                    worker_exit_code = self._observe_parent_exit(timeout=self._parent_check_timeout(deadline))
                     if worker_exit_code is not None:
                         if worker_exit_code == STOP_ON_VULN_EXIT_CODE:
                             return 1 if self._failure else 0
@@ -519,7 +520,7 @@ class OnlineLinkedCoordinator:
                         break
                     if self._finish_empty_fuzz_candidate():
                         break
-                    worker_exit_code = self._worker_exit_code(timeout=min(30.0, max(0.0, deadline - self.clock())))
+                    worker_exit_code = self._worker_exit_code(timeout=self._parent_check_timeout(deadline))
                     if worker_exit_code is not None:
                         self._handle_worker_exit(worker_exit_code)
                         if worker_exit_code == STOP_ON_VULN_EXIT_CODE:
@@ -1329,6 +1330,11 @@ class OnlineLinkedCoordinator:
             self._timeline_worker_starts.append((str(version["version"]), self._worker_started_at[str(version["version"])],
                                                  str(version["worker_run_id"])))
         return started
+
+    def _parent_check_timeout(self, deadline: float) -> float:
+        # docker inspect needs ~0.2s; bounding it by the window's last fraction of a second made the
+        # final check time out and abort a healthy candidate. A short overrun past the window is fine.
+        return min(30.0, max(_PARENT_CHECK_MIN_SECONDS, deadline - self.clock()))
 
     def _worker_exit_code(self, timeout: float | None = None) -> int | None:
         return worker_exit_code(self._active_container, timeout=timeout, run_command=self.run_command)
