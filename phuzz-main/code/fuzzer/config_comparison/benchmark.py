@@ -34,13 +34,24 @@ def reference_slug(dirname: str) -> str | None:
     return match.group("slug") if match else None
 
 
+# Nonce names WordPress plugins verify. check_ajax_referer($action, 'security') reads security, then
+# falls back to _ajax_nonce and _wpnonce, so discovery reports all three. Only ~15% of experiment
+# references list any nonce, even for the auth and nopriv copy of one callback, so they are not scored;
+# per-pair nonce_differences keeps them visible.
+_NONCE_NAMES = frozenset({"nonce", "security", "_ajax_nonce", "_wpnonce"})
+
+
 def _is_ignored(source: str, name: str) -> bool:
     # Generated configs always declare Content-Type; references never do. Not a discovery signal.
     return source == "headers" and name.lower() == "content-type"
 
 
+def _nonce_params(config: NormalizedConfig) -> set[tuple[str, str]]:
+    return {p for p in _declared_params(config) if p[1] in _NONCE_NAMES}
+
+
 def _counted_params(config: NormalizedConfig) -> set[tuple[str, str]]:
-    params = {p for p in _declared_params(config) if not _is_ignored(*p)}
+    params = {p for p in _declared_params(config) if not _is_ignored(*p)} - _nonce_params(config)
     # admin-ajax/admin-post dispatch on $_REQUEST['action']: a body copy beside the query action
     # names the same hook. References add it inconsistently, so it is not a discovery signal.
     if ("query_params", "action") in params:
@@ -232,6 +243,7 @@ def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[st
     shared = ref_params & actual_params
     mismatched = sorted(p for p in shared if _classify(ref_config, *p) != _classify(config, *p))
     ref_request, actual_request = _request_view(ref_params), _request_view(actual_params)
+    ref_nonces, actual_nonces = _nonce_params(ref_config), _nonce_params(config)
 
     counts.update({
         "request_reference_params": len(ref_request),
@@ -253,6 +265,10 @@ def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[st
         "extra_params": sorted(map(_label, actual_params - ref_params)),
         "ignored_params": sorted(map(_label, all_actual - actual_params)),
         "classification_mismatches": [_label(p) for p in mismatched],
+        "nonce_differences": {
+            "only_reference": sorted(map(_label, ref_nonces - actual_nonces)),
+            "only_actual": sorted(map(_label, actual_nonces - ref_nonces)),
+        },
     }
 
 
@@ -361,7 +377,7 @@ def build_report(runs_dir: Path, references_dir: Path) -> dict:
     return {
         "runs_dir": str(runs_dir),
         "references_dir": str(references_dir),
-        "policy": "semantic; params by (section, name), request_* merge query+body; headers:Content-Type and body action beside query action ignored",
+        "policy": "semantic; params by (section, name), request_* merge query+body; headers:Content-Type, nonce params and body action beside query action ignored",
         "aggregate": {
             "status_counts": dict(sorted(Counter(p["status"] for p in plugins.values()).items())),
             "counts": dict(totals),

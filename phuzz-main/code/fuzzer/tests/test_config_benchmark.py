@@ -114,14 +114,14 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertEqual(plugin["metrics"]["param_match_count"], 1)
 
     def test_missing_param_and_wrong_classification_lower_scores(self) -> None:
-        # Reference: nonce fixed, other fuzz, option_id fuzz via selector only (no data entry).
-        ref = ajax_config("do-b", [{"name": "nonce", "value": "fuzz"}, {"name": "other", "value": "fuzz"}], ["nonce"], ["option_id", "other"])
+        # Reference: token fixed, other fuzz, option_id fuzz via selector only (no data entry).
+        ref = ajax_config("do-b", [{"name": "token", "value": "fuzz"}, {"name": "other", "value": "fuzz"}], ["token"], ["option_id", "other"])
         write_reference(self.refs, "1000-beta.zip", "b", ref)
-        # Actual: has nonce + option_id, misses other, puts option_id in fixed. Content-Type header is noise.
+        # Actual: has token + option_id, misses other, puts option_id in fixed. Content-Type header is noise.
         actual = ajax_config(
             "do-b",
-            [{"name": "nonce", "value": "probe"}, {"name": "option_id", "value": "fuzz"}],
-            ["nonce", "option_id"],
+            [{"name": "token", "value": "probe"}, {"name": "option_id", "value": "fuzz"}],
+            ["token", "option_id"],
             [],
             header=True,
         )
@@ -130,14 +130,14 @@ class PairingAndMetricsTests(BenchmarkFixture):
         plugin = self.score()["plugins"]["beta"]
         pair = plugin["pairs"][0]
 
-        # Reference params: action, nonce, other, option_id (selector literal counts). Actual hits 3 of 4.
+        # Reference params: action, token, other, option_id (selector literal counts). Actual hits 3 of 4.
         self.assertEqual(pair["missing_params"], ["body_params:other"])
         # option_id is in the reference fuzz selector, so it is not extra; the header is excluded as noise.
         self.assertEqual(pair["extra_params"], [])
         self.assertEqual(pair["ignored_params"], ["headers:Content-Type"])
         self.assertEqual(plugin["metrics"]["param_recall"], 0.75)
         self.assertEqual(plugin["metrics"]["param_precision"], 1.0)
-        # Shared: action(fixed/fixed), nonce(fixed/fixed), option_id(fuzz/fixed) -> 2/3 agree.
+        # Shared: action(fixed/fixed), token(fixed/fixed), option_id(fuzz/fixed) -> 2/3 agree.
         self.assertEqual(pair["classification_mismatches"], ["body_params:option_id"])
         self.assertAlmostEqual(plugin["metrics"]["classification_agreement"], 2 / 3)
         self.assertEqual(plugin["metrics"]["param_match_count"], 0)
@@ -215,6 +215,56 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertFalse(pair["param_match"])
         self.assertEqual(pair["missing_params"], ["query_params:action"])
         self.assertEqual(pair["extra_params"], ["body_params:action"])
+
+    def test_nonce_only_in_generated_config_is_not_scored_but_reported(self) -> None:
+        # check_ajax_referer(..., 'security') reads security, then WordPress falls back to
+        # _ajax_nonce and _wpnonce. Discovery sees all three; only 15% of experiment references
+        # list any nonce, so scoring them would grade the reference author, not the tool.
+        ref = ajax_config("n-a", [{"name": "slug", "value": "x"}], [], ["slug"])
+        actual = ajax_config("n-a", [{"name": "slug", "value": "x"}, {"name": "security", "value": "FUZZ"},
+                                     {"name": "_ajax_nonce", "value": "FUZZ"}, {"name": "_wpnonce", "value": "FUZZ"}],
+                             ["security", "_ajax_nonce", "_wpnonce"], ["slug"])
+        write_reference(self.refs, "1000-nu.zip", "a", ref)
+        write_run(self.runs, "nu", "20261101T000000Z", "complete", {"wp_ajax_n-a": actual})
+
+        plugin = self.score()["plugins"]["nu"]
+        pair = plugin["pairs"][0]
+
+        self.assertTrue(pair["param_match"])
+        self.assertEqual(pair["extra_params"], [])
+        self.assertEqual(plugin["metrics"]["param_precision"], 1.0)
+        # Not scored, but a reviewer can still see the tool found nonces the reference lacks.
+        self.assertEqual(pair["nonce_differences"], {
+            "only_reference": [],
+            "only_actual": ["body_params:_ajax_nonce", "body_params:_wpnonce", "body_params:security"],
+        })
+
+    def test_nonce_only_in_reference_is_not_scored_but_reported(self) -> None:
+        ref = ajax_config("n-b", [{"name": "slug", "value": "x"}, {"name": "nonce", "value": "fuzz"}], ["nonce"], ["slug"])
+        actual = ajax_config("n-b", [{"name": "slug", "value": "x"}], [], ["slug"])
+        write_reference(self.refs, "1000-xi.zip", "a", ref)
+        write_run(self.runs, "xi", "20261101T000000Z", "complete", {"wp_ajax_n-b": actual})
+
+        plugin = self.score()["plugins"]["xi"]
+        pair = plugin["pairs"][0]
+
+        self.assertTrue(pair["param_match"])
+        self.assertEqual(pair["missing_params"], [])
+        self.assertEqual(plugin["metrics"]["param_recall"], 1.0)
+        # A tool that stops discovering nonces must stay visible even though it costs no score.
+        self.assertEqual(pair["nonce_differences"], {"only_reference": ["body_params:nonce"], "only_actual": []})
+
+    def test_ignoring_nonce_does_not_hide_a_missing_ordinary_param(self) -> None:
+        ref = ajax_config("n-c", [{"name": "slug", "value": "x"}, {"name": "nonce", "value": "fuzz"}], ["nonce"], ["slug"])
+        actual = ajax_config("n-c", [{"name": "nonce", "value": "FUZZ"}], ["nonce"], [])
+        write_reference(self.refs, "1000-omicron.zip", "a", ref)
+        write_run(self.runs, "omicron", "20261101T000000Z", "complete", {"wp_ajax_n-c": actual})
+
+        pair = self.score()["plugins"]["omicron"]["pairs"][0]
+
+        self.assertFalse(pair["param_match"])
+        self.assertEqual(pair["missing_params"], ["body_params:slug"])
+        self.assertEqual(pair["nonce_differences"], {"only_reference": [], "only_actual": []})
 
     def test_reference_with_placeholder_copy_of_query_action_is_scored(self) -> None:
         # 12 experiment references list query `action` twice: the hook name and a "fuzz" placeholder,
@@ -415,26 +465,26 @@ class RunSelectionTests(BenchmarkFixture):
 
 class BaselineAndCliTests(BenchmarkFixture):
     def _setup_beta(self, actual_body: list[dict]) -> None:
-        ref = ajax_config("do-b", [{"name": "nonce", "value": "x"}, {"name": "other", "value": "x"}], ["nonce"], ["other"])
+        ref = ajax_config("do-b", [{"name": "token", "value": "x"}, {"name": "other", "value": "x"}], ["token"], ["other"])
         write_reference(self.refs, "1000-beta.zip", "b", ref)
         write_run(self.runs, "beta", "20261101T000000Z", "complete",
-                  {"wp_ajax_do-b": ajax_config("do-b", actual_body, ["nonce"], ["other"])})
+                  {"wp_ajax_do-b": ajax_config("do-b", actual_body, ["token"], ["other"])})
 
     def test_metric_drop_versus_baseline_is_regression(self) -> None:
-        self._setup_beta([{"name": "nonce", "value": "x"}, {"name": "other", "value": "x"}])
+        self._setup_beta([{"name": "token", "value": "x"}, {"name": "other", "value": "x"}])
         baseline = self.score()
         self.runs = self.root / "runs2"
         self.runs.mkdir()
         write_run(self.runs, "beta", "20261102T000000Z", "complete",
-                  {"wp_ajax_do-b": ajax_config("do-b", [{"name": "nonce", "value": "x"}], ["nonce"], [])})
+                  {"wp_ajax_do-b": ajax_config("do-b", [{"name": "token", "value": "x"}], ["token"], [])})
 
         regressions = benchmark.diff_baseline(baseline, self.score())["regressions"]
 
-        # Reference params action/nonce/other; the new run lost `other`.
+        # Reference params action/token/other; the new run lost `other`.
         self.assertIn({"plugin": "beta", "metric": "param_recall", "baseline": 1.0, "current": 2 / 3}, regressions)
 
     def test_plugin_scored_in_baseline_but_not_now_is_regression(self) -> None:
-        self._setup_beta([{"name": "nonce", "value": "x"}, {"name": "other", "value": "x"}])
+        self._setup_beta([{"name": "token", "value": "x"}, {"name": "other", "value": "x"}])
         baseline = self.score()
         (self.root / "empty-runs").mkdir()
         current = benchmark.build_report(self.root / "empty-runs", self.refs)
@@ -445,7 +495,7 @@ class BaselineAndCliTests(BenchmarkFixture):
         self.assertEqual(regressions[0]["metric"], "status")
 
     def test_cli_exit_codes(self) -> None:
-        self._setup_beta([{"name": "nonce", "value": "x"}, {"name": "other", "value": "x"}])
+        self._setup_beta([{"name": "token", "value": "x"}, {"name": "other", "value": "x"}])
         out = self.root / "report.json"
         args = ["--runs", str(self.runs), "--references", str(self.refs), "--output", str(out)]
 
@@ -463,7 +513,7 @@ class BaselineAndCliTests(BenchmarkFixture):
 
     def test_output_must_not_overwrite_or_land_inside_inputs(self) -> None:
         """A report written over a reference config or into a run would destroy benchmark input."""
-        self._setup_beta([{"name": "nonce", "value": "x"}])
+        self._setup_beta([{"name": "token", "value": "x"}])
         reference = next(self.refs.rglob("fuzzer-config*.json"))
         run_file = next(self.runs.rglob("final-config-summary.json"))
         for target in (reference, run_file, self.refs / "report.json", self.runs / "report.json"):
@@ -481,7 +531,7 @@ class BaselineAndCliTests(BenchmarkFixture):
                                                                     "selected_version": "v2",
                                                                     "exported_configs": "x"}]})):
             with self.subTest(name=name):
-                self._setup_beta([{"name": "nonce", "value": "x"}])
+                self._setup_beta([{"name": "token", "value": "x"}])
                 summary = next(self.runs.rglob("final-config-summary.json"))
                 if content is None:
                     summary.unlink()
@@ -519,7 +569,7 @@ class BaselineAndCliTests(BenchmarkFixture):
                 {"version": "v2", "config_path": "C:/x/final-configs/fuzzer-config.wp_ajax_do-b.json"}]}),
         ):
             with self.subTest(name=name):
-                self._setup_beta([{"name": "nonce", "value": "x"}, {"name": "other", "value": "x"}])
+                self._setup_beta([{"name": "token", "value": "x"}, {"name": "other", "value": "x"}])
                 summary = next(self.runs.rglob("final-config-summary.json"))
                 summary.write_text(json.dumps({"candidates": [bad, good]}), encoding="utf-8")
                 plugin = self.score()["plugins"]["beta"]
@@ -533,7 +583,7 @@ class BaselineAndCliTests(BenchmarkFixture):
 
     def test_run_whose_every_selected_export_is_unreadable_fails(self) -> None:
         """0 pairs + 1 error must not pass as a SCORED run with exit 0."""
-        self._setup_beta([{"name": "nonce", "value": "x"}])
+        self._setup_beta([{"name": "token", "value": "x"}])
         summary = next(self.runs.rglob("final-config-summary.json"))
         summary.write_text(json.dumps({"candidates": [
             {"hook_name": "wp_ajax_do-b", "selected_version": "v2", "exported_configs": [{"version": "v2"}]}]}),
@@ -548,7 +598,7 @@ class BaselineAndCliTests(BenchmarkFixture):
 
     def test_valid_summary_without_selected_exports_is_scored_as_zero_coverage(self) -> None:
         """A campaign that exported nothing is a real (bad) result, not broken input."""
-        self._setup_beta([{"name": "nonce", "value": "x"}])
+        self._setup_beta([{"name": "token", "value": "x"}])
         summary = next(self.runs.rglob("final-config-summary.json"))
         summary.write_text(json.dumps({"candidates": [
             {"hook_name": "wp_ajax_do-b", "selected_version": None}]}), encoding="utf-8")
@@ -560,7 +610,7 @@ class BaselineAndCliTests(BenchmarkFixture):
             ["--runs", str(self.runs), "--references", str(self.refs), "--output", str(out)]), 0)
 
     def test_output_must_not_overwrite_baseline(self) -> None:
-        self._setup_beta([{"name": "nonce", "value": "x"}])
+        self._setup_beta([{"name": "token", "value": "x"}])
         out = self.root / "report.json"
         args = ["--runs", str(self.runs), "--references", str(self.refs), "--output", str(out)]
         self.assertEqual(benchmark.main(args), 0)
