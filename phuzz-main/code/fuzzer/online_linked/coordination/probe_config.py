@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,57 @@ def probe_runtime_metadata(probe: Mapping[str, Any]) -> dict[str, Any]:
         "candidate_request_id": probe.get("request_id"),
         "candidate_run_id": probe.get("run_id"),
     }
+
+
+_PROBE_VALUE_SECTIONS = {("GET", "query"): "query_params", ("POST", "form"): "body_params"}
+
+
+def _probe_value_section(probe: Mapping[str, Any]) -> str | None:
+    return _PROBE_VALUE_SECTIONS.get((str(probe.get("source") or "").upper(), str(probe.get("location") or "")))
+
+
+def apply_probe_value(config: dict[str, Any], probe: Mapping[str, Any]) -> None:
+    """Send the probe's own value for its field; restoring the evidence request just put the old one back."""
+    if probe.get("probe_value") is None:
+        return
+    section_name = _probe_value_section(probe)
+    section = config.get(section_name) if section_name else None
+    rows = section.get("data") if isinstance(section, dict) else None
+    row = next((row for row in rows or [] if isinstance(row, dict) and row.get("name") == probe.get("name")), None)
+    if row is None:
+        raise OnlineLinkedError("PROBE_VALUE_FIELD_MISSING")
+    row["value"] = str(probe["probe_value"])
+    row.pop("seeds", None)
+
+
+def numeric_retry_fields(
+    evidence: Mapping[str, Any], probe: Mapping[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Fields the evidence request sends with a numeric-retry value, plus the probe's own field."""
+    fields = {}
+    for field in evidence.get("numeric_retry_fields") or []:
+        if isinstance(field, Mapping):
+            fields[(str(field.get("bucket")), str(field.get("name")))] = str(field.get("value"))
+    if probe is not None and probe.get("probe_value") is not None and _probe_value_section(probe):
+        fields[(_probe_value_section(probe), str(probe.get("name")))] = str(probe["probe_value"])
+    return [{"bucket": bucket, "name": name, "value": value} for (bucket, name), value in fields.items()]
+
+
+def published_numeric_retry_fields(
+    config: Mapping[str, Any], sources: Sequence[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """The numeric-retry fields of `sources` that `config` still sends with that same value."""
+    kept = []
+    for source in sources:
+        for field in numeric_retry_fields(source):
+            section = config.get(field["bucket"])
+            rows = section.get("data") if isinstance(section, Mapping) else None
+            if field not in kept and any(
+                isinstance(row, Mapping) and row.get("name") == field["name"] and row.get("value") == field["value"]
+                for row in rows or []
+            ):
+                kept.append(field)
+    return kept
 
 
 @dataclass(frozen=True)

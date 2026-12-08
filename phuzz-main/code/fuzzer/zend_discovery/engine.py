@@ -24,6 +24,41 @@ _DIRECT_RUNTIME_SOURCES = {"GET", "POST", "REQUEST", "COOKIE"}
 _VALUE_OR_GUARD_OPERATIONS = {"empty", "isset", "read"}
 
 
+def _direct_parameter_name(path: Any) -> str:
+    """Return the query/form key PHP rebuilds into ``path`` (``a[b][0]``), or "" if none.
+
+    A one-element path is already a key, including a normalized ``["a[b]"]`` row.
+    """
+    if not isinstance(path, list) or not path or not isinstance(path[0], str):
+        return ""
+    if len(path) == 1:
+        return path[0]
+    segments = [path[0]] + [
+        str(item) if isinstance(item, int) and not isinstance(item, bool) else item
+        for item in path[1:]
+    ]
+    if any(not isinstance(item, str) or not item or "[" in item or "]" in item for item in segments):
+        return ""
+    return segments[0] + "".join(f"[{item}]" for item in segments[1:])
+
+
+def _bucket_has_key(values: Any, name: str) -> bool:
+    """Return whether a request bucket holds ``name``; artifacts store parsed ``a[b]`` as nested."""
+    if not isinstance(values, Mapping):
+        return False
+    if name in values:
+        return True
+    value: Any = values
+    for part in [part for part in re.split(r"\[|\]", name) if part]:
+        if isinstance(value, Mapping) and part in value:
+            value = value[part]
+        elif isinstance(value, list) and part.isdigit() and int(part) < len(value):
+            value = value[int(part)]
+        else:
+            return False
+    return True
+
+
 def _safe_int(value: Any) -> int:
     try:
         return int(value or 0)
@@ -75,8 +110,8 @@ def resolve_request_transport(
     """Resolve a value-free REQUEST read to one canonical HTTP transport."""
     query_params = request_params.get("query_params") if isinstance(request_params, Mapping) else None
     body_params = request_params.get("body_params") if isinstance(request_params, Mapping) else None
-    in_query = isinstance(query_params, Mapping) and name in query_params
-    in_body = isinstance(body_params, Mapping) and name in body_params
+    in_query = _bucket_has_key(query_params, name)
+    in_body = _bucket_has_key(body_params, name)
     if in_query and in_body:
         return None
     if in_query:
@@ -117,13 +152,14 @@ def _runtime_parameter_operations(
         if helper_depth == 0 and not summary_operations:
             return {"read"}
         return summary_operations if helper_depth == 0 else None
-    path = parameter.get("path")
+    name = _direct_parameter_name(parameter.get("path"))
     source = str(parameter.get("source") or "").upper()
     operations: set[str] = set()
     for event in events:
         if not isinstance(event, Mapping) or str(event.get("source") or "").upper() != source:
             continue
-        if event.get("path") != path:
+        # Events keep the Zend path ["a", "b"]; a normalized row names it "a[b]".
+        if not name or _direct_parameter_name(event.get("path")) != name:
             continue
         context = event.get("callback_context")
         if not isinstance(context, Mapping) or context.get("attributed") is not True:
@@ -168,7 +204,7 @@ def _runtime_request_contains(
         return isinstance(values, (list, tuple, set)) and name in values
     bucket = {"GET": "query_params", "POST": "body_params"}.get(resolved_source)
     values = request_params.get(bucket) if bucket else None
-    return isinstance(values, Mapping) and name in values
+    return _bucket_has_key(values, name)
 
 
 def _runtime_request_details(uopz_artifact: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
@@ -219,15 +255,14 @@ def runtime_parameter_is_accepted(
         observed_count = int(parameter.get("observed_count"))
     except (TypeError, ValueError):
         return False
+    name = _direct_parameter_name(path)
     if (
         source not in _DIRECT_RUNTIME_SOURCES
-        or (source == "COOKIE" and not runtime_cookie_probes)
-        or not isinstance(path, list)
-        or len(path) != 1
-        or not isinstance(path[0], str)
+        or (source == "COOKIE" and (not runtime_cookie_probes or len(path) != 1))
+        or not name
     ):
         return False
-    if not path[0] or helper_depth < 0 or observed_count < 1:
+    if helper_depth < 0 or observed_count < 1:
         return False
     if operations is None:
         operations = _runtime_parameter_operations(
@@ -243,7 +278,7 @@ def runtime_parameter_is_accepted(
         transport = source
         if source == "REQUEST":
             resolved = resolve_request_transport(
-                path[0], request_method=request_method,
+                name, request_method=request_method,
                 request_params=request_params, headers=request_headers,
             )
             transport = resolved[0] if resolved is not None else ""
@@ -254,7 +289,7 @@ def runtime_parameter_is_accepted(
             return True
     if request_has_key is None:
         request_has_key = _runtime_request_contains(
-            path[0],
+            name,
             source,
             request_method=request_method,
             request_params=request_params,
@@ -392,13 +427,11 @@ def normalize_runtime_evidence(
             observed_count = int(parameter.get("observed_count"))
         except (TypeError, ValueError):
             continue
+        name = _direct_parameter_name(path)
         if (
-            not isinstance(path, list)
-            or len(path) != 1
-            or not isinstance(path[0], str)
-            or not path[0]
+            not name
             or source not in _DIRECT_RUNTIME_SOURCES
-            or (source == "COOKIE" and not runtime_cookie_probes)
+            or (source == "COOKIE" and (not runtime_cookie_probes or len(path) != 1))
             or observed_count < 1
             or path[0] in fixed
         ):
@@ -430,7 +463,7 @@ def normalize_runtime_evidence(
             if content_type and not any(str(key).lower() == "content-type" for key in request_headers):
                 request_headers["Content-Type"] = content_type
             resolved = resolve_request_transport(
-                path[0],
+                name,
                 request_method=zend_method or str(identity["resolved_method"]),
                 request_params=request_params,
                 headers=request_headers,
@@ -440,7 +473,6 @@ def normalize_runtime_evidence(
             source, location = resolved
         elif source not in {"GET", "POST", "COOKIE"}:
             continue
-        name = path[0]
         request_has_key = _runtime_request_contains(
             name,
             source,

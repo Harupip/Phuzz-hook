@@ -690,8 +690,13 @@ def _materialize_ajax_runtime_probes(
         target = seed.setdefault(bucket_name, {})
         if not isinstance(target, dict):
             raise ValueError(f"AJAX {location} probe target must be an object")
+        # A sent field's numeric retry carries its own value; an unsent-guard probe the literal.
+        probe_value = candidate.get("probe_value")
         if name:
-            target[name] = "HOOKPHUZZ_COOKIE_PROBE" if source == "COOKIE" else "probe"
+            target[name] = (
+                str(probe_value) if probe_value is not None
+                else "HOOKPHUZZ_COOKIE_PROBE" if source == "COOKIE" else "probe"
+            )
         fixed = seed.get("fixed_params") if isinstance(seed.get("fixed_params"), list) else []
         seed["fixed_params"] = list(dict.fromkeys([str(value) for value in fixed if str(value)] + ([name] if name else [])))
         seed["fuzzable_params"] = []
@@ -724,6 +729,8 @@ def _materialize_ajax_runtime_probes(
             "canonical_callback": candidate.get("canonical_callback"),
             "request_method": candidate.get("request_method"),
         }
+        if probe_value is not None:
+            item["probe_request"]["probe_value"] = str(probe_value)
         probes.append(item)
         probe_rows.append({
             "method_probe": method_probe,
@@ -739,6 +746,7 @@ def _materialize_ajax_runtime_probes(
             "callback_id": candidate.get("callback_id"),
             "canonical_callback": candidate.get("canonical_callback"),
             "request_method": candidate.get("request_method"),
+            **({"probe_value": str(probe_value)} if probe_value is not None else {}),
         })
     merged = deepcopy(dict(report))
     merged["suggested_seeds"] = probes

@@ -10,7 +10,7 @@ from filesystem_paths import filesystem_path
 
 from hook_energy.seed_generation.online_common import config_hash
 from online_linked.redirect_gate import replay_http_admitted
-from zend_discovery.engine import resolve_request_transport, runtime_parameter_is_accepted
+from zend_discovery.engine import _direct_parameter_name, resolve_request_transport, runtime_parameter_is_accepted
 
 PARAMETER_REPLAY_POLICY = "parameter_replay_v1"
 _BUCKET_TRANSPORT = {"query_params": "GET", "body_params": "POST", "cookies": "COOKIE"}
@@ -110,7 +110,7 @@ def parameter_replay_failures(fields: list, request: dict, zend: dict) -> list:
             operations = {
                 str(event.get("operation") or "").strip().lower() for event in events
                 if isinstance(event, dict) and str(event.get("source") or "").upper() == source
-                and event.get("path") == [name]
+                and _direct_parameter_name(event.get("path")) == name
                 and isinstance(event.get("callback_context"), dict)
                 and event["callback_context"].get("attributed") is True
                 and str(event["callback_context"].get("root_callback") or "") == callback
@@ -322,6 +322,11 @@ def _covers_version(new_config: dict, newer: dict, old_config: dict, older: dict
     if not old_parameters or not old_parameters <= parameters(newer):
         return False
     buckets = {"query_params", "body_params", "json_params"}
+    # A numeric-retry value replaced "fuzz" only because the newer version's reads needed it.
+    retry_values = {
+        (str(field.get("bucket")), str(field.get("name"))): field.get("value")
+        for field in newer.get("numeric_retry_fields") or [] if isinstance(field, dict)
+    }
     if config_hash({k: v for k, v in old_config.items() if k not in buckets}) != config_hash({
         k: v for k, v in new_config.items() if k not in buckets
     }):
@@ -342,7 +347,11 @@ def _covers_version(new_config: dict, newer: dict, old_config: dict, older: dict
             return False
         for row in old_rows:
             if (not isinstance(row, dict) or not isinstance(row.get("name"), str)
-                    or not any(config_hash(row) == config_hash(item) for item in new_rows)):
+                    or not any(config_hash(row) == config_hash(item) or (
+                        isinstance(item, dict) and (bucket, row["name"]) in retry_values
+                        and item.get("value") == retry_values[(bucket, row["name"])]
+                        and config_hash(row) == config_hash({**item, "value": row.get("value")})
+                    ) for item in new_rows)):
                 return False
             for policy in ("fixed", "fuzz"):
                 if [pattern for pattern in old.get(policy, []) if re.match(pattern, row["name"])] != [

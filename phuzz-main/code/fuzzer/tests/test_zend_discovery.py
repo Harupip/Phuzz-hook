@@ -31,6 +31,7 @@ from zend_discovery.engine import (
     read_plugin_metadata,
     rest_runtime_block_reason,
     run_enrichment,
+    runtime_parameter_is_accepted,
     select_auto_probes,
 )
 from seed_generation.convergence.convergence import (
@@ -581,6 +582,13 @@ class ZendDiscoveryTests(unittest.TestCase):
             evidence,
             [
                 {
+                    "name": "nested[leaf]", "path": ["nested[leaf]"], "source": "GET", "location": "query",
+                    "helper_depth": 0, "observed_count": 1, "evidence_kind": "zend_runtime",
+                    "fuzzable": True, "run_id": "legacy-1", "request_id": "pass1-1",
+                    "plugin_slug": "demo-plugin", "callback_id": "ajax-public",
+                    "canonical_callback": "Demo::fetch", "request_method": "POST",
+                },
+                {
                     "name": "x", "path": ["x"], "source": "GET", "location": "query",
                     "helper_depth": 0, "observed_count": 1, "evidence_kind": "zend_runtime",
                     "fuzzable": True, "run_id": "legacy-1", "request_id": "pass1-1",
@@ -718,6 +726,87 @@ class ZendDiscoveryTests(unittest.TestCase):
         self.assertTrue(evidence[0]["fuzzable"])
         self.assertNotIn("candidate_status", evidence[0])
         self.assertEqual(evidence[0]["access_forms"], ["empty"])
+
+    def nested_guard_zend(self, parameters: list[dict]) -> dict:
+        return {
+            "run_id": "legacy-1",
+            "request_id": "pass1-1",
+            "request_method": "POST",
+            "target_loading": {"load_status": "loaded", "file_target_count": 1},
+            "callback_summaries": [{"callback": "Demo::fetch", "unique_parameters": [
+                {"source": "POST", "path": row["path"], "access_forms": [row["operation"]],
+                 "helper_depth": 0, "observed_count": 1}
+                for row in parameters
+            ]}],
+            "events": [
+                {"source": "POST", "path": row["path"], "operation": row["operation"],
+                 "callback_context": {"attributed": True, "root_callback": "Demo::fetch", "depth": 0}}
+                for row in parameters
+            ],
+        }
+
+    def test_nested_ajax_guard_becomes_bracket_parameter_php_rebuilds(self) -> None:
+        # WPForms `wpforms_submit` guards on empty($_POST['wpforms']['id']). The probe can
+        # only reach it by sending the form key `wpforms[id]`, which PHP rebuilds into the
+        # nested array; the parent's container read (silent_read) is not an input by itself.
+        candidate = self.pass1_candidate()
+        uopz = self.pass1_artifact(candidate, request_params={
+            "query_params": {},
+            "body_params": {"action": "demo_fetch_items"},
+            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+        })
+        registry = {"schema_version": 1, "callback_map": {"ajax-public": "Demo::fetch"}}
+        zend = self.nested_guard_zend([
+            {"path": ["wpforms"], "operation": "silent_read"},
+            {"path": ["wpforms", "id"], "operation": "empty"},
+            {"path": ["items", 0], "operation": "isset"},
+        ])
+
+        evidence = normalize_runtime_evidence(candidate, uopz, zend, registry)
+
+        self.assertEqual(
+            [(row["name"], row["path"], row["location"], row["fuzzable"], row.get("access_forms")) for row in evidence],
+            [
+                ("items[0]", ["items[0]"], "form", True, ["isset"]),
+                ("wpforms[id]", ["wpforms[id]"], "form", True, ["empty"]),
+            ],
+        )
+
+    def test_nested_path_that_cannot_be_sent_as_one_form_key_is_rejected(self) -> None:
+        # A segment with brackets would make PHP rebuild a different path; ``0`` as the
+        # top-level key and empty segments have no faithful form encoding either.
+        candidate = self.pass1_candidate()
+        uopz = self.pass1_artifact(candidate, request_params={
+            "query_params": {},
+            "body_params": {"action": "demo_fetch_items"},
+            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+        })
+        registry = {"schema_version": 1, "callback_map": {"ajax-public": "Demo::fetch"}}
+        for path in (["a", "b]"], ["a[", "b"], ["a", ""], [0, "b"], ["a", True], ["a", None]):
+            with self.subTest(path=path):
+                zend = self.nested_guard_zend([{"path": path, "operation": "isset"}])
+                self.assertEqual(normalize_runtime_evidence(candidate, uopz, zend, registry), [])
+
+    def test_normalized_nested_row_is_accepted_again_by_probe_admission(self) -> None:
+        # Probe admission re-checks the normalized row (path ["wpforms[id]"]) against the same
+        # trace, whose events still carry ["wpforms", "id"]. Run 2026-12-07 rejected the WPForms
+        # POST probe with PROBE_PROVENANCE_INCOMPLETE because this re-check refused the row.
+        candidate = self.pass1_candidate()
+        uopz = self.pass1_artifact(candidate, request_params={
+            "query_params": {},
+            "body_params": {"action": "demo_fetch_items"},
+            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+        })
+        registry = {"schema_version": 1, "callback_map": {"ajax-public": "Demo::fetch"}}
+        for operation in ("isset", "read"):
+            with self.subTest(operation=operation):
+                zend = self.nested_guard_zend([{"path": ["wpforms", "id"], "operation": operation}])
+                [row] = normalize_runtime_evidence(candidate, uopz, zend, registry)
+                forms = row.get("access_forms")
+                self.assertTrue(runtime_parameter_is_accepted(
+                    row, uopz, zend, canonical_callback="Demo::fetch", request_method="POST",
+                    operations=set(forms) if forms else None, accept_absent_key=True,
+                ))
 
     def test_runtime_candidate_diagnostics_accepts_empty_as_supported_guard(self) -> None:
         count, reasons = _runtime_candidate_diagnostics(

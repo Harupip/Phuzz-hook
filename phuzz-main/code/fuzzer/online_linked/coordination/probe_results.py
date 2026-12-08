@@ -78,6 +78,17 @@ def match_probe_parameters(
     return ProbeParameterMatch(matching, trace_parameters, pending_matching, unexpected)
 
 
+def reveals_unknown_parameter(parameters: Sequence[Any], known: Any) -> bool:
+    """A trace field the parent does not know: an admitted read or an unsent guard still to probe."""
+    known_keys = {_parameter_key(item) for item in known if isinstance(item, Mapping)} if isinstance(known, list) else set()
+    return any(
+        isinstance(parameter, Mapping)
+        and (parameter.get("fuzzable") is True or parameter.get("candidate_status") == "pending_probe")
+        and _parameter_key(parameter) not in known_keys
+        for parameter in parameters
+    )
+
+
 @dataclass(frozen=True)
 class ReplayVerdict:
     callback_passed: bool

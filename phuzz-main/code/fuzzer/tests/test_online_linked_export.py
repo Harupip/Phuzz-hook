@@ -16,6 +16,7 @@ if str(FUZZER_DIR) not in __import__("sys").path:
 from hook_energy.seed_generation.online_common import config_hash
 from online_linked.export import (
     export_online_linked_batch,
+    parameter_replay_failures,
 )
 from tests.test_redirect_gate import REDIRECT_LOCATION, add_redirect_evidence
 
@@ -459,6 +460,36 @@ class OnlineLinkedExportTests(unittest.TestCase):
                     self.assertEqual(row["exported_configs"][0]["superseded_versions"], ["v1"])
                     self.assertEqual(len(list(destination.glob("*.json"))), 1)
 
+    def test_numeric_retry_value_still_supersedes_older_version(self):
+        # A version opened by a numeric retry publishes form_id="1" where its parent published "fuzz".
+        # That value is the input that reaches the new fields, not a new request context, so the older
+        # version stays covered. Only the value recorded on the newer version is excused.
+        for marker, published, expected in (("1", "1", 1), (None, "1", 2), ("1", "2", 2)):
+            with self.subTest(marker=marker, published=published):
+                versions = []
+                for name, fields, form_id in (("v1", ["form_id"], "fuzz"), ("v2", ["form_id", "post_id"], published)):
+                    config = self.config()
+                    config["body_params"] = {
+                        "data": [{"name": "mode", "value": "search"}, {"name": "form_id", "value": form_id}] +
+                                [{"name": field, "value": "fuzz"} for field in fields if field != "form_id"],
+                        "fixed": ["mode"], "fuzz": fields, "weight": 1,
+                    }
+                    version = self.version(name, config=config)
+                    version["known_parameters"] = [
+                        {"name": field, "source": "POST", "location": "form"} for field in fields
+                    ]
+                    if name == "v2" and marker is not None:
+                        version["numeric_retry_fields"] = [
+                            {"bucket": "body_params", "name": "form_id", "value": marker},
+                        ]
+                    versions.append(version)
+                candidate, _ = self.write_state(versions=versions)
+                destination = self.root / f"numeric-{marker}-{published}"
+                self.assertEqual(export_online_linked_batch(self.batch([candidate]), destination), expected)
+                if expected == 1:
+                    row = json.loads(destination.with_name(destination.name + "-summary.json").read_text())["candidates"][0]
+                    self.assertEqual(row["exported_configs"][0]["superseded_versions"], ["v1"])
+
     def test_rejected_versions_leave_empty_folder(self):
         versions = [self.version("v0", pass2=(0, 0)), self.version("v1", pass2=(1, 2)),
                     self.version("v2", probe=True), self.version("v3", config_type="replay_only")]
@@ -662,3 +693,32 @@ class OnlineLinkedExportTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertEqual(export_online_linked_batch(batch), 1)
         self.assertEqual(files, {p: p.read_bytes() for p in (self.root / "final-configs").glob("*.json")})
+
+
+class NestedParameterReplayProofTests(unittest.TestCase):
+    """A nested form key such as ``wpforms[id]`` reaches PHP as ``$_POST['wpforms']['id']``."""
+
+    def replay(self, event_path):
+        field = {"bucket": "body_params", "name": "wpforms[id]", "canonical_callback": "Demo::submit"}
+        request = {
+            "http_method": "POST",
+            "request_params": {
+                # Request artifacts store the parsed $_POST (run wpforms-lite-20261207T165015Z).
+                "body_params": {"action": "demo_submit", "wpforms": {"id": "1"}},
+                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            },
+        }
+        zend = {"events": [{
+            "source": "POST", "path": event_path, "operation": "empty",
+            "callback_context": {"attributed": True, "root_callback": "Demo::submit", "depth": 0},
+        }]}
+        return parameter_replay_failures([field], request, zend), field
+
+    def test_leaf_guard_on_nested_path_proves_bracket_field(self):
+        failures, _ = self.replay(["wpforms", "id"])
+        self.assertEqual(failures, [])
+
+    def test_parent_container_access_does_not_prove_leaf_field(self):
+        # Only the guarded leaf proves the field; touching $_POST['wpforms'] says nothing about [id].
+        failures, field = self.replay(["wpforms"])
+        self.assertEqual(failures, [field])

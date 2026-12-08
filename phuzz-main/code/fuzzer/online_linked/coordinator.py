@@ -41,6 +41,7 @@ from online_linked.coordination.gate_runner import GateRunner
 from online_linked.coordination.parallel_runner import ParallelRunner, checkpoint_parallel_cleanup_pending
 from online_linked.coordination.replay_artifacts import save_replay_artifacts
 from online_linked.coordination.pending_candidates import failed_batch_parameters
+from online_linked.coordination.probe_config import published_numeric_retry_fields
 from online_linked.coordination.probe_runner import ProbeRunner
 from online_linked.coordination.probe_results import (
     ajax_branch_continuation,
@@ -1160,7 +1161,14 @@ class OnlineLinkedCoordinator:
             self.state["attempts"].append(attempt)
             config_generation_started_at = self.clock()
             replay_config = copy.deepcopy(child_config)
-            _replace_fuzzable_values_with_placeholder(child_config)
+            # A value an accepted numeric retry needed to reach these reads stays in the published config.
+            retry_fields = published_numeric_retry_fields(child_config, [
+                parent, base_evidence,
+                *(evidence_by_parameter.values() if isinstance(evidence_by_parameter, Mapping) else []),
+            ])
+            _replace_fuzzable_values_with_placeholder(
+                child_config, frozenset((field["bucket"], field["name"]) for field in retry_fields),
+            )
             child_path = self._write_config(next_version, child_config)
             child = self._new_version(
                 next_version, child_config, child_path, parent, discovery["event_id"],
@@ -1168,6 +1176,8 @@ class OnlineLinkedCoordinator:
                 config_generation_seconds=round(max(0.0, self.clock() - config_generation_started_at), 3),
             )
             child["known_parameters"] = proposed_parameters
+            if retry_fields:
+                child["numeric_retry_fields"] = retry_fields
             child["discovery_payload_hash"] = _request_payload_hash(evidence.get("request"))
             # parameter_replay_v1 covers discovery while a worker fuzzes; descendants keep their batch's origin.
             child["evidence_origin"] = str(

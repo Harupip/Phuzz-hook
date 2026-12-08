@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -683,9 +684,15 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                     self.assertIn("not_sent", final["body_params"]["fuzz"])
                 else:
                     self.assertNotIn("not_sent", {row["name"] for row in final["body_params"]["data"]})
-                    # One POST method probe plus one callback baseline, never one per field.
-                    self.assertEqual(len(methods), 2)
-                    self.assertEqual(len(coordinator.state["probe_attempts"]), 1)
+                    # One POST method probe plus one callback baseline, never one per field. The v1
+                    # replay then reads body_key, sent as a non-number, so it gets one "1" retry,
+                    # which finds no new field and adds no version.
+                    attempts = coordinator.state["probe_attempts"]
+                    numeric = [a for a in attempts if a["candidate"].get("probe_value") == "1"]
+                    self.assertEqual([(a["candidate"]["name"], a["reason"]) for a in numeric],
+                                     [("body_key", "NUMERIC_PROBE_NO_NEW_PARAMETER")])
+                    self.assertEqual(len(methods), 2 + len(numeric))
+                    self.assertEqual(len(attempts) - len(numeric), 1)
                     self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
                     self.assertTrue({"body_key", "notice_action", "save_options"} <= set(final["body_params"]["fuzz"]))
                     discovery = next(event for event in coordinator.state["events"]
@@ -699,10 +706,13 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
     def _guard_chain_campaign(
         self, root: Path, *, guards=("cn_param", "cn_nonce"), nonce_callback="fixture_callback",
         probe_status=200, deadline=None, send_cost=0.0, version_cap=None, v2_replay_unread=(),
-        send_cost_by_run_id=None,
+        send_cost_by_run_id=None, numeric_gates=None,
     ):
         """Cookie Notice shape: PHP evaluates isset(action, cn_param, cn_nonce) left to right
-        and stops at the first absent field, so each request reveals one more guard."""
+        and stops at the first absent field, so each request reveals one more guard.
+
+        ``numeric_gates`` ({field: guards}) adds a WPForms-shaped gate after the chain:
+        ``if (empty(absint($_POST[field]))) die;`` then the guards behind it."""
         log: list[str] = []
         coordinator, parent, _, _ = self.make_probe_context(root, log, names=("cn_param",))
         if version_cap is not None:
@@ -726,12 +736,21 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
 
         def php(request_id, run_id, method, query, body, auth_context, status):
             touched = []
-            # A tuple is one PHP expression whose guards are all evaluated together.
-            for group in ("action", *guards):
-                names = group if isinstance(group, tuple) else (group,)
-                touched.extend(names)
-                if any(name not in body for name in names):
-                    break
+
+            def walk(chain):
+                # A tuple is one PHP expression whose guards are all evaluated together.
+                for group in chain:
+                    names = group if isinstance(group, tuple) else (group,)
+                    touched.extend(names)
+                    if any(name not in body for name in names):
+                        return False
+                return True
+
+            passed = walk(("action", *guards))
+            for gate, behind in (numeric_gates or {}).items():
+                # absint("fuzz") and absint("probe") are 0: only a positive number opens the rest.
+                if passed and str(body.get(gate, "")).isdigit() and int(body[gate]) > 0:
+                    passed = walk(behind)
             request = {
                 "request_id": request_id, "run_id": run_id, "legacy_run_id": run_id,
                 "target_plugin": "fixture", "http_method": method, "response": {"status_code": status},
@@ -744,16 +763,20 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             if run_id.endswith("-v2-replay"):
                 touched = [name for name in touched if name not in v2_replay_unread]
             owner = {name: (nonce_callback if name == "cn_nonce" else "fixture_callback") for name in touched}
+
+            def forms(name):
+                # isset($_POST[gate]) ? absint($_POST[gate]) : 0 reads the value only when it was sent.
+                return ["isset", "read"] if name in (numeric_gates or {}) and name in body else ["isset"]
             zend = {
                 "schema_version": 3, "request_id": request_id, "run_id": run_id, "request_method": method,
                 "target_loading": {"load_status": "loaded", "file_target_count": 1},
                 "callback_summaries": [{"callback": callback, "unique_parameters": [{
                     "source": "POST", "path": [name], "helper_depth": 0,
-                    "observed_count": 1, "access_forms": ["isset"],
+                    "observed_count": 1, "access_forms": forms(name),
                 } for name in touched if owner[name] == callback]} for callback in sorted(set(owner.values()))],
-                "events": [{"source": "POST", "path": [name], "operation": "isset",
+                "events": [{"source": "POST", "path": [name], "operation": operation,
                             "callback_context": {"attributed": True, "root_callback": owner[name], "depth": 0}}
-                           for name in touched],
+                           for name in touched for operation in forms(name)],
             }
             return request, zend
 
@@ -883,6 +906,68 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertEqual([send for send in sends if "-probe-" in send["run_id"]], [])
             self.assert_v1_handoff_without_nonce(coordinator, log, sends)
             self.assertFalse([e for e in coordinator.state["events"] if e.get("kind") == "REPLAY_GUARD_DISCOVERY"])
+
+    def test_numeric_retry_opens_fields_behind_an_absint_guard(self):
+        # WPForms ajax_submit: absint($_POST['wpforms']['id']) is 0 for "fuzz", so every request the
+        # discovery sends dies before isset(post_id). Only a numeric value reaches the rest of the
+        # callback; without this retry post_id is never found and the fuzz phase never gets past the guard.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("form_id",), numeric_gates={"form_id": ("post_id",)},
+            )
+            v1_replay = next(send for send in sends if send["run_id"].endswith("-v1-replay"))
+            self.assertFalse(v1_replay["body"]["form_id"].isdigit(), v1_replay)
+            probes = [send for send in sends if "-probe-" in send["run_id"]]
+            # The retry changes only the sent field to "1"; everything else is the v1 replay request.
+            self.assertEqual(probes[0]["body"], {**v1_replay["body"], "form_id": "1"})
+            self.assertEqual(probes[0]["query"], v1_replay["query"])
+            active = coordinator._version(coordinator._active_version)
+            self.assertNotEqual(active["version"], "v1")
+            self.assertTrue(active["replay_result"]["passed"])
+            self.assertEqual({p["name"] for p in active["known_parameters"]}, {"form_id", "post_id"})
+            # The worker's priority seed is the replay config: it must open the guard with a number.
+            replay = json.loads(Path(active["replay_config_path"]).read_text(encoding="utf-8"))
+            body = {row["name"]: row["value"] for row in replay["body_params"]["data"]}
+            self.assertEqual(body["form_id"], "1")
+            # The published config is what the fuzz phase and the final export use: it keeps the number
+            # that opens the guard (a "fuzz" placeholder would be absint'ed to 0 again) and still fuzzes it.
+            # Every version derived after the retry keeps it; v1, found before the retry, does not.
+            def published_body(version):
+                config = json.loads(Path(version["config_path"]).read_text(encoding="utf-8"))
+                self.assertIn("form_id", config["body_params"]["fuzz"])
+                return {row["name"]: row["value"] for row in config["body_params"]["data"]}
+            versions = {version["version"]: version for version in coordinator.state["versions"]}
+            self.assertEqual(published_body(versions["v1"])["form_id"], "fuzz")
+            for name, version in versions.items():
+                if name in {"v0", "v1"}:
+                    continue
+                self.assertEqual(published_body(version)["form_id"], "1", name)
+                self.assertEqual(version["numeric_retry_fields"],
+                                 [{"bucket": "body_params", "name": "form_id", "value": "1"}], name)
+            self.assertEqual(published_body(active)["post_id"], "fuzz")
+            self.assertEqual(log.count("worker_start"), 1)
+            self.assertTrue(any(
+                event.get("kind") == "REPLAY_GUARD_DISCOVERY" and event.get("reason") == "NUMERIC_RETRY"
+                for event in coordinator.state["events"]
+            ))
+
+    def test_numeric_retry_without_new_read_adds_no_version(self):
+        # A number that changes nothing in the trace is not progress: a version that only swaps a value
+        # would restart the worker for no new input.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("form_id",), numeric_gates={"form_id": ()},
+            )
+            probes = [send for send in sends if "-probe-" in send["run_id"]]
+            self.assertEqual([probe["body"].get("form_id") for probe in probes], ["1"])
+            self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
+            self.assertEqual(coordinator._active_version, "v1")
+            self.assertEqual(log.count("worker_start"), 1)
+            self.assertTrue(any(
+                event.get("kind") == "PARAMETER_PROBE" and event.get("status") == "REJECTED"
+                and event.get("reason") == "NUMERIC_PROBE_NO_NEW_PARAMETER"
+                for event in coordinator.state["events"]
+            ))
 
     def test_replay_guard_on_other_callback_does_not_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -8964,6 +9049,111 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertEqual(coordinator._raw_report, payload)
             self.assertEqual(coordinator._targets, [])
             self.assertEqual({key: coordinator.state[key] for key in queued}, queued)
+
+
+class NumericRetryCandidateTests(unittest.TestCase):
+    """Which sent fields get a "1" retry: only those a number could move past an absint()/intval() guard."""
+
+    @staticmethod
+    def parameter(name, source="POST", location="form", **extra):
+        return {"name": name, "source": source, "location": location, "fuzzable": True,
+                "helper_depth": 0, "callback_id": "cb", **extra}
+
+    def candidates(self, known, body, query=None, *, fuzz=None, fixed=("action",), observed=None):
+        from online_linked.coordination.gate_replay import numeric_retry_candidates
+        if observed is None:
+            # By default the replay trace reads every known field's value: like normalize_runtime_evidence,
+            # an accepted read row carries no access_forms.
+            observed = list(known)
+        names = [p["name"] for p in known if p["source"] == "POST"]
+        config = {
+            # The exporter writes selectors as escaped regexes (wpforms\[id\]).
+            "body_params": {"data": [{"name": n, "value": "fuzz"} for n in names], "fixed": list(fixed),
+                            "fuzz": [re.escape(n) for n in (fuzz if fuzz is not None else names)]},
+            "query_params": {"data": [{"name": p["name"], "value": "fuzz"} for p in known if p["source"] == "GET"],
+                             "fixed": [], "fuzz": [re.escape(p["name"]) for p in known if p["source"] == "GET"]},
+        }
+        evidence = {"request_id": "req-v1", "worker_run_id": "run-v1-replay",
+                    "request": {"request_params": {"body_params": body, "query_params": query or {}}}}
+        return numeric_retry_candidates(known, observed, config, evidence)
+
+    def test_sent_non_numeric_field_gets_a_one(self):
+        (candidate,) = self.candidates([self.parameter("form_id")], {"form_id": "fuzz"})
+        self.assertEqual((candidate["name"], candidate["source"], candidate["location"]), ("form_id", "POST", "form"))
+        self.assertEqual(candidate["probe_value"], "1")
+        # The probe is evidence of this replay request, like an unsent-guard probe.
+        self.assertEqual((candidate["request_id"], candidate["run_id"]), ("req-v1", "run-v1-replay"))
+
+    def test_nested_field_is_read_from_the_parsed_request(self):
+        # PHP stores wpforms[id] as {"wpforms": {"id": ...}}: that is the WPForms form id.
+        (candidate,) = self.candidates([self.parameter("wpforms[id]")], {"wpforms": {"id": "fuzz"}})
+        self.assertEqual(candidate["name"], "wpforms[id]")
+
+    def test_get_field_is_retried_too(self):
+        (candidate,) = self.candidates([self.parameter("page", "GET", "query")], {}, {"page": "probe"})
+        self.assertEqual(candidate["source"], "GET")
+
+    def test_numeric_value_already_passes_a_number_guard(self):
+        for value in ("0", "12", "-3", "2.5", 7, 1.5):
+            with self.subTest(value=value):
+                self.assertEqual(self.candidates([self.parameter("form_id")], {"form_id": value}), [])
+
+    def test_field_whose_value_the_trace_never_reads_is_not_retried(self):
+        # isset("fuzz") and isset("1") agree, as do empty() on both: only a read value can turn on a
+        # number, and a field this request never reached cannot have stopped it.
+        field = self.parameter("form_id")
+        for observed in ([{**field, "access_forms": ["isset"]}], [{**field, "access_forms": ["empty"]}], []):
+            with self.subTest(observed=observed):
+                self.assertEqual(self.candidates([field], {"form_id": "fuzz"}, observed=observed), [])
+
+    def test_unsent_field_belongs_to_the_unsent_guard_probe(self):
+        self.assertEqual(self.candidates([self.parameter("form_id")], {"other": "x"}), [])
+
+    def test_array_value_is_not_a_scalar_to_replace(self):
+        self.assertEqual(self.candidates([self.parameter("items")], {"items": ["a", "b"]}), [])
+
+    def test_fixed_selector_is_never_changed(self):
+        # A changed action routes to another wp_ajax_ hook.
+        self.assertEqual(self.candidates([self.parameter("action")], {"action": "fixture"}, fuzz=["action"]), [])
+
+    def test_security_fields_keep_their_value(self):
+        for name in ("_wpnonce", "api_token", "user_password", "client_secret", "auth_key", "passwd"):
+            with self.subTest(name=name):
+                self.assertEqual(self.candidates([self.parameter(name)], {name: "x"}), [])
+
+    def test_cookie_and_unproven_fields_are_skipped(self):
+        cookie = self.parameter("session", "COOKIE", "cookie")
+        unproven = {**self.parameter("form_id"), "fuzzable": False}
+        self.assertEqual(self.candidates([cookie, unproven], {"form_id": "fuzz"}), [])
+
+    def test_materialized_probe_sends_the_retry_value(self):
+        raw = {"hook_name": "wp_ajax_nopriv_fixture", "callback_id": "cb", "seed": {
+            "method": "POST", "resolved_method": "POST", "body": {"action": "fixture", "form_id": "fuzz"},
+            "query_params": {"action": "fixture"}, "fixed_params": ["action"], "fuzzable_params": ["form_id"],
+        }}
+        candidate = {**self.parameter("form_id"), "probe_value": "1", "request_id": "req-v1"}
+        merged, rows = _materialize_ajax_runtime_probes({"suggested_seeds": [raw]}, [candidate])
+        self.assertEqual(merged["suggested_seeds"][0]["seed"]["body"]["form_id"], "1")
+        self.assertEqual(rows[0]["probe_value"], "1")
+        # Unsent-guard probes keep the old literal.
+        merged, rows = _materialize_ajax_runtime_probes({"suggested_seeds": [raw]}, [self.parameter("other")])
+        self.assertEqual(merged["suggested_seeds"][0]["seed"]["body"]["other"], "probe")
+        self.assertNotIn("probe_value", rows[0])
+
+    def test_published_config_keeps_retry_value_only_while_the_request_still_sends_it(self):
+        # A child built from a request that no longer sends the retry value (e.g. a worker-mutated
+        # form_id) must not pin a stale "1": the published value would not be what reached the reads.
+        from online_linked.coordination.probe_config import numeric_retry_fields, published_numeric_retry_fields
+        marker = {"bucket": "body_params", "name": "form_id", "value": "1"}
+        parent = {"numeric_retry_fields": [marker]}
+        probe = {"name": "post_id", "source": "POST", "location": "form", "probe_value": "1"}
+        # A probe inherits its evidence's markers and adds its own field.
+        self.assertEqual(numeric_retry_fields(parent, probe),
+                         [marker, {"bucket": "body_params", "name": "post_id", "value": "1"}])
+        for sent, expected in (("1", [marker]), ("7", [])):
+            with self.subTest(sent=sent):
+                config = {"body_params": {"data": [{"name": "form_id", "value": sent}]}}
+                self.assertEqual(published_numeric_retry_fields(config, [parent, {}]), expected)
 
 
 if __name__ == "__main__":

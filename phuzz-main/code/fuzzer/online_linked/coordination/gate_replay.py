@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from filesystem_paths import filesystem_path
 from online_linked.evidence import correlate_runtime_pair
+from online_linked.export import config_name_is_fuzzable
 
 
 def gate_replay_name(
@@ -98,6 +100,79 @@ def guard_replay_summary(
         "resolved_method": current["resolved_method"],
         "process_status": "replaying",
     }]}
+
+
+NUMERIC_RETRY_VALUE = "1"
+_NUMERIC_TEXT = re.compile(r"^-?\d+(\.\d+)?$")
+_SECURITY_NAME_PARTS = ("nonce", "password", "passwd", "secret", "token", "auth")
+_RETRY_SECTIONS = {("GET", "query"): "query_params", ("POST", "form"): "body_params"}
+
+
+def numeric_retry_candidates(
+    known_parameters: Any, observed_parameters: Any, config: Mapping[str, Any], evidence: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Return one ``"1"`` probe candidate per sent, fuzzable GET/POST field whose value is not a number.
+
+    An absint()/intval() guard turns "fuzz" or "probe" into 0 and ends the callback before
+    anything else is read; a sent field never becomes an unsent-guard probe, so only this
+    retry can show what lies behind such a guard. Only fields whose value this replay trace
+    reads qualify: isset() and empty() give the same answer for "fuzz" and "1".
+    """
+    # normalize_runtime_evidence lists access_forms on an accepted row only when it was not read.
+    read_keys = {
+        (str(row.get("name") or ""), str(row.get("source") or "").upper(), str(row.get("location") or ""))
+        for row in (observed_parameters if isinstance(observed_parameters, list) else [])
+        if isinstance(row, Mapping) and row.get("fuzzable") is True and (
+            not isinstance(row.get("access_forms"), list)
+            or "read" in {str(form).lower() for form in row["access_forms"]}
+        )
+    }
+    request = evidence.get("request")
+    params = request.get("request_params") if isinstance(request, Mapping) else None
+    params = params if isinstance(params, Mapping) else {}
+    candidates: list[dict[str, Any]] = []
+    for parameter in known_parameters if isinstance(known_parameters, list) else []:
+        if not isinstance(parameter, Mapping) or parameter.get("fuzzable") is not True:
+            continue
+        name = str(parameter.get("name") or "")
+        source = str(parameter.get("source") or "").upper()
+        section_name = _RETRY_SECTIONS.get((source, str(parameter.get("location") or "")))
+        section = config.get(section_name) if section_name else None
+        if (
+            not name or not isinstance(section, dict) or not config_name_is_fuzzable(section, name)
+            or any(part in name.lower() for part in _SECURITY_NAME_PARTS)
+            or (name, source, str(parameter.get("location") or "")) not in read_keys
+        ):
+            continue
+        found, value = _sent_value(params.get(section_name), name)
+        if not found or isinstance(value, (Mapping, list, bool)) or value is None:
+            continue
+        if isinstance(value, (int, float)) or _NUMERIC_TEXT.match(str(value)):
+            continue
+        candidates.append({
+            **dict(parameter),
+            "request_id": evidence.get("request_id"),
+            "run_id": evidence.get("worker_run_id") or evidence.get("run_id"),
+            "probe_value": NUMERIC_RETRY_VALUE,
+        })
+    return candidates
+
+
+def _sent_value(values: Any, name: str) -> tuple[bool, Any]:
+    """Find ``name`` (also ``a[b]``, which PHP parses into nested arrays) in one request bucket."""
+    if not isinstance(values, Mapping):
+        return False, None
+    if name in values:
+        return True, values[name]
+    value: Any = values
+    for part in [part for part in re.split(r"\[|\]", name) if part]:
+        if isinstance(value, Mapping) and part in value:
+            value = value[part]
+        elif isinstance(value, list) and part.isdigit() and int(part) < len(value):
+            value = value[int(part)]
+        else:
+            return False, None
+    return True, value
 
 
 def unsent_guard_probes(result: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -35,8 +35,10 @@ def _parameter_key(parameter: Any) -> tuple[str, str, str]:
     )
 
 
-def _replace_fuzzable_values_with_placeholder(config: dict[str, Any]) -> None:
-    """Use PHUZZ's fuzz sentinel in the published fuzzing config only."""
+def _replace_fuzzable_values_with_placeholder(
+    config: dict[str, Any], keep: frozenset[tuple[str, str]] = frozenset(),
+) -> None:
+    """Use PHUZZ's fuzz sentinel in the published fuzzing config only, except (section, name) in `keep`."""
     for section_name in ("query_params", "body_params", "headers", "cookies"):
         section = config.get(section_name)
         if not isinstance(section, Mapping):
@@ -52,7 +54,7 @@ def _replace_fuzzable_values_with_placeholder(config: dict[str, Any]) -> None:
             name = str(row.get("name") or "")
             if not name:
                 continue
-            if _config_name_is_fuzzable(section, name):
+            if _config_name_is_fuzzable(section, name) and (section_name, name) not in keep:
                 row["value"] = "fuzz"
 
 

@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 from filesystem_paths import filesystem_path
 from hook_energy.seed_generation.online_common import config_hash, select_v0, validate_v0_config
+from hook_energy.seed_generation.zend_runtime.bridge_cli import _materialize_ajax_runtime_probes
 from online_linked.coordination.candidate_identity import _candidate_context_key, _candidate_identity
 from online_linked.coordination.errors import OnlineLinkedError
 from online_linked.coordination.gate_replay import (
@@ -22,6 +23,7 @@ from online_linked.coordination.gate_replay import (
     gate_replay_row,
     guard_replay_summary,
     load_gate_evidence,
+    numeric_retry_candidates,
     unsent_guard_probes,
 )
 from online_linked.coordination.request_matching import _parameter_key, _safe_parameter_identity
@@ -230,6 +232,8 @@ class GateRunner:
     ) -> dict[str, Any]:
         """Probe guards that a passed AJAX replay hit on fields it never sent.
 
+        A round with no such guard retries each sent non-numeric field with ``"1"``
+        and keeps the retry only when its trace shows a field the version lacks.
         The running parent sends each probe and child baseline. A descendant replaces
         ``child`` only after its own callback baseline passes; every round adds one
         version, so the loop is bounded by the version and probe caps.
@@ -267,11 +271,21 @@ class GateRunner:
                     "request_id": evidence.get("request_id"), "detail": str(exc),
                 })
                 break
-            probes = unsent_guard_probes(result)
+            probes, reason, numeric_seeds = unsent_guard_probes(result), "UNSENT_GUARD", None
+            if not probes:
+                try:
+                    numeric_seeds, probes = self.numeric_retry_probes(current, evidence, raw_report, result)
+                except (OSError, ValueError) as exc:
+                    self._host._record_event({
+                        "kind": "REPLAY_GUARD_DISCOVERY", "status": "REJECTED", "reason": "NUMERIC_RETRY_UNAVAILABLE",
+                        "version": version_name, "request_id": evidence.get("request_id"), "detail": str(exc),
+                    })
+                    break
+                reason = "NUMERIC_RETRY"
             if not probes:
                 break
             self._host._record_event({
-                "kind": "REPLAY_GUARD_DISCOVERY", "status": "PENDING", "reason": "UNSENT_GUARD",
+                "kind": "REPLAY_GUARD_DISCOVERY", "status": "PENDING", "reason": reason,
                 "version": version_name, "worker_run_id": replay_run_id,
                 "request_id": evidence.get("request_id"),
                 "parameters": [_safe_parameter_identity(row) for row in probes],
@@ -279,6 +293,7 @@ class GateRunner:
             convergence = {
                 **result, "new_parameters": [], "pending_probes": probes,
                 "known_parameters": current.get("known_parameters", []),
+                **({"merged_suggested_seeds": numeric_seeds} if numeric_seeds is not None else {}),
             }
             self._host._replay_discovery_active = True
             try:
@@ -325,6 +340,21 @@ class GateRunner:
             })
             current, evidence = next_child, next_evidence
         return current
+
+    def numeric_retry_probes(
+        self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],
+        replay_result: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Materialize one ``"1"`` probe per sent field a number guard may stop (see the spec of 2026-12-08)."""
+        config = json.loads(filesystem_path(Path(str(current["config_path"]))).read_text(encoding="utf-8-sig"))
+        candidates = numeric_retry_candidates(
+            current.get("known_parameters"), replay_result.get("observed_parameters"), config, evidence,
+        )
+        if not candidates:
+            return None, []
+        return _materialize_ajax_runtime_probes(
+            raw_report, candidates, runtime_cookie_probes=self._host.runtime_cookie_probes,
+        )
 
     def descendant_proves_batch(self, running_parent: Mapping[str, Any], descendant: dict[str, Any]) -> bool:
         """The worker gets the last descendant: its own replay must prove every field new over the parent."""
