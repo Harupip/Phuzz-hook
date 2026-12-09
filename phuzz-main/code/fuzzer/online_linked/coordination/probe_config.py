@@ -94,6 +94,16 @@ def published_numeric_retry_fields(
     return kept
 
 
+def flipped_guard_keys(sources: Sequence[Mapping[str, Any]]) -> list[list[Any]]:
+    """The function-guard keys any of `sources` already flipped, first seen first."""
+    keys: list[list[Any]] = []
+    for source in sources:
+        for key in source.get("flipped_guard_keys") or [] if isinstance(source, Mapping) else []:
+            if isinstance(key, (list, tuple)) and list(key) not in keys:
+                keys.append(list(key))
+    return keys
+
+
 @dataclass(frozen=True)
 class ProbePaths:
     root: Path

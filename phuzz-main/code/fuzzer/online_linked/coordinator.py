@@ -41,7 +41,7 @@ from online_linked.coordination.gate_runner import GateRunner
 from online_linked.coordination.parallel_runner import ParallelRunner, checkpoint_parallel_cleanup_pending
 from online_linked.coordination.replay_artifacts import save_replay_artifacts
 from online_linked.coordination.pending_candidates import failed_batch_parameters
-from online_linked.coordination.probe_config import published_numeric_retry_fields
+from online_linked.coordination.probe_config import flipped_guard_keys, published_numeric_retry_fields
 from online_linked.coordination.probe_runner import ProbeRunner
 from online_linked.coordination.probe_results import (
     ajax_branch_continuation,
@@ -1154,7 +1154,27 @@ class OnlineLinkedCoordinator:
                             only_parameters={_parameter_key(parameter)},
                         )
             duplicate_parameters = proposed_parameters if result.get("_pending_group_dispatch") is True else None
-            if self._published_config_with_same_request(child_config, duplicate_parameters) is not None:
+            evidence_sources = [
+                base_evidence, *(evidence_by_parameter.values() if isinstance(evidence_by_parameter, Mapping) else []),
+            ]
+            flipped_keys = flipped_guard_keys([parent, *evidence_sources])
+            new_flips = [key for key in flipped_keys if key not in flipped_guard_keys([parent])]
+            # The request key hides fuzzable values, so a child that only changes the value flipping a
+            # function guard looks like its parent: that flip is progress unless a matching version has it too.
+            if not new_flips:
+                duplicates = [self._published_config_with_same_request(child_config, duplicate_parameters)]
+            else:
+                # Every match is checked: the first one is usually an ancestor without the new keys.
+                duplicates = [
+                    version for version in self.state.get("versions", [])
+                    if isinstance(version, Mapping) and published_config_with_same_request(
+                        child_config, duplicate_parameters, versions=[version],
+                    ) is not None
+                ]
+            if any(
+                duplicate is not None and all(key in flipped_guard_keys([duplicate]) for key in new_flips)
+                for duplicate in duplicates
+            ):
                 self._record_event({**discovery, "event_id": "", "status": "IGNORED",
                                     "reason": "NO_SEMANTIC_PROGRESS"})
                 return None
@@ -1162,10 +1182,7 @@ class OnlineLinkedCoordinator:
             config_generation_started_at = self.clock()
             replay_config = copy.deepcopy(child_config)
             # A value an accepted numeric retry needed to reach these reads stays in the published config.
-            retry_fields = published_numeric_retry_fields(child_config, [
-                parent, base_evidence,
-                *(evidence_by_parameter.values() if isinstance(evidence_by_parameter, Mapping) else []),
-            ])
+            retry_fields = published_numeric_retry_fields(child_config, [parent, *evidence_sources])
             _replace_fuzzable_values_with_placeholder(
                 child_config, frozenset((field["bucket"], field["name"]) for field in retry_fields),
             )
@@ -1178,6 +1195,8 @@ class OnlineLinkedCoordinator:
             child["known_parameters"] = proposed_parameters
             if retry_fields:
                 child["numeric_retry_fields"] = retry_fields
+            if flipped_keys:
+                child["flipped_guard_keys"] = flipped_keys
             child["discovery_payload_hash"] = _request_payload_hash(evidence.get("request"))
             # parameter_replay_v1 covers discovery while a worker fuzzes; descendants keep their batch's origin.
             child["evidence_origin"] = str(

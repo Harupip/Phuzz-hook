@@ -15,6 +15,7 @@ FIXTURE_SOURCE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-cmplog-fixture.p
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
+from fuzz_guidance.cmplog.function_guards import function_guard_candidates
 from fuzz_guidance.cmplog.hints import apply_cmplog_hint, normalize_comparison_events
 from core.candidate import Candidate
 from fuzzer import Fuzzer
@@ -36,6 +37,19 @@ class CmpLogExtensionContractTests(unittest.TestCase):
             "zend_get_user_opcode_handler(ZEND_BOOL_NOT)",
             "zend_set_user_opcode_handler(ZEND_BOOL_NOT, hookphuzz_bool_not_handler)",
             "zend_set_user_opcode_handler(ZEND_BOOL_NOT, NULL)",
+        ):
+            self.assertTrue(expression in source, expression)
+
+    def test_function_guard_contract_registers_in_array_and_names_event_fields(self) -> None:
+        # Constant allowlists compile to ZEND_IN_ARRAY, which no function observer sees.
+        source = EXTENSION_SOURCE.read_text(encoding="utf-8")
+        for expression in (
+            "zend_get_user_opcode_handler(ZEND_IN_ARRAY)",
+            "zend_set_user_opcode_handler(ZEND_IN_ARRAY, hookphuzz_in_array_handler)",
+            "zend_set_user_opcode_handler(ZEND_IN_ARRAY, NULL)",
+            '"FUNCTION_GUARD"',
+            '"allowed_values"',
+            '"value_match_ambiguous"',
         ):
             self.assertTrue(expression in source, expression)
 
@@ -161,6 +175,162 @@ class BoolNotRuntimeTests(unittest.TestCase):
                         self.assertNotIn("mode", sent["query"])
                         self.assertEqual(after["query_null"], "new-query-path")
                         self.assertNotIn("json_null", after)
+
+
+FUNCTION_GUARD_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-function-guard-fixture.php"
+FUNCTION_GUARD_CALLBACK = "hookphuzz_function_guard_fixture"
+NAMESPACED_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-function-guard-namespaced-fixture.php"
+NAMESPACED_CALLBACK = "HP\\hookphuzz_function_guard_ns_fixture"
+
+
+@unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
+class FunctionGuardRuntimeTests(unittest.TestCase):
+    """Guards made through internal PHP functions, observed with OPcache on (as in code-web-1)."""
+
+    run_fixture = BoolNotRuntimeTests.run_fixture
+
+    def run_guard_fixture(self, params):
+        return self.run_fixture(params, True, FUNCTION_GUARD_FIXTURE, FUNCTION_GUARD_CALLBACK)
+
+    @staticmethod
+    def guards(artifact, function=None):
+        return [event for event in artifact.get("comparison_events", [])
+                if event["opcode"] == "FUNCTION_GUARD"
+                and (function is None or event["function"] == function)]
+
+    def single_guard(self, artifact, function):
+        events = self.guards(artifact, function)
+        self.assertEqual(len(events), 1, events)
+        event = events[0]
+        self.assertEqual(event["callback"], FUNCTION_GUARD_CALLBACK)
+        self.assertTrue(event["callback_context"]["attributed"])
+        return event
+
+    def assert_candidate_flips(self, params, event, parameter, branch):
+        # The guard is only useful if its suggested value really opens the blocked branch.
+        candidates = function_guard_candidates(event)
+        self.assertTrue(candidates, event)
+        after, _ = self.run_guard_fixture({**params, parameter: candidates[0]["value"]})
+        self.assertIn(branch, after)
+
+    def test_contains_guard_reports_result_and_flips(self):
+        params = {"file": "fuzz"}
+        before, artifact = self.run_guard_fixture(params)
+        self.assertEqual(before, ["contains_blocked"])
+        event = self.single_guard(artifact, "strpos")
+        self.assertEqual((event["source"], event["path"], event["link"]), ("GET", ["file"], "provenance"))
+        self.assertEqual((event["runtime_value"], event["comparison_value"]), ("fuzz", "log_"))
+        self.assertIs(event["result"], False)
+        self.assert_candidate_flips(params, event, "file", "contains_passed")
+
+    def test_variable_allowlist_after_sanitize_uses_value_match(self):
+        # trim() returns a fresh string, so only the value links it back to the input.
+        params = {"mode": "fuzz"}
+        before, artifact = self.run_guard_fixture(params)
+        self.assertEqual(before, ["allowlist_blocked"])
+        event = self.single_guard(artifact, "in_array")
+        self.assertEqual((event["source"], event["path"], event["link"]), ("GET", ["mode"], "value_match"))
+        self.assertEqual(event["allowed_values"], ["alpha", "beta"])
+        self.assertIs(event["allowed_values_truncated"], False)
+        self.assertIs(event["strict"], False)
+        self.assertIs(event["result"], False)
+        self.assertIsNone(event["comparison_value"])
+        self.assert_candidate_flips(params, event, "mode", "allowlist_passed")
+
+    def test_constant_allowlist_is_seen_via_in_array_opcode(self):
+        params = {"choice": "fuzz"}
+        before, artifact = self.run_guard_fixture(params)
+        self.assertEqual(before, ["constant_allowlist_blocked"])
+        event = self.single_guard(artifact, "in_array")
+        self.assertEqual((event["path"], event["link"]), (["choice"], "provenance"))
+        self.assertEqual(event["allowed_values"], ["x", "y"])
+        self.assertIs(event["strict"], True)
+        self.assertIs(event["result"], False)
+        self.assert_candidate_flips(params, event, "choice", "constant_allowlist_passed")
+
+    def test_regex_must_match_and_must_not_match(self):
+        params = {"report": "fuzz", "slug": "fuzz"}
+        before, artifact = self.run_guard_fixture(params)
+        self.assertEqual(before, ["regex_match_blocked", "regex_reject_blocked"])
+        by_path = {tuple(event["path"]): event for event in self.guards(artifact, "preg_match")}
+        self.assertEqual(set(by_path), {("report",), ("slug",)})
+        must_match, must_not_match = by_path[("report",)], by_path[("slug",)]
+        self.assertEqual((must_match["comparison_value"], must_match["result"]), (r"/^report-\d+\.csv$/", 0))
+        self.assertEqual((must_not_match["comparison_value"], must_not_match["result"]), ("/^fu/", 1))
+        flipped = {"report": function_guard_candidates(must_match)[0]["value"],
+                   "slug": function_guard_candidates(must_not_match)[0]["value"]}
+        after, _ = self.run_guard_fixture(flipped)
+        self.assertEqual(after, ["regex_match_passed", "regex_reject_passed"])
+
+    def test_two_inputs_with_same_value_are_ambiguous(self):
+        # Two inputs carry the transformed value; the extension must not pick one.
+        # The nonce holds the same value but must never be offered for rewriting.
+        before, artifact = self.run_guard_fixture({"a": "fuzz", "b": "fuzz", "nonce": "fuzz"})
+        self.assertEqual(before, ["ambiguous_blocked"])
+        event = self.single_guard(artifact, "str_starts_with")
+        self.assertEqual(event["link"], "value_match_ambiguous")
+        self.assertIsNone(event["path"])
+        self.assertCountEqual(event["candidate_paths"], [["a"], ["b"]])
+        self.assertIs(event["result"], False)
+
+    def test_ambiguous_match_keeps_paths_of_first_source(self):
+        # The event names one source; a POST path listed under source GET would be sent to the wrong place.
+        before, artifact = self.run_guard_fixture({"a": "fuzz", "b": "other", "__post": {"p": "fuzz"}})
+        self.assertEqual(before, ["ambiguous_blocked"])
+        event = self.single_guard(artifact, "str_starts_with")
+        self.assertEqual((event["link"], event["source"]), ("value_match_ambiguous", "GET"))
+        self.assertEqual(event["candidate_paths"], [["a"]])
+
+    def run_namespaced_fixture(self, params):
+        # A namespace must open the file, so the namespaced code is required from a second file.
+        container = os.environ["HOOKPHUZZ_OPCODE_TEST_CONTAINER"]
+        path = "/tmp/hookphuzz-function-guard-ns-" + uuid.uuid4().hex + ".php"
+        subprocess.run(["docker", "exec", "-i", container, "sh", "-c", 'cat > "$1"', "sh", path],
+                       input=NAMESPACED_FIXTURE.read_text(encoding="utf-8"), text=True,
+                       capture_output=True, timeout=15, check=True)
+        main = SimpleNamespace(read_text=lambda encoding: "<?php require " + json.dumps(path)
+                               + "; echo json_encode(\\HP\\hookphuzz_function_guard_ns_fixture());")
+        try:
+            return self.run_fixture(params, True, main, NAMESPACED_CALLBACK)
+        finally:
+            subprocess.run(["docker", "exec", container, "rm", "-f", "--", path],
+                           capture_output=True, timeout=15, check=True)
+
+    def test_namespaced_call_result_is_not_mistaken_for_input(self):
+        # trim() runs through DO_FCALL_BY_NAME here; its result slot may still hold the provenance of $_GET['a'].
+        before, artifact = self.run_namespaced_fixture({"a": "fuzz", "b": "fuzz"})
+        self.assertEqual(before, ["ambiguous_blocked"])
+        events = self.guards(artifact, "str_starts_with")
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["callback"], NAMESPACED_CALLBACK)
+        self.assertEqual(events[0]["link"], "value_match_ambiguous")
+        self.assertCountEqual(events[0]["candidate_paths"], [["a"], ["b"]])
+
+    def test_namespaced_allowlist_from_call_result_is_still_a_guard(self):
+        # A stale link on the explode() result would make the haystack look like input and hide the guard.
+        params = {"mode": "fuzz"}
+        before, artifact = self.run_namespaced_fixture(params)
+        self.assertEqual(before, ["allowlist_blocked"])
+        events = self.guards(artifact, "in_array")
+        self.assertEqual(len(events), 1, events)
+        event = events[0]
+        self.assertEqual((event["path"], event["link"]), (["mode"], "value_match"))
+        self.assertEqual(event["allowed_values"], ["alpha", "beta"])
+        after, _ = self.run_namespaced_fixture({"mode": function_guard_candidates(event)[0]["value"]})
+        self.assertEqual(after, ["allowlist_passed"])
+
+    def test_no_function_guard_outside_target_callback(self):
+        # The fixture calls strpos/in_array/preg_match on the same input before the callback.
+        pre_lines = {number for number, line in enumerate(
+            FUNCTION_GUARD_FIXTURE.read_text(encoding="utf-8").splitlines(), start=1)
+            if "hookphuzz_pre_guard" in line}
+        self.assertEqual(len(pre_lines), 3)
+        _, artifact = self.run_guard_fixture({"file": "fuzz", "mode": "fuzz"})
+        events = self.guards(artifact)
+        self.assertEqual({event["function"] for event in events}, {"strpos", "in_array"})
+        for event in events:
+            self.assertNotIn(event["line"], pre_lines)
+            self.assertEqual(event["callback"], FUNCTION_GUARD_CALLBACK)
 
 
 if __name__ == "__main__":

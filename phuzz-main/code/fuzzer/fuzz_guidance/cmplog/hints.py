@@ -4,6 +4,8 @@ import copy
 import re
 from collections.abc import Mapping
 
+from .function_guards import function_guard_candidates
+
 
 _SUPPORTED_OPCODES = {
     "EMPTY",
@@ -17,6 +19,7 @@ _SUPPORTED_OPCODES = {
     "IS_IDENTICAL",
     "IS_NOT_IDENTICAL",
     "SWITCH_STRING",
+    "FUNCTION_GUARD",
 }
 _SENSITIVE_PARAMETER = re.compile(
     r"(?:nonce|password|secret|token|authorization|auth)", re.IGNORECASE
@@ -127,12 +130,21 @@ def normalize_comparison_events(artifact, fuzz_params):
         runtime_value = event.get("runtime_value")
         comparison_value = event.get("comparison_value")
         null_check = opcode == "TYPE_CHECK" and "comparison_value" in event and comparison_value is None
-        if opcode == "TYPE_CHECK" and not null_check:
-            continue
-        if not _is_scalar(runtime_value) or (not null_check and not _is_scalar(comparison_value)):
-            continue
-        if opcode != "ISSET" and _same_value(runtime_value, comparison_value):
-            continue
+        if opcode == "FUNCTION_GUARD":
+            # An ambiguous link cannot name one parameter; discovery resolves it.
+            if event.get("link") == "value_match_ambiguous" or not _is_scalar(runtime_value):
+                continue
+            candidates = function_guard_candidates(event)
+            if not candidates:
+                continue
+        else:
+            if opcode == "TYPE_CHECK" and not null_check:
+                continue
+            if not _is_scalar(runtime_value) or (not null_check and not _is_scalar(comparison_value)):
+                continue
+            if opcode != "ISSET" and _same_value(runtime_value, comparison_value):
+                continue
+            candidates = [{"value": comparison_value, "reason": None}]
         source = event.get("source")
         path = event.get("path")
         normalized_source, placement = _placement(source, path)
@@ -151,35 +163,39 @@ def normalize_comparison_events(artifact, fuzz_params):
         if callback is not None and not isinstance(callback, str):
             callback = None
         raw_path = list(path) if isinstance(path, (list, tuple)) else []
-        dedupe_key = (
-            request_id,
-            callback,
-            opcode,
-            normalized_source,
-            tuple(raw_path),
-            repr(runtime_value),
-            repr(comparison_value),
-        )
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
-        hints.append(
-            {
-                "request_id": request_id,
-                "callback": callback,
-                "opcode": opcode,
-                "source": normalized_source,
-                "path": raw_path,
-                "parameter": parameter,
-                "placement": placement,
-                "observed_value": runtime_value,
-                "candidate_value": comparison_value,
-                "reason": opcode.lower() + "_guard" if opcode in {"EMPTY", "ISSET"} else "cmplog",
-                "mutation_source": "cmplog",
-            }
-        )
-        if opcode == "ISSET" or (null_check and normalized_source != "REST_JSON"):
-            hints[-1]["mutation"] = "remove"
+        for candidate in candidates:
+            candidate_value = candidate["value"]
+            dedupe_key = (
+                request_id,
+                callback,
+                opcode,
+                normalized_source,
+                tuple(raw_path),
+                repr(runtime_value),
+                repr(comparison_value),
+                repr(candidate_value),
+            )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            hints.append(
+                {
+                    "request_id": request_id,
+                    "callback": callback,
+                    "opcode": opcode,
+                    "source": normalized_source,
+                    "path": raw_path,
+                    "parameter": parameter,
+                    "placement": placement,
+                    "observed_value": runtime_value,
+                    "candidate_value": candidate_value,
+                    "reason": candidate["reason"] or (
+                        opcode.lower() + "_guard" if opcode in {"EMPTY", "ISSET"} else "cmplog"),
+                    "mutation_source": "cmplog",
+                }
+            )
+            if opcode == "ISSET" or (null_check and normalized_source != "REST_JSON"):
+                hints[-1]["mutation"] = "remove"
     return hints
 
 

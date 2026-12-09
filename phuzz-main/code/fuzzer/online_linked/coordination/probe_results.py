@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from online_linked.coordination.candidate_identity import _canonical_callback_name
+from online_linked.coordination.gate_replay import function_guard_key, function_guard_paths
 from online_linked.coordination.request_matching import _parameter_key
 from online_linked.export import parameter_replay_failures
 from online_linked.redirect_gate import replay_http_admitted
@@ -86,6 +88,90 @@ def reveals_unknown_parameter(parameters: Sequence[Any], known: Any) -> bool:
         and (parameter.get("fuzzable") is True or parameter.get("candidate_status") == "pending_probe")
         and _parameter_key(parameter) not in known_keys
         for parameter in parameters
+    )
+
+
+def _attributed_events(zend: Any, callback: str) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    """The input reads and comparisons of ``callback`` in one Zend artifact."""
+    def attributed(event: Any, event_callback: Any) -> bool:
+        context = event.get("callback_context") if isinstance(event, Mapping) else None
+        return (
+            isinstance(context, Mapping) and context.get("attributed") is True
+            and _canonical_callback_name(event_callback) == callback
+        )
+
+    zend = zend if isinstance(zend, Mapping) else {}
+    reads = [
+        event for event in (zend.get("events") if isinstance(zend.get("events"), list) else [])
+        if attributed(event, (event.get("callback_context") or {}).get("root_callback") if isinstance(event, Mapping) else None)
+    ]
+    comparisons = [
+        event for event in (zend.get("comparison_events") if isinstance(zend.get("comparison_events"), list) else [])
+        if attributed(event, event.get("callback") if isinstance(event, Mapping) else None)
+    ]
+    return reads, comparisons
+
+
+def _path(event: Mapping[str, Any]) -> tuple[Any, ...]:
+    path = event.get("path")
+    return tuple(path) if isinstance(path, list) else ()
+
+
+def _event_sites(reads: list[Mapping[str, Any]], comparisons: list[Mapping[str, Any]]) -> set[tuple[Any, ...]]:
+    """Where the callback touched input, without the values: a changed value alone is no new site."""
+    sites: set[tuple[Any, ...]] = {
+        ("read", str(event.get("source") or "").upper(), _path(event), str(event.get("operation") or ""),
+         str(event.get("file") or ""), event.get("line"))
+        for event in reads
+    }
+    for event in comparisons:
+        if event.get("opcode") == "FUNCTION_GUARD":
+            # value_match links any argument equal to a sent value, so the probe value itself can link a
+            # call that ran before (in_array('alpha', $opts)): only a provenance link is a new input site.
+            if event.get("link") == "provenance":
+                # The path is left out: a flipped value can turn an ambiguous link into a single one.
+                sites.add(("guard", str(event.get("function") or "").lower(), event.get("line")))
+        else:
+            sites.add(("compare", str(event.get("opcode") or ""), str(event.get("source") or "").upper(),
+                       _path(event), event.get("line")))
+    return sites
+
+
+def function_guard_flipped(probe_zend: Mapping[str, Any], guard_key: list, expected_result: Any) -> bool:
+    """The probe trace has ``guard_key`` giving ``expected_result`` (same type: preg_match's false is not 0)."""
+    if not isinstance(guard_key, (list, tuple)) or len(guard_key) != 5:
+        return False
+    _, comparisons = _attributed_events(probe_zend, _canonical_callback_name(guard_key[1]))
+    return any(
+        event.get("opcode") == "FUNCTION_GUARD"
+        and list(guard_key) in [function_guard_key(event, path) for path in function_guard_paths(event)]
+        and type(event.get("result")) is type(expected_result) and event.get("result") == expected_result
+        for event in comparisons
+    )
+
+
+def function_guard_progress(
+    previous_zend: Mapping[str, Any], probe_zend: Mapping[str, Any], guard_key: list, expected_result: Any,
+) -> bool:
+    """A probe flipped ``guard_key`` the way its value meant to, and the callback went further.
+
+    The tool cannot tell which branch of a guard continues, so "further" is the test: the guard gave
+    ``expected_result``, no input read of the previous trace is lost, and at least one new attributed
+    read or comparison site appears. A flip that makes the callback stop earlier fails the second check.
+    """
+    if not function_guard_flipped(probe_zend, guard_key, expected_result):
+        return False
+    callback = _canonical_callback_name(guard_key[1])
+    previous_reads, previous_comparisons = _attributed_events(previous_zend, callback)
+    probe_reads, probe_comparisons = _attributed_events(probe_zend, callback)
+
+    def read_inputs(reads: list[Mapping[str, Any]]) -> set[tuple[str, tuple[Any, ...]]]:
+        return {(str(event.get("source") or "").upper(), _path(event)) for event in reads}
+
+    if not read_inputs(previous_reads) <= read_inputs(probe_reads):
+        return False
+    return bool(
+        _event_sites(probe_reads, probe_comparisons) - _event_sites(previous_reads, previous_comparisons)
     )
 
 

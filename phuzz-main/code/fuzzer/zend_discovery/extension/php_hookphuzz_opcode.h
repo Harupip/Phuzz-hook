@@ -60,6 +60,15 @@ typedef struct _hookphuzz_event {
     const char *operation;
 } hookphuzz_event;
 
+#define HOOKPHUZZ_GUARD_MAX_ALLOWED_VALUES 32
+#define HOOKPHUZZ_GUARD_MAX_CANDIDATE_PATHS 4
+
+typedef struct _hookphuzz_link_path {
+    hookphuzz_source source;
+    uint32_t depth;
+    hookphuzz_path_key *path;
+} hookphuzz_link_path;
+
 typedef struct _hookphuzz_comparison_event {
     hookphuzz_source source;
     uint32_t depth;
@@ -74,6 +83,15 @@ typedef struct _hookphuzz_comparison_event {
     zend_bool attributed;
     uint32_t callback_depth;
     zend_long line;
+    /* FUNCTION_GUARD only (function == NULL for opcode comparisons). */
+    const char *function;
+    const char *link;
+    uint32_t candidate_path_count;
+    hookphuzz_link_path *candidate_paths;
+    zval allowed_values;
+    zend_bool allowed_values_truncated;
+    int strict;
+    zval result;
 } hookphuzz_comparison_event;
 
 typedef struct _hookphuzz_context_frame {

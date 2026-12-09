@@ -429,6 +429,61 @@ class CmpLogNormalizationTests(unittest.TestCase):
         )
 
 
+class FunctionGuardHintTests(unittest.TestCase):
+    @staticmethod
+    def event(**overrides):
+        event = {
+            "request_id": "r-fg", "callback": "Demo::handle", "opcode": "FUNCTION_GUARD",
+            "function": "in_array", "source": "GET", "path": ["mode"],
+            "runtime_value": "fuzz", "comparison_value": None,
+            "allowed_values": ["a", "b"], "allowed_values_truncated": False,
+            "strict": False, "result": False, "link": "provenance", "line": 7,
+            "callback_context": {"attributed": True, "current_function": "Demo::handle", "depth": 1},
+        }
+        event.update(overrides)
+        return event
+
+    def hints(self, event, fuzz=None):
+        fuzz = fuzz or {"query_params": {"mode": "fuzz", "other": "keep"}}
+        return normalize_comparison_events(
+            {"request_id": "r-fg", "comparison_events": [event]}, fuzz), fuzz
+
+    def test_function_guard_event_becomes_one_hint_per_candidate(self):
+        hints, fuzz = self.hints(self.event())
+        self.assertEqual([h["candidate_value"] for h in hints], ["a", "b"])
+        for hint in hints:
+            self.assertEqual(hint["opcode"], "FUNCTION_GUARD")
+            self.assertEqual(hint["reason"], "function_guard:in_array")
+            self.assertEqual(hint["mutation_source"], "cmplog")
+        result = apply_cmplog_hint(fuzz, hints[0])
+        self.assertEqual(result["fuzz_params"]["query_params"], {"mode": "a", "other": "keep"})
+        self.assertEqual(fuzz["query_params"]["mode"], "fuzz")
+
+    def test_function_guard_skips_sensitive_and_fixed(self):
+        # Fixed fields (e.g. action) live in fixed_params, never in fuzz_params.
+        for path, fuzz in (
+            (["nonce"], {"query_params": {"nonce": "fuzz"}}),
+            (["user_token"], {"query_params": {"user_token": "fuzz"}}),
+            (["action"], {"query_params": {"mode": "fuzz"}}),
+        ):
+            with self.subTest(path=path):
+                hints, _ = self.hints(self.event(path=path), fuzz)
+                self.assertEqual(hints, [])
+
+    def test_ambiguous_value_match_gives_no_fuzz_hint(self):
+        hints, _ = self.hints(self.event(
+            link="value_match_ambiguous", path=None, candidate_paths=[["mode"], ["other"]]))
+        self.assertEqual(hints, [])
+
+    def test_function_guard_requires_current_value_to_match_runtime_value(self):
+        hints, _ = self.hints(self.event(), {"query_params": {"mode": "other"}})
+        self.assertEqual(hints, [])
+
+    def test_function_guard_without_candidates_gives_no_hint(self):
+        hints, _ = self.hints(self.event(function="strpos", comparison_value=""))
+        self.assertEqual(hints, [])
+
+
 class CmpLogMutationTests(unittest.TestCase):
     def test_applies_normalized_hint_to_the_matching_parameter(self) -> None:
         hint = {

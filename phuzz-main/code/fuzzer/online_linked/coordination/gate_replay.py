@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from filesystem_paths import filesystem_path
+from fuzz_guidance.cmplog.function_guards import function_guard_candidates
+from online_linked.coordination.candidate_identity import _canonical_callback_name
 from online_linked.evidence import correlate_runtime_pair
 from online_linked.export import config_name_is_fuzzable
 
@@ -155,6 +157,107 @@ def numeric_retry_candidates(
             "run_id": evidence.get("worker_run_id") or evidence.get("run_id"),
             "probe_value": NUMERIC_RETRY_VALUE,
         })
+    return candidates
+
+
+FUNCTION_GUARD_MAX_PER_GUARD = 2
+FUNCTION_GUARD_MAX_PER_ROUND = 6
+
+
+def function_guard_paths(event: Mapping[str, Any]) -> list[list[Any]]:
+    """The input paths a FUNCTION_GUARD event may name: its path, or each ambiguous value-match key."""
+    path = event.get("path")
+    if isinstance(path, list) and path:
+        return [path]
+    paths = event.get("candidate_paths")
+    return [path for path in paths if isinstance(path, list) and path] if isinstance(paths, list) else []
+
+
+def function_guard_key(event: Mapping[str, Any], path: list[Any]) -> list[Any]:
+    """``[function, callback, source, path, line]``: one guard site applied to one input."""
+    return [
+        str(event.get("function") or "").lower(), str(event.get("callback") or ""),
+        str(event.get("source") or "").upper(), list(path), event.get("line"),
+    ]
+
+
+def _path_parameter_name(path: list[Any]) -> str:
+    """``["a", "b"]`` is the field PHP parses from ``a[b]``."""
+    if not all(isinstance(part, str) and part for part in path):
+        return ""
+    return path[0] + "".join(f"[{part}]" for part in path[1:])
+
+
+def function_guard_retry_candidates(
+    known_parameters: Any, config: Mapping[str, Any], evidence: Mapping[str, Any], flipped_guard_keys: list,
+) -> list[dict[str, Any]]:
+    """Return probes that send a value expected to flip a function guard this replay trace hit.
+
+    Each candidate is the known field row plus ``probe_value``, ``guard_key`` and ``expected_result``.
+    An ambiguous value-match event gives one guard per candidate path, even when it lists one path
+    (cross-source matches are dropped); ``guard_ambiguous`` marks those, and only a probe that flips
+    the guard says which field reached the call. Guards already flipped in this version chain are never flipped back.
+    Fields are filtered like ``numeric_retry_candidates``: sent, fuzzable, never security or fixed fields.
+    """
+    zend = evidence.get("zend")
+    events = zend.get("comparison_events") if isinstance(zend, Mapping) else None
+    request = evidence.get("request")
+    params = request.get("request_params") if isinstance(request, Mapping) else None
+    params = params if isinstance(params, Mapping) else {}
+    flipped = [list(key) for key in flipped_guard_keys or [] if isinstance(key, (list, tuple))]
+    known = {
+        (str(parameter.get("name") or ""), str(parameter.get("source") or "").upper()): parameter
+        for parameter in (known_parameters if isinstance(known_parameters, list) else [])
+        if isinstance(parameter, Mapping) and parameter.get("fuzzable") is True
+    }
+    guards: list[tuple[list[Any], Mapping[str, Any], list[dict[str, Any]]]] = []
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, Mapping) or event.get("opcode") != "FUNCTION_GUARD":
+            continue
+        context = event.get("callback_context")
+        if not isinstance(context, Mapping) or context.get("attributed") is not True:
+            continue
+        values = function_guard_candidates(event)
+        if not values:
+            continue
+        for path in function_guard_paths(event):
+            name = _path_parameter_name(path)
+            parameter = known.get((name, str(event.get("source") or "").upper()))
+            if parameter is None or _canonical_callback_name(parameter.get("canonical_callback")) != (
+                _canonical_callback_name(event.get("callback"))
+            ):
+                continue
+            source = str(parameter.get("source") or "").upper()
+            section_name = _RETRY_SECTIONS.get((source, str(parameter.get("location") or "")))
+            section = config.get(section_name) if section_name else None
+            if (
+                not isinstance(section, dict) or not config_name_is_fuzzable(section, name)
+                or any(part in name.lower() for part in _SECURITY_NAME_PARTS)
+            ):
+                continue
+            found, value = _sent_value(params.get(section_name), name)
+            if not found or isinstance(value, (Mapping, list, bool)) or value is None:
+                continue
+            key = function_guard_key(event, path)
+            if key in flipped or any(key == seen for seen, _, _ in guards):
+                continue
+            # A path taken from candidate_paths is a guess even when it is the only one listed.
+            ambiguous = event.get("link") == "value_match_ambiguous" or path is not event.get("path")
+            row = {**dict(parameter), "guard_ambiguous": ambiguous}
+            guards.append((key, row, values[:FUNCTION_GUARD_MAX_PER_GUARD]))
+    candidates: list[dict[str, Any]] = []
+    # Breadth first: every guard gets its first value before any guard gets a second.
+    for rank in range(FUNCTION_GUARD_MAX_PER_GUARD):
+        for key, parameter, values in guards:
+            if rank < len(values) and len(candidates) < FUNCTION_GUARD_MAX_PER_ROUND:
+                candidates.append({
+                    **dict(parameter),
+                    "request_id": evidence.get("request_id"),
+                    "run_id": evidence.get("worker_run_id") or evidence.get("run_id"),
+                    "probe_value": values[rank]["value"],
+                    "guard_key": key,
+                    "expected_result": values[rank]["expected_result"],
+                })
     return candidates
 
 

@@ -707,6 +707,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         self, root: Path, *, guards=("cn_param", "cn_nonce"), nonce_callback="fixture_callback",
         probe_status=200, deadline=None, send_cost=0.0, version_cap=None, v2_replay_unread=(),
         send_cost_by_run_id=None, numeric_gates=None, evidence_origin=None, missing_status=None,
+        function_guards=None,
     ):
         """Cookie Notice shape: PHP evaluates isset(action, cn_param, cn_nonce) left to right
         and stops at the first absent field, so each request reveals one more guard.
@@ -715,7 +716,12 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         ``if (empty(absint($_POST[field]))) die;`` then the guards behind it.
         ``missing_status`` is the status of a request stopped at an absent guard (SiteOrigin:
         ``wp_die(..., 400)``); ``evidence_origin`` marks the v0 evidence (``"v0_gate"`` gives a
-        callback_baseline_v1 chain, where that status decides the child replay)."""
+        callback_baseline_v1 chain, where that status decides the child replay).
+        ``function_guards`` ({field: (allowed, behind[, options])}) adds, after the chain, a Cookie Law
+        Info-shaped ``if (!in_array($_POST[field], allowed)) die;`` then reads ``behind`` (a known field
+        read again there shows as a new read site). Options: ``checks`` (the field in_array really tests),
+        ``ambiguous`` (report only ``candidate_paths: [[field]]``, a value-match guess) and ``reveals``
+        ((value, names): sending that value in ``field`` reads ``names`` whatever the guard says)."""
         log: list[str] = []
         coordinator, parent, _, _ = self.make_probe_context(root, log, names=("cn_param",))
         if version_cap is not None:
@@ -739,6 +745,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
 
         def php(request_id, run_id, method, query, body, auth_context, status):
             touched = []
+            guard_events, late_reads = [], []
 
             def walk(chain):
                 # A tuple is one PHP expression whose guards are all evaluated together.
@@ -754,6 +761,27 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 # absint("fuzz") and absint("probe") are 0: only a positive number opens the rest.
                 if passed and str(body.get(gate, "")).isdigit() and int(body[gate]) > 0:
                     passed = walk(behind)
+            for line, (field, (allowed, behind, *extra)) in enumerate((function_guards or {}).items(), start=50):
+                options = extra[0] if extra else {}
+                checks = options.get("checks", field)
+                if not passed or field not in body or checks not in body:
+                    continue
+                result = body[checks] in allowed
+                link = ({"link": "value_match_ambiguous", "candidate_paths": [[field]]} if options.get("ambiguous")
+                        else {"link": "provenance", "path": [field]})
+                guard_events.append({
+                    "request_id": request_id, "callback": "fixture_callback", "opcode": "FUNCTION_GUARD",
+                    "function": "in_array", "source": "POST", **link, "runtime_value": body[checks],
+                    "comparison_value": None, "allowed_values": list(allowed), "allowed_values_truncated": False,
+                    "strict": False, "result": result, "line": line,
+                    "callback_context": {"attributed": True, "current_function": "fixture_callback", "depth": 0},
+                })
+                reveal_value, reveal_names = options.get("reveals", (None, ()))
+                if body.get(field) == reveal_value:
+                    walk(reveal_names)
+                if result:
+                    late_reads.extend(name for name in behind if name in touched)
+                    passed = walk(tuple(name for name in behind if name not in touched))
             if not passed and missing_status is not None:
                 status = missing_status
             request = {
@@ -771,7 +799,8 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
 
             def forms(name):
                 # isset($_POST[gate]) ? absint($_POST[gate]) : 0 reads the value only when it was sent.
-                return ["isset", "read"] if name in (numeric_gates or {}) and name in body else ["isset"]
+                gates = {**(numeric_gates or {}), **(function_guards or {})}
+                return ["isset", "read"] if name in gates and name in body else ["isset"]
             zend = {
                 "schema_version": 3, "request_id": request_id, "run_id": run_id, "request_method": method,
                 "target_loading": {"load_status": "loaded", "file_target_count": 1},
@@ -781,8 +810,13 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 } for name in touched if owner[name] == callback]} for callback in sorted(set(owner.values()))],
                 "events": [{"source": "POST", "path": [name], "operation": operation,
                             "callback_context": {"attributed": True, "root_callback": owner[name], "depth": 0}}
-                           for name in touched for operation in forms(name)],
+                           for name in touched for operation in forms(name)] + [
+                    {"source": "POST", "path": [name], "operation": "read", "line": 90,
+                     "callback_context": {"attributed": True, "root_callback": owner[name], "depth": 0}}
+                    for name in late_reads],
             }
+            if guard_events:
+                zend["comparison_events"] = guard_events
             return request, zend
 
         def sender(container_name, **kwargs):
@@ -1100,6 +1134,127 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 and event.get("reason") == "NUMERIC_PROBE_NO_NEW_PARAMETER"
                 for event in coordinator.state["events"]
             ))
+
+    MODE_GUARD_KEY = ["in_array", "fixture_callback", "POST", ["mode"], 50]
+
+    @staticmethod
+    def _probe_values(sends, name):
+        return [send["body"].get(name) for send in sends if "-probe-" in send["run_id"]]
+
+    @staticmethod
+    def _discovery_reasons(coordinator, version):
+        return [event["reason"] for event in coordinator.state["events"]
+                if event.get("kind") == "REPLAY_GUARD_DISCOVERY" and event.get("status") == "PENDING"
+                and event.get("version") == version]
+
+    def _published_body(self, version):
+        config = json.loads(Path(version["config_path"]).read_text(encoding="utf-8"))
+        return {row["name"]: row["value"] for row in config["body_params"]["data"]}, config
+
+    def test_round_without_unsent_guard_tries_function_guard_before_numeric_retry(self):
+        # in_array($_POST['mode'], ['alpha', 'beta']) stops "fuzz". Its allowlist values are tried first, each
+        # as its own probe; these flips reach nothing new, so the round goes on to the "1" retry, which also
+        # adds no version.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("mode",), function_guards={"mode": (("alpha", "beta"), ())},
+            )
+            self.assertEqual(self._discovery_reasons(coordinator, "v1"), ["FUNCTION_GUARD", "NUMERIC_RETRY"])
+            self.assertEqual(self._probe_values(sends, "mode"), ["alpha", "beta", "1"])
+            rejected = [event["reason"] for event in coordinator.state["events"]
+                        if event.get("kind") == "PARAMETER_PROBE" and event.get("status") == "REJECTED"]
+            self.assertEqual(rejected, ["FUNCTION_GUARD_PROBE_NOT_FLIPPED", "FUNCTION_GUARD_PROBE_NOT_FLIPPED",
+                                        "NUMERIC_PROBE_NO_NEW_PARAMETER"])
+            self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
+            self.assertEqual(coordinator._active_version, "v1")
+
+    def test_accepted_function_guard_probe_publishes_value_and_records_flipped_key(self):
+        # Only "alpha"/"beta" pass the allowlist, and detail is read behind it. The fuzz phase starts from the
+        # published config: without the allowlist value every mutation dies at in_array again.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("mode",), function_guards={"mode": (("alpha", "beta"), ("detail",))},
+            )
+            v1_replay = next(send for send in sends if send["run_id"].endswith("-v1-replay"))
+            first = next(send for send in sends if "-probe-" in send["run_id"])
+            # The probe changes only the guarded field; everything else is the v1 replay request.
+            self.assertEqual(first["body"], {**v1_replay["body"], "mode": "alpha"})
+            # Once "alpha" proved the field, "beta" is not sent: the same field is already admitted.
+            self.assertNotIn("beta", self._probe_values(sends, "mode"))
+            active = coordinator._version(coordinator._active_version)
+            self.assertNotEqual(active["version"], "v1")
+            self.assertTrue(active["replay_result"]["passed"])
+            self.assertEqual({p["name"] for p in active["known_parameters"]}, {"mode", "detail"})
+            body, config = self._published_body(active)
+            self.assertEqual(body["mode"], "alpha")
+            self.assertIn("mode", config["body_params"]["fuzz"])
+            self.assertEqual(body["detail"], "fuzz")
+            self.assertEqual(active["numeric_retry_fields"], [{"bucket": "body_params", "name": "mode", "value": "alpha"}])
+            self.assertEqual(active["flipped_guard_keys"], [self.MODE_GUARD_KEY])
+            self.assertNotIn("flipped_guard_keys", coordinator._version("v1"))
+            # The descendant's replay passes in_array; flipping that key back ("alpha_x") would undo the progress.
+            self.assertEqual(self._discovery_reasons(coordinator, active["version"]), [])
+            self.assertNotIn("alpha_x", self._probe_values(sends, "mode"))
+            self.assertEqual(log.count("worker_start"), 1)
+
+    def test_value_only_child_is_created_when_guard_flips(self):
+        # Behind the allowlist the callback reads mode again at a new site, but no new field: the flip
+        # alone is the progress, so the child must not be dropped as a copy of its parent's request.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("mode",), function_guards={"mode": (("alpha",), ("mode",))},
+            )
+            versions = {version["version"]: version for version in coordinator.state["versions"]}
+            self.assertEqual(list(versions), ["v0", "v1", "v2"])
+            self.assertEqual(coordinator._active_version, "v2")
+            self.assertTrue(versions["v2"]["replay_result"]["passed"])
+            self.assertEqual({p["name"] for p in versions["v2"]["known_parameters"]}, {"mode"})
+            self.assertEqual(self._published_body(versions["v2"])[0]["mode"], "alpha")
+            self.assertEqual(self._published_body(versions["v1"])[0]["mode"], "fuzz")
+            self.assertEqual(versions["v2"]["flipped_guard_keys"], [self.MODE_GUARD_KEY])
+            self.assertFalse([event for event in coordinator.state["events"]
+                              if event.get("reason") in {"NO_SEMANTIC_PROGRESS", "FUNCTION_GUARD_PROBE_NOT_FLIPPED"}])
+            self.assertEqual(log.count("worker_start"), 1)
+
+    def test_unflipped_guard_probe_with_new_field_is_ambiguous_only_by_flip(self):
+        # in_array really tests "other", but the event names mode. Sending mode=beta happens to read a
+        # new field (extra) while the guard stays False.
+        for ambiguous in (True, False):
+            with self.subTest(ambiguous=ambiguous), tempfile.TemporaryDirectory() as tmp:
+                coordinator, log, sends = self._guard_chain_campaign(
+                    Path(tmp), guards=("mode", "other"), function_guards={"mode": (("beta",), (), {
+                        "checks": "other", "ambiguous": ambiguous, "reveals": ("beta", ("extra",)),
+                    })},
+                )
+                guard_probe = next(attempt for attempt in coordinator.state["probe_attempts"]
+                                   if attempt["candidate"].get("guard_key") is not None)
+                self.assertEqual(guard_probe["candidate"]["probe_value"], "beta")
+                self.assertIs(guard_probe["candidate"]["guard_ambiguous"], ambiguous)
+                versions = coordinator.state["versions"]
+                with_extra = [v for v in versions if "extra" in {p["name"] for p in v.get("known_parameters") or []}]
+                if ambiguous:
+                    # A new field does not show that mode, rather than another sent "fuzz", reached the
+                    # call: a value-match guess is kept only when the guard itself flips.
+                    self.assertEqual(guard_probe["reason"], "FUNCTION_GUARD_PROBE_NOT_FLIPPED")
+                    self.assertEqual(with_extra, [])
+                else:
+                    # A provenance link names the field, so the new read is progress as for a numeric
+                    # retry; the guard did not flip, so its key stays open for a later round.
+                    self.assertEqual(guard_probe["status"], "accepted")
+                    self.assertTrue(with_extra)
+                    self.assertFalse([v for v in versions if v.get("flipped_guard_keys")])
+
+    def test_numeric_retry_does_not_overwrite_function_guard_value(self):
+        # v2 sends mode=alpha, a non-number its replay reads: a "1" retry would send a value the
+        # allowlist rejects and throw away the flip.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("mode",), function_guards={"mode": (("alpha",), ("mode",))},
+            )
+            self.assertEqual(coordinator._active_version, "v2")
+            self.assertEqual(self._probe_values(sends, "mode"), ["alpha"])
+            self.assertEqual(self._discovery_reasons(coordinator, "v2"), [])
+            self.assertEqual(self._published_body(coordinator._version("v2"))[0]["mode"], "alpha")
 
     def test_replay_guard_on_other_callback_does_not_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -9376,6 +9531,153 @@ class NumericRetryCandidateTests(unittest.TestCase):
             with self.subTest(sent=sent):
                 config = {"body_params": {"data": [{"name": "form_id", "value": sent}]}}
                 self.assertEqual(published_numeric_retry_fields(config, [parent, {}]), expected)
+
+
+class FunctionGuardRetryTests(unittest.TestCase):
+    """Discovery values that flip an internal-function guard (strpos/in_array/preg_match) and the
+    trace test that keeps a flip only when the callback goes further."""
+
+    CALLBACK = "Fixture::callback"
+
+    @classmethod
+    def parameter(cls, name, source="POST", location="form", **extra):
+        return {"name": name, "source": source, "location": location, "fuzzable": True,
+                "helper_depth": 0, "callback_id": "cb", "canonical_callback": cls.CALLBACK, **extra}
+
+    @classmethod
+    def guard(cls, path, *, line=10, function="in_array", allowed=("alpha", "beta", "gamma"), result=False,
+              runtime_value="fuzz", **extra):
+        event = {
+            "request_id": "req-v1", "callback": cls.CALLBACK, "opcode": "FUNCTION_GUARD", "function": function,
+            "source": "POST", "runtime_value": runtime_value, "comparison_value": None,
+            "allowed_values": list(allowed), "allowed_values_truncated": False, "strict": False,
+            "result": result, "link": "provenance", "line": line,
+            "callback_context": {"attributed": True, "current_function": cls.CALLBACK, "depth": 0},
+            **extra,
+        }
+        if path is not None:
+            event["path"] = list(path)
+        return event
+
+    def candidates(self, known, events, body, *, fixed=("action",), flipped=()):
+        from online_linked.coordination.gate_replay import function_guard_retry_candidates
+        names = [p["name"] for p in known]
+        config = {"body_params": {"data": [{"name": n, "value": "fuzz"} for n in names], "fixed": list(fixed),
+                                  "fuzz": [re.escape(n) for n in names]}}
+        evidence = {"request_id": "req-v1", "worker_run_id": "run-v1-replay",
+                    "request": {"request_params": {"body_params": body}},
+                    "zend": {"comparison_events": events}}
+        return function_guard_retry_candidates(known, config, evidence, list(flipped))
+
+    def test_function_guard_candidates_skip_nonce_fixed_and_flipped_keys(self):
+        # A changed nonce fails the nonce check and a changed action routes to another hook: neither may be
+        # probed even when a guard reads it. A key flipped earlier in the version chain is never flipped back.
+        known = [self.parameter(name) for name in ("mode", "_wpnonce", "action")]
+        body = {"mode": "fuzz", "_wpnonce": "fuzz", "action": "fuzz"}
+        events = [self.guard(["mode"], line=10), self.guard(["_wpnonce"], line=11), self.guard(["action"], line=12)]
+        rows = self.candidates(known, events, body)
+        self.assertEqual({row["name"] for row in rows}, {"mode"})
+        mode_key = ["in_array", self.CALLBACK, "POST", ["mode"], 10]
+        self.assertEqual([row["guard_key"] for row in rows], [mode_key, mode_key])
+        # At most two values per guard, in allowlist order, each flipping in_array to True.
+        self.assertEqual([(row["probe_value"], row["expected_result"]) for row in rows],
+                         [("alpha", True), ("beta", True)])
+        # The probe is evidence of this replay request, like an unsent-guard probe.
+        self.assertEqual({(row["request_id"], row["run_id"]) for row in rows}, {("req-v1", "run-v1-replay")})
+        self.assertEqual(self.candidates(known, events, body, flipped=[mode_key]), [])
+        # Unattributed events (outside the callback) and another callback's guard are not this callback's.
+        outside = {**self.guard(["mode"]), "callback_context": {"attributed": False, "depth": None}}
+        other = {**self.guard(["mode"]), "callback": "Other::callback"}
+        self.assertEqual(self.candidates(known, [outside, other], body), [])
+        # A provenance link names the field even when sanitising changed the value ("Fuzz" -> "fuzz").
+        sanitised = self.candidates([self.parameter("mode")], [self.guard(["mode"])], {"mode": "Fuzz"})
+        self.assertEqual([(row["probe_value"], row["guard_ambiguous"]) for row in sanitised],
+                         [("alpha", False), ("beta", False)])
+
+    def test_function_guard_candidates_expand_ambiguous_paths_and_respect_caps(self):
+        # "fuzz" is sent in every field, so value_match cannot say which one reached in_array: each
+        # candidate path is its own guard, and only a probe that flips it decides.
+        names = ("a", "b", "c", "d", "e", "f")
+        known = [self.parameter(name) for name in names]
+        body = {name: "fuzz" for name in names}
+        ambiguous = self.guard(None, line=5, link="value_match_ambiguous", candidate_paths=[["a"], ["b"], ["c"]])
+        events = [ambiguous, self.guard(["d"], line=6), self.guard(["e"], line=7), self.guard(["f"], line=8)]
+        rows = self.candidates(known, events, body)
+        keys = [json.dumps(row["guard_key"]) for row in rows]
+        self.assertLessEqual(len(rows), 6)
+        self.assertTrue(all(keys.count(key) <= 2 for key in keys), keys)
+        # Every guard gets a first try before any gets a second.
+        self.assertEqual(len(set(keys)), 6)
+        self.assertIn(["in_array", self.CALLBACK, "POST", ["b"], 5], [row["guard_key"] for row in rows])
+        self.assertTrue(all(row["guard_key"][3] == [row["name"]] for row in rows))
+        # Only the flip itself can accept a guess among ambiguous paths.
+        self.assertEqual({row["name"] for row in rows if row["guard_ambiguous"]}, {"a", "b", "c"})
+        # Cross-source matches are dropped, so one listed path is still a value-match guess, never a provenance link.
+        single = self.guard(None, line=5, link="value_match_ambiguous", candidate_paths=[["a"]])
+        rows = self.candidates(known, [single], body)
+        self.assertEqual([(row["name"], row["guard_ambiguous"]) for row in rows], [("a", True), ("a", True)])
+        self.assertEqual(rows[0]["guard_key"], ["in_array", self.CALLBACK, "POST", ["a"], 5])
+        # With fewer guards, the second value of each fills the round.
+        rows = self.candidates(known, [self.guard(["d"], line=6)], body)
+        self.assertEqual([row["probe_value"] for row in rows], ["alpha", "beta"])
+
+    @classmethod
+    def read(cls, name, line, operation="read"):
+        return {"source": "POST", "path": [name], "operation": operation, "file": "/plugin.php", "line": line,
+                "callback_context": {"attributed": True, "root_callback": cls.CALLBACK, "depth": 0}}
+
+    def test_progress_requires_flip_no_lost_read_and_new_event(self):
+        from online_linked.coordination.probe_results import function_guard_progress
+        key = ["in_array", self.CALLBACK, "POST", ["mode"], 10]
+        previous = {"events": [self.read("mode", 9), self.read("page", 8)],
+                    "comparison_events": [self.guard(["mode"], result=False)]}
+        flipped = [self.guard(["mode"], result=True, runtime_value="alpha")]
+        reads = [self.read("mode", 9), self.read("page", 8)]
+        complete = {"events": [*reads, self.read("mode", 30)], "comparison_events": flipped}
+        self.assertTrue(function_guard_progress(previous, complete, key, True))
+        cases = {
+            # The guard gave the same answer: the value changed nothing.
+            "not flipped": {**complete, "comparison_events": [self.guard(["mode"], result=False, runtime_value="alpha")]},
+            # It flipped, but a read the parent reached is gone: the callback stopped earlier.
+            "lost read": {**complete, "events": [self.read("mode", 9), self.read("mode", 30)]},
+            # It flipped and nothing else happened: the flip itself is not progress.
+            "nothing new": {"events": reads, "comparison_events": flipped},
+        }
+        for name, probe in cases.items():
+            with self.subTest(name):
+                self.assertFalse(function_guard_progress(previous, probe, key, True))
+        # preg_match returns false on a pattern error; it is not the 0 a non-match candidate expects.
+        regex_key = ["preg_match", self.CALLBACK, "POST", ["mode"], 10]
+        errored = {**complete, "comparison_events": [self.guard(["mode"], function="preg_match", result=False)]}
+        self.assertFalse(function_guard_progress(previous, errored, regex_key, 0))
+
+    def test_call_linked_only_by_the_probe_value_is_not_progress(self):
+        # value_match links any argument equal to a sent value. Sending "alpha" links an unrelated earlier
+        # call such as in_array('alpha', $opts): a new event, but the callback went no further.
+        from online_linked.coordination.probe_results import function_guard_progress
+        key = ["in_array", self.CALLBACK, "POST", ["mode"], 10]
+        reads = [self.read("mode", 9)]
+        previous = {"events": reads, "comparison_events": [self.guard(["mode"], result=False)]}
+        echo = self.guard(["mode"], line=4, function="strpos", allowed=(), comparison_value="a",
+                          result=True, runtime_value="alpha", link="value_match")
+        probe = {"events": reads,
+                 "comparison_events": [self.guard(["mode"], result=True, runtime_value="alpha"), echo]}
+        self.assertFalse(function_guard_progress(previous, probe, key, True))
+        # The same new call linked by provenance is a new input site.
+        probe["comparison_events"][1] = {**echo, "link": "provenance"}
+        self.assertTrue(function_guard_progress(previous, probe, key, True))
+
+    def test_must_not_match_flip_that_stops_callback_is_rejected(self):
+        # if (strpos($mode, 'bad') !== false) die; -- "fuzz" already passes. The candidate "badfuzz" flips
+        # strpos to True, the callback dies and its later reads vanish: a flip in the wrong direction.
+        from online_linked.coordination.probe_results import function_guard_progress
+        key = ["strpos", self.CALLBACK, "POST", ["mode"], 10]
+        strpos = {"function": "strpos", "allowed": (), "comparison_value": "bad"}
+        previous = {"events": [self.read("mode", 9), self.read("detail", 20)],
+                    "comparison_events": [self.guard(["mode"], result=False, **strpos)]}
+        probe = {"events": [self.read("mode", 9), {**self.read("mode", 11), "operation": "isset"}],
+                 "comparison_events": [self.guard(["mode"], result=True, runtime_value="badfuzz", **strpos)]}
+        self.assertFalse(function_guard_progress(previous, probe, key, True))
 
 
 if __name__ == "__main__":

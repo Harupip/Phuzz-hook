@@ -19,6 +19,8 @@ from hook_energy.seed_generation.zend_runtime.bridge_cli import _materialize_aja
 from online_linked.coordination.candidate_identity import _candidate_context_key, _candidate_identity
 from online_linked.coordination.errors import OnlineLinkedError
 from online_linked.coordination.gate_replay import (
+    _RETRY_SECTIONS,
+    function_guard_retry_candidates,
     gate_replay_name,
     gate_replay_row,
     guard_replay_summary,
@@ -282,17 +284,56 @@ class GateRunner:
                     if isinstance(row, Mapping) and row.get("method_probe") is True
                 ][:1]
                 reason = "METHOD_TRANSITION"
-            if not probes:
-                try:
-                    numeric_seeds, probes = self.numeric_retry_probes(current, evidence, raw_report, result)
-                except (OSError, ValueError) as exc:
-                    self._host._record_event({
-                        "kind": "REPLAY_GUARD_DISCOVERY", "status": "REJECTED", "reason": "NUMERIC_RETRY_UNAVAILABLE",
-                        "version": version_name, "request_id": evidence.get("request_id"), "detail": str(exc),
-                    })
+            # Without a guard to probe, a sent value is retried: function-guard values, then "1".
+            stages = [reason] if probes else ["FUNCTION_GUARD", "NUMERIC_RETRY"]
+            next_child, sent, unavailable = None, False, False
+            for stage in stages:
+                if sent and (
+                    self._host.state.get("terminal_status") or not self._host._active_container
+                    or (deadline is not None and self._host.clock() >= deadline)
+                ):
                     break
-                reason = "NUMERIC_RETRY"
-            if not probes:
+                if stage in {"FUNCTION_GUARD", "NUMERIC_RETRY"}:
+                    try:
+                        numeric_seeds, probes = (
+                            self.function_guard_probes(current, evidence, raw_report) if stage == "FUNCTION_GUARD"
+                            else self.numeric_retry_probes(current, evidence, raw_report, result)
+                        )
+                    except (OSError, ValueError) as exc:
+                        self._host._record_event({
+                            "kind": "REPLAY_GUARD_DISCOVERY", "status": "REJECTED", "reason": f"{stage}_UNAVAILABLE",
+                            "version": version_name, "request_id": evidence.get("request_id"), "detail": str(exc),
+                        })
+                        unavailable = True
+                        break
+                    if not probes:
+                        continue
+                sent = True
+                self._host._record_event({
+                    "kind": "REPLAY_GUARD_DISCOVERY", "status": "PENDING", "reason": stage,
+                    "version": version_name, "worker_run_id": replay_run_id,
+                    "request_id": evidence.get("request_id"),
+                    "parameters": [_safe_parameter_identity(row) for row in probes],
+                })
+                convergence = {
+                    **result, "new_parameters": [], "pending_probes": probes,
+                    "known_parameters": current.get("known_parameters", []),
+                    **({"merged_suggested_seeds": numeric_seeds} if numeric_seeds is not None else {}),
+                }
+                self._host._replay_discovery_active = True
+                try:
+                    next_child = self._host._run_pending_probe(
+                        parent={**current, "worker_run_id": replay_run_id}, evidence=evidence,
+                        raw_report=raw_report, convergence=convergence, probe=probes[0],
+                        seed=current.get("seed_item") or {}, deadline=deadline,
+                    )
+                finally:
+                    self._host._replay_discovery_active = False
+                if next_child is not None:
+                    break
+            if unavailable:
+                break
+            if not sent:
                 if current.get("status") == "guard_unverified":
                     # This child ends PARTIAL; say the round found nothing to send.
                     self._host._record_event({
@@ -300,26 +341,6 @@ class GateRunner:
                         "version": version_name, "request_id": evidence.get("request_id"),
                     })
                 break
-            self._host._record_event({
-                "kind": "REPLAY_GUARD_DISCOVERY", "status": "PENDING", "reason": reason,
-                "version": version_name, "worker_run_id": replay_run_id,
-                "request_id": evidence.get("request_id"),
-                "parameters": [_safe_parameter_identity(row) for row in probes],
-            })
-            convergence = {
-                **result, "new_parameters": [], "pending_probes": probes,
-                "known_parameters": current.get("known_parameters", []),
-                **({"merged_suggested_seeds": numeric_seeds} if numeric_seeds is not None else {}),
-            }
-            self._host._replay_discovery_active = True
-            try:
-                next_child = self._host._run_pending_probe(
-                    parent={**current, "worker_run_id": replay_run_id}, evidence=evidence,
-                    raw_report=raw_report, convergence=convergence, probe=probes[0],
-                    seed=current.get("seed_item") or {}, deadline=deadline,
-                )
-            finally:
-                self._host._replay_discovery_active = False
             next_evidence = self._host._replay_evidence.pop(str((next_child or {}).get("version") or ""), None)
             if (
                 next_child is None or next_evidence is None
@@ -386,14 +407,47 @@ class GateRunner:
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         """Materialize one ``"1"`` probe per sent field a number guard may stop (see the spec of 2026-12-08)."""
         config = json.loads(filesystem_path(Path(str(current["config_path"]))).read_text(encoding="utf-8-sig"))
-        candidates = numeric_retry_candidates(
-            current.get("known_parameters"), replay_result.get("observed_parameters"), config, evidence,
-        )
+        # A field already sent with a function-guard value keeps it: "1" would undo that flip.
+        retried = {
+            (str(field.get("bucket")), str(field.get("name")))
+            for field in current.get("numeric_retry_fields") or [] if isinstance(field, Mapping)
+        }
+        candidates = [
+            candidate for candidate in numeric_retry_candidates(
+                current.get("known_parameters"), replay_result.get("observed_parameters"), config, evidence,
+            ) if (
+                _RETRY_SECTIONS.get((str(candidate.get("source") or "").upper(), str(candidate.get("location") or ""))),
+                str(candidate.get("name")),
+            ) not in retried
+        ]
         if not candidates:
             return None, []
         return _materialize_ajax_runtime_probes(
             raw_report, candidates, runtime_cookie_probes=self._host.runtime_cookie_probes,
         )
+
+    def function_guard_probes(
+        self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Materialize one probe per value expected to flip a function guard of this replay (spec 2026-12-09 §5)."""
+        config = json.loads(filesystem_path(Path(str(current["config_path"]))).read_text(encoding="utf-8-sig"))
+        candidates = function_guard_retry_candidates(
+            current.get("known_parameters"), config, evidence, list(current.get("flipped_guard_keys") or []),
+        )
+        if not candidates:
+            return None, []
+        merged, rows = _materialize_ajax_runtime_probes(
+            raw_report, candidates, runtime_cookie_probes=self._host.runtime_cookie_probes,
+        )
+        # One probe seed per field; each value is applied to the probe config on its own.
+        by_field = {(str(row.get("source") or "").upper(), str(row.get("name"))): row for row in rows}
+        probes = [
+            {**by_field[field], "probe_value": str(candidate["probe_value"]), "guard_key": candidate["guard_key"],
+             "expected_result": candidate["expected_result"], "guard_ambiguous": candidate["guard_ambiguous"]}
+            for candidate in candidates
+            if (field := (str(candidate.get("source") or "").upper(), str(candidate.get("name")))) in by_field
+        ]
+        return (merged, probes) if probes else (None, [])
 
     def descendant_proves_batch(self, running_parent: Mapping[str, Any], descendant: dict[str, Any]) -> bool:
         """The worker gets the last descendant: its own replay must prove every field new over the parent."""

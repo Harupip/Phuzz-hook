@@ -10,6 +10,7 @@ Fixed fields and nonce/password/secret/token/auth fields are excluded.
 | Callback-attributed `isset` access | Remove the parameter, including when its value is already `""`. |
 | Tracked, truthy operand of `BOOL_NOT`, `JMPZ`, or `JMPNZ` | Try `""` and `"0"`. |
 | Tracked `TYPE_CHECK` with the null type mask | JSON: replace with typed `null`; query/form: remove the key. |
+| `FUNCTION_GUARD` (`strpos`-family, `in_array`, `preg_match` on a request input) | One hint per candidate (at most 3) that flips the guard result: needle added/removed, allowlist member, or a string for a supported regex subset. `value_match_ambiguous` events give no hint. |
 
 `!empty(...)` and `!isset(...)` use the same access evidence as their positive
 forms. Removing a query parameter also removes it from the embedded target URL,
@@ -31,8 +32,8 @@ key as null. A subsequent ordinary mutation can turn null back into `""`.
 Request hashes tag null fields structurally, keeping them distinct from strings
 without changing hashes for candidates that contain no null fields.
 
-This does not add general function-transform
-inversion, other type checks, `strlen`/`count` handling, or parameter/config merging. An unobserved
+This does not add inversion of value-transforming functions
+(`absint`, `trim`, `sanitize_*`), other type checks, `strlen`/`count` handling, or parameter/config merging. An unobserved
 guard cannot create a hint. `REQUEST`, cookie and REST URL sources retain the
 existing fail-closed placement policy. Empty local-variable syntax is not added
 as a separate access event.

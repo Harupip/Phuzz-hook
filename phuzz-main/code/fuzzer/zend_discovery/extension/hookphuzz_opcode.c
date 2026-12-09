@@ -443,6 +443,14 @@ static void hookphuzz_release_comparison_events(void)
         if (event->comparison_value != NULL) zend_string_release(event->comparison_value);
         if (event->root_callback != NULL) zend_string_release(event->root_callback);
         if (event->current_function != NULL) zend_string_release(event->current_function);
+        if (event->candidate_paths != NULL) {
+            uint32_t path_index;
+            for (path_index = 0; path_index < event->candidate_path_count; path_index++) {
+                hookphuzz_release_path(event->candidate_paths[path_index].path, event->candidate_paths[path_index].depth);
+            }
+            efree(event->candidate_paths);
+        }
+        zval_ptr_dtor(&event->allowed_values);
     }
     if (HOOKPHUZZ_G(comparison_events) != NULL) efree(HOOKPHUZZ_G(comparison_events));
     HOOKPHUZZ_G(comparison_events) = NULL;
@@ -935,6 +943,479 @@ static int hookphuzz_switch_string_handler(zend_execute_data *execute_data)
     return ZEND_USER_OPCODE_DISPATCH;
 }
 
+/* ---- FUNCTION_GUARD: guards made through internal PHP functions ---- */
+
+typedef enum {
+    HOOKPHUZZ_GUARD_CONTAINS,
+    HOOKPHUZZ_GUARD_IN_ARRAY,
+    HOOKPHUZZ_GUARD_PREG_MATCH
+} hookphuzz_guard_kind;
+
+typedef struct _hookphuzz_guard_function {
+    const char *name;
+    size_t length;
+    hookphuzz_guard_kind kind;
+} hookphuzz_guard_function;
+
+static const hookphuzz_guard_function hookphuzz_guard_functions[] = {
+    {"strpos", sizeof("strpos") - 1, HOOKPHUZZ_GUARD_CONTAINS},
+    {"stripos", sizeof("stripos") - 1, HOOKPHUZZ_GUARD_CONTAINS},
+    {"strstr", sizeof("strstr") - 1, HOOKPHUZZ_GUARD_CONTAINS},
+    {"stristr", sizeof("stristr") - 1, HOOKPHUZZ_GUARD_CONTAINS},
+    {"str_contains", sizeof("str_contains") - 1, HOOKPHUZZ_GUARD_CONTAINS},
+    {"str_starts_with", sizeof("str_starts_with") - 1, HOOKPHUZZ_GUARD_CONTAINS},
+    {"str_ends_with", sizeof("str_ends_with") - 1, HOOKPHUZZ_GUARD_CONTAINS},
+    {"in_array", sizeof("in_array") - 1, HOOKPHUZZ_GUARD_IN_ARRAY},
+    {"preg_match", sizeof("preg_match") - 1, HOOKPHUZZ_GUARD_PREG_MATCH},
+};
+#define HOOKPHUZZ_GUARD_IN_ARRAY_ENTRY (&hookphuzz_guard_functions[7])
+#define HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH 8
+#define HOOKPHUZZ_VALUE_MATCH_BUDGET 4096
+#define HOOKPHUZZ_GUARD_SCAN_LIMIT 512
+
+/* How the guarded argument links to request input. */
+typedef struct _hookphuzz_guard_link {
+    const char *link;
+    uint32_t match_count;
+    uint32_t path_count;
+    hookphuzz_link_path paths[HOOKPHUZZ_GUARD_MAX_CANDIDATE_PATHS];
+} hookphuzz_guard_link;
+
+static const hookphuzz_guard_function *hookphuzz_guard_function_for(const zend_function *function)
+{
+    size_t index;
+
+    if (function == NULL || function->type != ZEND_INTERNAL_FUNCTION || function->common.scope != NULL
+        || function->common.function_name == NULL) return NULL;
+    for (index = 0; index < sizeof(hookphuzz_guard_functions) / sizeof(hookphuzz_guard_functions[0]); index++) {
+        const hookphuzz_guard_function *entry = &hookphuzz_guard_functions[index];
+        if (ZSTR_LEN(function->common.function_name) == entry->length
+            && zend_binary_strcasecmp(ZSTR_VAL(function->common.function_name), entry->length,
+                entry->name, entry->length) == 0) return entry;
+    }
+    return NULL;
+}
+
+static void hookphuzz_release_guard_link(hookphuzz_guard_link *link)
+{
+    uint32_t index;
+
+    for (index = 0; index < link->path_count; index++) {
+        hookphuzz_release_path(link->paths[index].path, link->paths[index].depth);
+    }
+    link->path_count = 0;
+}
+
+/* Provenance of a TMP/VAR slot is only current when its producer always sets
+ * or clears it. Call results are excluded: nothing clears the result slot of an
+ * internal call (trim, explode; DO_FCALL_BY_NAME in namespaced code) or of a user
+ * function returning a value without provenance, and OPcache reuses temporaries,
+ * so the slot may still hold an older input's provenance. Such arguments fall
+ * back to value_match, which still links a helper that returns the input unchanged. */
+static zend_bool hookphuzz_producer_keeps_provenance(const zend_op_array *op_array, const zend_op *use, uint32_t var)
+{
+    const zend_op *cursor = use;
+    uint32_t steps = 0;
+
+    while (cursor > op_array->opcodes && steps++ < HOOKPHUZZ_GUARD_SCAN_LIMIT) {
+        cursor--;
+        if ((cursor->result_type & (IS_TMP_VAR | IS_VAR)) == 0 || cursor->result.var != var) continue;
+        switch (cursor->opcode) {
+            case ZEND_FETCH_R: case ZEND_FETCH_IS: case ZEND_FETCH_FUNC_ARG: case ZEND_FETCH_OBJ_R:
+            case ZEND_FETCH_DIM_R: case ZEND_FETCH_DIM_IS: case ZEND_FETCH_DIM_FUNC_ARG:
+            case ZEND_COALESCE: case ZEND_QM_ASSIGN: case ZEND_CAST: case ZEND_ASSIGN: case ZEND_JMP_SET:
+                return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static hookphuzz_provenance *hookphuzz_operand_link_provenance(const zend_execute_data *frame,
+    const zend_op *opline, zend_uchar operand_type, const znode_op *operand)
+{
+    if (operand_type == IS_CV) return hookphuzz_find_provenance(frame, operand->var);
+    if ((operand_type == IS_TMP_VAR || operand_type == IS_VAR)
+        && hookphuzz_producer_keeps_provenance(&frame->func->op_array, opline, operand->var)) {
+        return hookphuzz_find_provenance(frame, operand->var);
+    }
+    return NULL;
+}
+
+/* The user frame whose DO_* opline is executing this internal call, if any. */
+static const zend_execute_data *hookphuzz_guard_caller(const zend_execute_data *call)
+{
+    const zend_execute_data *caller = call->prev_execute_data;
+
+    if (caller == NULL || caller->func == NULL || !ZEND_USER_CODE(caller->func->type) || caller->opline == NULL) return NULL;
+    switch (caller->opline->opcode) {
+        case ZEND_DO_FCALL: case ZEND_DO_ICALL: case ZEND_DO_FCALL_BY_NAME:
+            return caller;
+    }
+    return NULL;
+}
+
+/* Walk back from the DO_* opline to the SEND of argument arg_num of the same
+ * call, skipping complete nested calls; stops at this call's INIT. */
+static const zend_op *hookphuzz_find_send(const zend_execute_data *caller, uint32_t arg_num)
+{
+    const zend_op *cursor = caller->opline;
+    const zend_op *start = caller->func->op_array.opcodes;
+    uint32_t level = 0, steps = 0;
+
+    while (cursor > start && steps++ < HOOKPHUZZ_GUARD_SCAN_LIMIT) {
+        cursor--;
+        switch (cursor->opcode) {
+            case ZEND_DO_FCALL: case ZEND_DO_ICALL: case ZEND_DO_UCALL: case ZEND_DO_FCALL_BY_NAME:
+            case ZEND_CALLABLE_CONVERT:
+                level++;
+                break;
+            case ZEND_INIT_FCALL: case ZEND_INIT_FCALL_BY_NAME: case ZEND_INIT_NS_FCALL_BY_NAME:
+            case ZEND_INIT_METHOD_CALL: case ZEND_INIT_STATIC_METHOD_CALL: case ZEND_INIT_DYNAMIC_CALL:
+            case ZEND_INIT_USER_CALL: case ZEND_NEW:
+                if (level == 0) return NULL;
+                level--;
+                break;
+            case ZEND_SEND_VAL: case ZEND_SEND_VAL_EX: case ZEND_SEND_VAR: case ZEND_SEND_VAR_EX:
+            case ZEND_SEND_REF: case ZEND_SEND_VAR_NO_REF: case ZEND_SEND_VAR_NO_REF_EX:
+            case ZEND_SEND_FUNC_ARG: case ZEND_SEND_USER:
+                if (level == 0 && cursor->op2_type != IS_CONST && cursor->op2.num == arg_num) return cursor;
+                break;
+        }
+    }
+    return NULL;
+}
+
+static hookphuzz_provenance *hookphuzz_argument_provenance(const zend_execute_data *caller,
+    uint32_t arg_num, zval *argument)
+{
+    const zend_op *send;
+
+    if (caller == NULL) return NULL;
+    send = hookphuzz_find_send(caller, arg_num);
+    if (send == NULL) return NULL;
+    if (send->op1_type == IS_CV) {
+        zval *variable = ZEND_CALL_VAR((zend_execute_data *) caller, send->op1.var);
+        ZVAL_DEREF(variable);
+        /* Guard against a mis-paired SEND: the variable must still hold the argument. */
+        if (!zend_is_identical(variable, argument)) return NULL;
+    }
+    return hookphuzz_operand_link_provenance(caller, send, send->op1_type, &send->op1);
+}
+
+static void hookphuzz_value_match_walk(HashTable *array, hookphuzz_source source, hookphuzz_path_key *stack,
+    uint32_t depth, const zend_string *value, hookphuzz_guard_link *link, uint32_t *budget)
+{
+    zend_ulong int_key;
+    zend_string *string_key;
+    zval *entry;
+
+    ZEND_HASH_FOREACH_KEY_VAL_IND(array, int_key, string_key, entry) {
+        if (*budget == 0) return;
+        (*budget)--;
+        ZVAL_DEREF(entry);
+        stack[depth].type = string_key != NULL ? IS_STRING : IS_LONG;
+        stack[depth].string_value = string_key;
+        stack[depth].int_value = string_key != NULL ? 0 : (zend_long) int_key;
+        if (Z_TYPE_P(entry) == IS_STRING) {
+            hookphuzz_provenance candidate;
+            if (!zend_string_equals(Z_STR_P(entry), (zend_string *) value)) continue;
+            candidate.source = source;
+            candidate.depth = depth + 1;
+            candidate.path = stack;
+            if (hookphuzz_sensitive_path(&candidate)) continue;
+            /* The event names one source, so keep only paths from the first match's source. */
+            if (link->path_count < HOOKPHUZZ_GUARD_MAX_CANDIDATE_PATHS
+                && (link->path_count == 0 || link->paths[0].source == source)) {
+                hookphuzz_link_path *path = &link->paths[link->path_count++];
+                path->source = source;
+                path->depth = depth + 1;
+                path->path = hookphuzz_copy_path(stack, depth + 1);
+            }
+            link->match_count++;
+        } else if (Z_TYPE_P(entry) == IS_ARRAY && depth + 1 < HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH) {
+            hookphuzz_value_match_walk(Z_ARRVAL_P(entry), source, stack, depth + 1, value, link, budget);
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
+/* Keys of the live $_GET/$_POST whose value equals the argument exactly. */
+static void hookphuzz_value_match(zval *argument, hookphuzz_guard_link *link)
+{
+    static const struct { const char *name; size_t length; hookphuzz_source source; } globals[] = {
+        {"_GET", sizeof("_GET") - 1, HOOKPHUZZ_SOURCE_GET},
+        {"_POST", sizeof("_POST") - 1, HOOKPHUZZ_SOURCE_POST},
+    };
+    hookphuzz_path_key stack[HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH];
+    uint32_t budget = HOOKPHUZZ_VALUE_MATCH_BUDGET;
+    size_t index;
+
+    ZVAL_DEREF(argument);
+    if (Z_TYPE_P(argument) != IS_STRING) return;
+    for (index = 0; index < sizeof(globals) / sizeof(globals[0]); index++) {
+        zval *array = zend_hash_str_find_ind(&EG(symbol_table), globals[index].name, globals[index].length);
+        if (array == NULL) continue;
+        ZVAL_DEREF(array);
+        if (Z_TYPE_P(array) != IS_ARRAY) continue;
+        hookphuzz_value_match_walk(Z_ARRVAL_P(array), globals[index].source, stack, 0, Z_STR_P(argument), link, &budget);
+    }
+    if (link->match_count == 1) link->link = "value_match";
+    else if (link->match_count > 1) link->link = "value_match_ambiguous";
+}
+
+/* Zend provenance first; otherwise an exact value match against GET/POST. */
+static void hookphuzz_link_argument(const hookphuzz_provenance *provenance, zval *argument, hookphuzz_guard_link *link)
+{
+    memset(link, 0, sizeof(*link));
+    if (provenance != NULL) {
+        if (hookphuzz_sensitive_path(provenance)) return;
+        link->link = "provenance";
+        link->paths[0].source = provenance->source;
+        link->paths[0].depth = provenance->depth;
+        link->paths[0].path = hookphuzz_copy_path(provenance->path, provenance->depth);
+        link->path_count = link->match_count = 1;
+        return;
+    }
+    hookphuzz_value_match(argument, link);
+}
+
+static zend_bool hookphuzz_argument_is_linked(const hookphuzz_provenance *provenance, zval *argument)
+{
+    hookphuzz_guard_link link;
+    zend_bool linked;
+
+    if (provenance != NULL) return 1;
+    memset(&link, 0, sizeof(link));
+    hookphuzz_value_match(argument, &link);
+    linked = link.match_count > 0;
+    hookphuzz_release_guard_link(&link);
+    return linked;
+}
+
+static void hookphuzz_record_function_guard(const zend_execute_data *execute_data, zend_long line,
+    const char *function, const hookphuzz_guard_link *link, const zval *runtime_value,
+    const zval *comparison_value, const zval *allowed_values, zend_bool allowed_values_truncated,
+    int strict, const zval *result)
+{
+    hookphuzz_context_frame *context;
+    hookphuzz_comparison_event *event;
+    hookphuzz_provenance primary;
+    zend_string *runtime_copy, *comparison_copy = NULL;
+    uint32_t index;
+
+    if (link->link == NULL || link->path_count == 0) return;
+    context = hookphuzz_find_context(execute_data);
+    if (context == NULL) return;
+    runtime_copy = hookphuzz_scalar_copy(runtime_value);
+    if (runtime_copy == NULL) return;
+    if (comparison_value != NULL) {
+        comparison_copy = hookphuzz_scalar_copy(comparison_value);
+        if (comparison_copy == NULL) {
+            zend_string_release(runtime_copy);
+            return;
+        }
+    }
+    primary.source = link->paths[0].source;
+    primary.depth = link->paths[0].depth;
+    primary.path = link->paths[0].path;
+    for (index = 0; index < HOOKPHUZZ_G(comparison_event_count); index++) {
+        event = &HOOKPHUZZ_G(comparison_events)[index];
+        if (event->function == function && event->line == line
+            && Z_TYPE(event->result) == Z_TYPE_P(result)
+            && (Z_TYPE_P(result) != IS_LONG || Z_LVAL(event->result) == Z_LVAL_P(result))
+            && hookphuzz_same_string(event->runtime_value, runtime_copy)
+            && (comparison_copy == NULL ? event->comparison_value == NULL
+                : hookphuzz_same_string(event->comparison_value, comparison_copy))
+            && hookphuzz_same_string(event->root_callback, context->root_callback)
+            && hookphuzz_same_comparison_path(event, &primary)) {
+            zend_string_release(runtime_copy);
+            if (comparison_copy != NULL) zend_string_release(comparison_copy);
+            return;
+        }
+    }
+    if (HOOKPHUZZ_G(comparison_event_count) == HOOKPHUZZ_CMPLOG_MAX_EVENTS) {
+        HOOKPHUZZ_G(dropped_comparison_event_count)++;
+        zend_string_release(runtime_copy);
+        if (comparison_copy != NULL) zend_string_release(comparison_copy);
+        return;
+    }
+    if (HOOKPHUZZ_G(comparison_events) == NULL) {
+        HOOKPHUZZ_G(comparison_events) = ecalloc(HOOKPHUZZ_CMPLOG_MAX_EVENTS, sizeof(hookphuzz_comparison_event));
+    }
+    event = &HOOKPHUZZ_G(comparison_events)[HOOKPHUZZ_G(comparison_event_count)++];
+    event->source = primary.source;
+    event->depth = primary.depth;
+    event->path = hookphuzz_copy_path(primary.path, primary.depth);
+    event->opcode = "FUNCTION_GUARD";
+    event->provenance_operand = NULL;
+    event->runtime_value = runtime_copy;
+    event->comparison_value = comparison_copy;
+    event->comparison_is_null = comparison_copy == NULL;
+    event->root_callback = zend_string_copy(context->root_callback);
+    event->current_function = zend_string_copy(context->current_function);
+    event->attributed = 1;
+    event->callback_depth = context->depth;
+    event->line = line;
+    event->function = function;
+    event->link = link->link;
+    if (link->match_count > 1) {
+        event->candidate_path_count = link->path_count;
+        event->candidate_paths = ecalloc(link->path_count, sizeof(hookphuzz_link_path));
+        for (index = 0; index < link->path_count; index++) {
+            event->candidate_paths[index].source = link->paths[index].source;
+            event->candidate_paths[index].depth = link->paths[index].depth;
+            event->candidate_paths[index].path = hookphuzz_copy_path(link->paths[index].path, link->paths[index].depth);
+        }
+    }
+    if (allowed_values != NULL) ZVAL_COPY(&event->allowed_values, (zval *) allowed_values);
+    event->allowed_values_truncated = allowed_values_truncated;
+    event->strict = strict;
+    ZVAL_COPY_VALUE(&event->result, result);
+}
+
+static void hookphuzz_allowed_from_values(HashTable *haystack, zval *allowed, zend_bool *truncated)
+{
+    zval *entry;
+
+    array_init(allowed);
+    ZEND_HASH_FOREACH_VAL(haystack, entry) {
+        ZVAL_DEREF(entry);
+        if (Z_TYPE_P(entry) != IS_STRING && Z_TYPE_P(entry) != IS_LONG) continue;
+        if (Z_TYPE_P(entry) == IS_STRING && Z_STRLEN_P(entry) > HOOKPHUZZ_CMPLOG_MAX_VALUE_BYTES) continue;
+        if (zend_hash_num_elements(Z_ARRVAL_P(allowed)) == HOOKPHUZZ_GUARD_MAX_ALLOWED_VALUES) {
+            *truncated = 1;
+            break;
+        }
+        Z_TRY_ADDREF_P(entry);
+        add_next_index_zval(allowed, entry);
+    } ZEND_HASH_FOREACH_END();
+}
+
+static void hookphuzz_function_guard_end_handler(zend_execute_data *call, zval *retval)
+{
+    const hookphuzz_guard_function *guard;
+    const zend_execute_data *caller, *frame;
+    hookphuzz_guard_link link;
+    zval *input, *comparison, result, allowed;
+    uint32_t input_arg, comparison_arg;
+    zend_bool truncated = 0;
+    zend_long line = 0;
+    int strict = -1;
+
+    /* Called for every listed function once enabled: leave at once outside a callback. */
+    if (HOOKPHUZZ_G(context_count) == 0 || retval == NULL) return;
+    guard = hookphuzz_guard_function_for(call->func);
+    if (guard == NULL || ZEND_CALL_NUM_ARGS(call) < 2) return;
+    input_arg = guard->kind == HOOKPHUZZ_GUARD_PREG_MATCH ? 2 : 1;
+    comparison_arg = guard->kind == HOOKPHUZZ_GUARD_PREG_MATCH ? 1 : 2;
+    input = ZEND_CALL_ARG(call, input_arg);
+    comparison = ZEND_CALL_ARG(call, comparison_arg);
+    ZVAL_DEREF(input);
+    ZVAL_DEREF(comparison);
+    ZVAL_DEREF(retval);
+    switch (guard->kind) {
+        case HOOKPHUZZ_GUARD_CONTAINS:
+            if (Z_TYPE_P(comparison) != IS_STRING) return;
+            if (Z_TYPE_P(retval) == IS_FALSE) ZVAL_FALSE(&result);
+            else if (Z_TYPE_P(retval) == IS_TRUE || Z_TYPE_P(retval) == IS_LONG || Z_TYPE_P(retval) == IS_STRING) ZVAL_TRUE(&result);
+            else return;
+            break;
+        case HOOKPHUZZ_GUARD_IN_ARRAY:
+            if (Z_TYPE_P(comparison) != IS_ARRAY || (Z_TYPE_P(retval) != IS_TRUE && Z_TYPE_P(retval) != IS_FALSE)) return;
+            ZVAL_COPY_VALUE(&result, retval);
+            strict = ZEND_CALL_NUM_ARGS(call) >= 3 && zend_is_true(ZEND_CALL_ARG(call, 3));
+            break;
+        case HOOKPHUZZ_GUARD_PREG_MATCH:
+            if (Z_TYPE_P(comparison) != IS_STRING || (Z_TYPE_P(retval) != IS_LONG && Z_TYPE_P(retval) != IS_FALSE)) return;
+            ZVAL_COPY_VALUE(&result, retval);
+            break;
+    }
+    caller = hookphuzz_guard_caller(call);
+    /* Most calls in a callback are not guards on input: link the input argument first. */
+    hookphuzz_link_argument(hookphuzz_argument_provenance(caller, input_arg, input), input, &link);
+    if (link.link == NULL) return;
+    /* Only one argument may link to input: a needle/pattern/haystack from input is not a guard. */
+    if (hookphuzz_argument_is_linked(hookphuzz_argument_provenance(caller, comparison_arg, comparison), comparison)) {
+        hookphuzz_release_guard_link(&link);
+        return;
+    }
+    for (frame = call->prev_execute_data; frame != NULL; frame = frame->prev_execute_data) {
+        if (frame->func != NULL && ZEND_USER_CODE(frame->func->type) && frame->opline != NULL) {
+            line = frame->opline->lineno;
+            break;
+        }
+    }
+    if (guard->kind == HOOKPHUZZ_GUARD_IN_ARRAY) {
+        hookphuzz_allowed_from_values(Z_ARRVAL_P(comparison), &allowed, &truncated);
+        hookphuzz_record_function_guard(call, line, guard->name, &link, input, NULL, &allowed, truncated, strict, &result);
+        zval_ptr_dtor(&allowed);
+    } else {
+        hookphuzz_record_function_guard(call, line, guard->name, &link, input, comparison, NULL, 0, strict, &result);
+    }
+    hookphuzz_release_guard_link(&link);
+}
+
+/* in_array() with a constant array compiles to ZEND_IN_ARRAY (op2: value => true
+ * lookup table), which no function observer sees. */
+static int hookphuzz_in_array_handler(zend_execute_data *execute_data)
+{
+    const zend_op *opline = execute_data->opline;
+    hookphuzz_guard_link link;
+    HashTable *table;
+    zval *needle, *haystack, result, allowed;
+    zend_string *key;
+    zend_ulong index;
+    zend_bool found = 0, truncated = 0;
+
+    if (HOOKPHUZZ_G(context_count) == 0 || !HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
+    if (opline->op1_type == IS_CONST || opline->op2_type != IS_CONST) return ZEND_USER_OPCODE_DISPATCH;
+    needle = hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1);
+    haystack = (zval *) RT_CONSTANT(opline, opline->op2);
+    if (needle == NULL || Z_TYPE_P(haystack) != IS_ARRAY) return ZEND_USER_OPCODE_DISPATCH;
+    ZVAL_DEREF(needle);
+    table = Z_ARRVAL_P(haystack);
+    /* Same lookup as the VM handler, so result is what the guard sees. */
+    if (Z_TYPE_P(needle) == IS_STRING) {
+        found = zend_hash_find(table, Z_STR_P(needle)) != NULL;
+    } else if (opline->extended_value) {
+        found = Z_TYPE_P(needle) == IS_LONG && zend_hash_index_find(table, Z_LVAL_P(needle)) != NULL;
+    } else if (Z_TYPE_P(needle) == IS_LONG || Z_TYPE_P(needle) == IS_DOUBLE) {
+        ZEND_HASH_FOREACH_STR_KEY(table, key) {
+            zval key_value;
+            if (key == NULL) continue;
+            ZVAL_STR(&key_value, key);
+            if (zend_compare(needle, &key_value) == 0) {
+                found = 1;
+                break;
+            }
+        } ZEND_HASH_FOREACH_END();
+    } else {
+        return ZEND_USER_OPCODE_DISPATCH;
+    }
+    hookphuzz_link_argument(hookphuzz_operand_link_provenance(execute_data, opline, opline->op1_type, &opline->op1),
+        needle, &link);
+    if (link.link == NULL) return ZEND_USER_OPCODE_DISPATCH;
+    array_init(&allowed);
+    ZEND_HASH_FOREACH_KEY(table, index, key) {
+        if (key != NULL && ZSTR_LEN(key) > HOOKPHUZZ_CMPLOG_MAX_VALUE_BYTES) continue;
+        if (zend_hash_num_elements(Z_ARRVAL(allowed)) == HOOKPHUZZ_GUARD_MAX_ALLOWED_VALUES) {
+            truncated = 1;
+            break;
+        }
+        if (key != NULL) {
+            add_next_index_str(&allowed, zend_string_copy(key));
+        } else {
+            add_next_index_long(&allowed, (zend_long) index);
+        }
+    } ZEND_HASH_FOREACH_END();
+    ZVAL_BOOL(&result, found);
+    hookphuzz_record_function_guard(execute_data, opline->lineno, HOOKPHUZZ_GUARD_IN_ARRAY_ENTRY->name, &link,
+        needle, NULL, &allowed, truncated, opline->extended_value ? 1 : 0, &result);
+    zval_ptr_dtor(&allowed);
+    hookphuzz_release_guard_link(&link);
+    return ZEND_USER_OPCODE_DISPATCH;
+}
+
 static zend_bool hookphuzz_is_call_result_opcode(zend_uchar opcode)
 {
     return opcode == ZEND_DO_FCALL || opcode == ZEND_DO_UCALL || opcode == ZEND_DO_ICALL;
@@ -1246,8 +1727,17 @@ static zend_observer_fcall_handlers hookphuzz_observer_init(zend_execute_data *e
     zend_string *name;
     zend_bool observe;
 
-    if (!HOOKPHUZZ_PHASE5_G(artifact_enabled) || execute_data == NULL || execute_data->func == NULL
-        || !ZEND_USER_CODE(execute_data->func->type)) return handlers;
+    if (!HOOKPHUZZ_PHASE5_G(artifact_enabled) || execute_data == NULL || execute_data->func == NULL) return handlers;
+    if (execute_data->func->type == ZEND_INTERNAL_FUNCTION) {
+        /* Init results are cached per function for the whole request, and these
+         * functions are usually first called outside any callback, so enable by
+         * name; the end handler itself returns at once without a callback context. */
+        if (hookphuzz_guard_function_for(execute_data->func) != NULL) {
+            handlers.end = hookphuzz_function_guard_end_handler;
+        }
+        return handlers;
+    }
+    if (!ZEND_USER_CODE(execute_data->func->type)) return handlers;
     name = hookphuzz_normalize_function(execute_data);
     observe = hookphuzz_is_target(name) || HOOKPHUZZ_G(context_count) > 0;
     if (name != NULL) zend_string_release(name);
@@ -1545,6 +2035,54 @@ static void hookphuzz_add_rest_parameter_events(zval *document)
     add_assoc_zval(document, "rest_parameter_events", &rest_events);
 }
 
+static void hookphuzz_path_zval(zval *output, const hookphuzz_path_key *path, uint32_t depth)
+{
+    uint32_t index;
+
+    array_init_size(output, depth);
+    for (index = 0; index < depth; index++) {
+        if (path[index].type == IS_STRING) add_next_index_str(output, zend_string_copy(path[index].string_value));
+        else add_next_index_long(output, path[index].int_value);
+    }
+}
+
+/* FUNCTION_GUARD fields (spec §1); an ambiguous value match has candidate_paths instead of path. */
+static void hookphuzz_add_function_guard_fields(zval *comparison, const hookphuzz_comparison_event *event)
+{
+    zval path, result;
+    uint32_t index;
+
+    add_assoc_string(comparison, "function", (char *) event->function);
+    add_assoc_string(comparison, "source", (char *) hookphuzz_source_name(event->source));
+    if (event->candidate_paths != NULL) {
+        zval candidates;
+        add_assoc_null(comparison, "path");
+        array_init_size(&candidates, event->candidate_path_count);
+        for (index = 0; index < event->candidate_path_count; index++) {
+            hookphuzz_path_zval(&path, event->candidate_paths[index].path, event->candidate_paths[index].depth);
+            add_next_index_zval(&candidates, &path);
+        }
+        add_assoc_zval(comparison, "candidate_paths", &candidates);
+    } else {
+        hookphuzz_path_zval(&path, event->path, event->depth);
+        add_assoc_zval(comparison, "path", &path);
+    }
+    add_assoc_str(comparison, "runtime_value", zend_string_copy(event->runtime_value));
+    if (event->comparison_value != NULL) add_assoc_str(comparison, "comparison_value", zend_string_copy(event->comparison_value));
+    else add_assoc_null(comparison, "comparison_value");
+    if (Z_TYPE(event->allowed_values) == IS_ARRAY) {
+        zval allowed;
+        ZVAL_COPY(&allowed, &event->allowed_values);
+        add_assoc_zval(comparison, "allowed_values", &allowed);
+    } else add_assoc_null(comparison, "allowed_values");
+    add_assoc_bool(comparison, "allowed_values_truncated", event->allowed_values_truncated);
+    if (event->strict < 0) add_assoc_null(comparison, "strict");
+    else add_assoc_bool(comparison, "strict", event->strict);
+    ZVAL_COPY_VALUE(&result, &event->result);
+    add_assoc_zval(comparison, "result", &result);
+    add_assoc_string(comparison, "link", (char *) event->link);
+}
+
 static void hookphuzz_add_comparison_events(zval *document)
 {
     zval comparison_events;
@@ -1561,20 +2099,24 @@ static void hookphuzz_add_comparison_events(zval *document)
         if (event->root_callback != NULL) add_assoc_str(&comparison, "callback", zend_string_copy(event->root_callback));
         else add_assoc_null(&comparison, "callback");
         add_assoc_string(&comparison, "opcode", (char *) event->opcode);
-        add_assoc_string(&comparison, "source", (char *) hookphuzz_source_name(event->source));
-        array_init_size(&path, event->depth);
-        for (path_index = 0; path_index < event->depth; path_index++) {
-            if (event->path[path_index].type == IS_STRING) {
-                add_next_index_str(&path, zend_string_copy(event->path[path_index].string_value));
-            } else {
-                add_next_index_long(&path, event->path[path_index].int_value);
+        if (event->function != NULL) {
+            hookphuzz_add_function_guard_fields(&comparison, event);
+        } else {
+            add_assoc_string(&comparison, "source", (char *) hookphuzz_source_name(event->source));
+            array_init_size(&path, event->depth);
+            for (path_index = 0; path_index < event->depth; path_index++) {
+                if (event->path[path_index].type == IS_STRING) {
+                    add_next_index_str(&path, zend_string_copy(event->path[path_index].string_value));
+                } else {
+                    add_next_index_long(&path, event->path[path_index].int_value);
+                }
             }
+            add_assoc_zval(&comparison, "path", &path);
+            add_assoc_str(&comparison, "runtime_value", zend_string_copy(event->runtime_value));
+            if (event->comparison_is_null) add_assoc_null(&comparison, "comparison_value");
+            else add_assoc_str(&comparison, "comparison_value", zend_string_copy(event->comparison_value));
+            add_assoc_string(&comparison, "provenance_operand", (char *) event->provenance_operand);
         }
-        add_assoc_zval(&comparison, "path", &path);
-        add_assoc_str(&comparison, "runtime_value", zend_string_copy(event->runtime_value));
-        if (event->comparison_is_null) add_assoc_null(&comparison, "comparison_value");
-        else add_assoc_str(&comparison, "comparison_value", zend_string_copy(event->comparison_value));
-        add_assoc_string(&comparison, "provenance_operand", (char *) event->provenance_operand);
         add_assoc_long(&comparison, "line", event->line);
         array_init(&context);
         add_assoc_bool(&context, "attributed", event->attributed);
@@ -1732,7 +2274,8 @@ PHP_MINIT_FUNCTION(hookphuzz_opcode)
         || zend_get_user_opcode_handler(ZEND_TYPE_CHECK) != NULL
         || zend_get_user_opcode_handler(ZEND_JMPZ) != NULL
         || zend_get_user_opcode_handler(ZEND_JMPNZ) != NULL
-        || zend_get_user_opcode_handler(ZEND_SWITCH_STRING) != NULL) return FAILURE;
+        || zend_get_user_opcode_handler(ZEND_SWITCH_STRING) != NULL
+        || zend_get_user_opcode_handler(ZEND_IN_ARRAY) != NULL) return FAILURE;
     REGISTER_INI_ENTRIES();
     zend_observer_fcall_register(hookphuzz_observer_init);
     if (zend_set_user_opcode_handler(ZEND_FETCH_R, hookphuzz_fetch_handler) != SUCCESS
@@ -1761,7 +2304,8 @@ PHP_MINIT_FUNCTION(hookphuzz_opcode)
         || zend_set_user_opcode_handler(ZEND_TYPE_CHECK, hookphuzz_null_check_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_JMPZ, hookphuzz_bool_not_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_JMPNZ, hookphuzz_bool_not_handler) != SUCCESS
-        || zend_set_user_opcode_handler(ZEND_SWITCH_STRING, hookphuzz_switch_string_handler) != SUCCESS) return FAILURE;
+        || zend_set_user_opcode_handler(ZEND_SWITCH_STRING, hookphuzz_switch_string_handler) != SUCCESS
+        || zend_set_user_opcode_handler(ZEND_IN_ARRAY, hookphuzz_in_array_handler) != SUCCESS) return FAILURE;
     return SUCCESS;
 }
 
@@ -1794,6 +2338,7 @@ PHP_MSHUTDOWN_FUNCTION(hookphuzz_opcode)
     if (zend_get_user_opcode_handler(ZEND_JMPZ) == hookphuzz_bool_not_handler) zend_set_user_opcode_handler(ZEND_JMPZ, NULL);
     if (zend_get_user_opcode_handler(ZEND_JMPNZ) == hookphuzz_bool_not_handler) zend_set_user_opcode_handler(ZEND_JMPNZ, NULL);
     if (zend_get_user_opcode_handler(ZEND_SWITCH_STRING) == hookphuzz_switch_string_handler) zend_set_user_opcode_handler(ZEND_SWITCH_STRING, NULL);
+    if (zend_get_user_opcode_handler(ZEND_IN_ARRAY) == hookphuzz_in_array_handler) zend_set_user_opcode_handler(ZEND_IN_ARRAY, NULL);
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
@@ -1873,7 +2418,7 @@ PHP_MINFO_FUNCTION(hookphuzz_opcode)
 {
     php_info_print_table_start();
     php_info_print_table_header(2, "hookphuzz_opcode support", "enabled");
-    php_info_print_table_row(2, "configured user opcodes", "ZEND_FETCH_R, ZEND_FETCH_FUNC_ARG, ZEND_FETCH_OBJ_R, ZEND_FETCH_DIM_R, ZEND_FETCH_DIM_FUNC_ARG, ZEND_FE_RESET_R, ZEND_FE_FETCH_R, ZEND_ASSIGN_DIM, ZEND_FETCH_IS, ZEND_FETCH_DIM_IS, ZEND_ISSET_ISEMPTY_DIM_OBJ, ZEND_RETURN, ZEND_RETURN_BY_REF, ZEND_COALESCE, ZEND_QM_ASSIGN, ZEND_CAST, ZEND_ASSIGN, ZEND_JMP_SET, ZEND_IS_EQUAL, ZEND_IS_NOT_EQUAL, ZEND_IS_IDENTICAL, ZEND_IS_NOT_IDENTICAL, ZEND_BOOL_NOT, ZEND_TYPE_CHECK, ZEND_JMPZ, ZEND_JMPNZ, ZEND_SWITCH_STRING");
+    php_info_print_table_row(2, "configured user opcodes", "ZEND_FETCH_R, ZEND_FETCH_FUNC_ARG, ZEND_FETCH_OBJ_R, ZEND_FETCH_DIM_R, ZEND_FETCH_DIM_FUNC_ARG, ZEND_FE_RESET_R, ZEND_FE_FETCH_R, ZEND_ASSIGN_DIM, ZEND_FETCH_IS, ZEND_FETCH_DIM_IS, ZEND_ISSET_ISEMPTY_DIM_OBJ, ZEND_RETURN, ZEND_RETURN_BY_REF, ZEND_COALESCE, ZEND_QM_ASSIGN, ZEND_CAST, ZEND_ASSIGN, ZEND_JMP_SET, ZEND_IS_EQUAL, ZEND_IS_NOT_EQUAL, ZEND_IS_IDENTICAL, ZEND_IS_NOT_IDENTICAL, ZEND_BOOL_NOT, ZEND_TYPE_CHECK, ZEND_JMPZ, ZEND_JMPNZ, ZEND_SWITCH_STRING, ZEND_IN_ARRAY");
     php_info_print_table_row(2, "artifact output", HOOKPHUZZ_ARTIFACT_DIR);
     php_info_print_table_row(2, "event limit per request", "65536");
     php_info_print_table_end();

@@ -18,6 +18,7 @@ from hook_energy.seed_generation.online_common import _write_exclusive_json
 from online_linked.coordination.errors import OnlineLinkedError, ReplayArtifactError
 from online_linked.coordination.probe_config import (
     apply_probe_value,
+    flipped_guard_keys,
     load_correlated_probe_artifacts,
     numeric_retry_fields,
     probe_paths,
@@ -32,7 +33,12 @@ from online_linked.coordination.probe_proposals import (
     probe_proposals,
     proposal_result,
 )
-from online_linked.coordination.probe_results import match_probe_parameters, reveals_unknown_parameter
+from online_linked.coordination.probe_results import (
+    function_guard_flipped,
+    function_guard_progress,
+    match_probe_parameters,
+    reveals_unknown_parameter,
+)
 from online_linked.coordination.request_matching import (
     _is_ajax,
     _method_parameter_key,
@@ -717,6 +723,16 @@ class ProbeRunner:
         if retry_fields:
             # Children built from this request keep these values in the published config.
             probe_evidence["numeric_retry_fields"] = retry_fields
+        guard_key = probe.get("guard_key")
+        # Only a guard this trace really flipped is recorded: a probe accepted for a new field alone
+        # leaves its guard open to a later round.
+        just_flipped = guard_key is not None and function_guard_flipped(
+            probe_zend, guard_key, probe.get("expected_result"),
+        )
+        flipped = flipped_guard_keys([evidence, {"flipped_guard_keys": [guard_key] if just_flipped else []}])
+        if flipped:
+            # A key flipped in this request chain is never flipped back by a descendant.
+            probe_evidence["flipped_guard_keys"] = flipped
         try:
             probe_result = self._host.converge_fn(
                 raw_report={"suggested_seeds": [dict(probe_item)]},
@@ -744,11 +760,23 @@ class ProbeRunner:
             all_probe_parameters.extend(observed_parameters)
         if not all_probe_parameters:
             return self._finish_probe_failure(parent, evidence, attempt, "PROBE_NO_CORRELATED_READ", deadline)
-        if probe.get("probe_value") is not None and not reveals_unknown_parameter(
-            all_probe_parameters, parent.get("known_parameters"),
+        if probe.get("probe_value") is not None and (
+            probe.get("guard_ambiguous") is True
+            or not reveals_unknown_parameter(all_probe_parameters, parent.get("known_parameters"))
         ):
-            # Only new reads justify a version that changes a value the parent already sends.
-            return self._finish_probe_failure(parent, evidence, attempt, "NUMERIC_PROBE_NO_NEW_PARAMETER", deadline)
+            # Only new reads justify a version that changes a value the parent already sends,
+            # or a function guard flipped the intended way past which the callback goes further.
+            # A guard on an ambiguous value match is proven only by its own flip: a new read alone
+            # does not show that this field, rather than another sent "fuzz", reached the call.
+            if guard_key is None:
+                return self._finish_probe_failure(parent, evidence, attempt, "NUMERIC_PROBE_NO_NEW_PARAMETER", deadline)
+            previous_zend = evidence.get("zend")
+            if not isinstance(previous_zend, Mapping) or not function_guard_progress(
+                previous_zend, probe_zend, guard_key, probe.get("expected_result"),
+            ):
+                return self._finish_probe_failure(
+                    parent, evidence, attempt, "FUNCTION_GUARD_PROBE_NOT_FLIPPED", deadline,
+                )
         match = match_probe_parameters(probe, probe_parameters, all_probe_parameters, ajax=_is_ajax(parent))
         matching, trace_parameters = match.matching, match.trace_parameters
         pending_matching, unexpected = match.pending_matching, match.unexpected

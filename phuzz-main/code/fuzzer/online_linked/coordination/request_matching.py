@@ -472,4 +472,6 @@ def probe_context_key(
         str(probe.get("canonical_callback") or parent.get("canonical_callback") or ""),
         str(probe.get("request_method") or parent.get("resolved_method") or "").upper(),
         input_hash,
+        # Several values may flip one function guard on the same field: each is its own probe.
+        *([probe["guard_key"], str(probe.get("probe_value"))] if probe.get("guard_key") is not None else []),
     ], separators=(",", ":"))
