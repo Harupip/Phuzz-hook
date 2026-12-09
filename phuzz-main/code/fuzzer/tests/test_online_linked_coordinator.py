@@ -706,13 +706,16 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
     def _guard_chain_campaign(
         self, root: Path, *, guards=("cn_param", "cn_nonce"), nonce_callback="fixture_callback",
         probe_status=200, deadline=None, send_cost=0.0, version_cap=None, v2_replay_unread=(),
-        send_cost_by_run_id=None, numeric_gates=None,
+        send_cost_by_run_id=None, numeric_gates=None, evidence_origin=None, missing_status=None,
     ):
         """Cookie Notice shape: PHP evaluates isset(action, cn_param, cn_nonce) left to right
         and stops at the first absent field, so each request reveals one more guard.
 
         ``numeric_gates`` ({field: guards}) adds a WPForms-shaped gate after the chain:
-        ``if (empty(absint($_POST[field]))) die;`` then the guards behind it."""
+        ``if (empty(absint($_POST[field]))) die;`` then the guards behind it.
+        ``missing_status`` is the status of a request stopped at an absent guard (SiteOrigin:
+        ``wp_die(..., 400)``); ``evidence_origin`` marks the v0 evidence (``"v0_gate"`` gives a
+        callback_baseline_v1 chain, where that status decides the child replay)."""
         log: list[str] = []
         coordinator, parent, _, _ = self.make_probe_context(root, log, names=("cn_param",))
         if version_cap is not None:
@@ -751,6 +754,8 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 # absint("fuzz") and absint("probe") are 0: only a positive number opens the rest.
                 if passed and str(body.get(gate, "")).isdigit() and int(body[gate]) > 0:
                     passed = walk(behind)
+            if not passed and missing_status is not None:
+                status = missing_status
             request = {
                 "request_id": request_id, "run_id": run_id, "legacy_run_id": run_id,
                 "target_plugin": "fixture", "http_method": method, "response": {"status_code": status},
@@ -799,11 +804,12 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                     query = dict(parse_qsl(urlsplit(prepared.url).query))
                     body = dict(parse_qsl(raw_body))
                     status = probe_status if "cn_nonce" in body else 200
-                    sends.append({"run_id": run_id, "query": query, "body": body, "status": status})
                     coordinator.clock.now += (send_cost_by_run_id or {}).get(run_id, send_cost)
                     log.append(f"send:{run_id}")
                     request, zend = php(request_id, run_id, prepared.method, query, body,
                                         str(kwargs["expected"].get("auth_context") or ""), status)
+                    status = request["response"]["status_code"]
+                    sends.append({"run_id": run_id, "query": query, "body": body, "status": status})
                     (requests_dir / f"{request_id}.json").write_text(json.dumps(request), encoding="utf-8")
                     (zend_dir / f"{request_id}.json").write_text(json.dumps(zend), encoding="utf-8")
                     return type("Response", (), {"status_code": status})()
@@ -820,8 +826,134 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                             parent["auth_context"], 200)
         evidence = {"request_name": "req-v0.json", "request": request, "zend_name": "req-v0.json",
                     "zend": zend, "request_id": "req-v0", "worker_run_id": "run-v0"}
+        if evidence_origin is not None:
+            evidence["evidence_origin"] = evidence_origin
         coordinator.advance_online_version(evidence, deadline=deadline)
         return coordinator, log, sends
+
+    def _v1_events(self, coordinator, kind="CHILD_REPLAY"):
+        return [e for e in coordinator.state["events"] if e.get("kind") == kind and e.get("version") == "v1"]
+
+    def test_callback_baseline_400_replay_still_probes_its_unsent_guard(self):
+        # SiteOrigin shape: if (empty($_POST['widget'])) wp_die(..., 400). The callback ran with a verified
+        # identity, so its trace is valid evidence of the next guard even though the response is 400;
+        # without the probe the field behind that guard is never found and the callback is never fuzzed.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), evidence_origin="v0_gate", missing_status=400,
+            )
+            versions = {version["version"]: version for version in coordinator.state["versions"]}
+            v1_replay = [send for send in sends if send["run_id"].endswith("-v1-replay")]
+            self.assertEqual([send["status"] for send in v1_replay], [400])
+            self.assertEqual(set(v1_replay[0]["body"]), {"action", "cn_param"})
+            self.assertEqual(versions["v1"]["replay_result"]["verification_policy"], "callback_baseline_v1")
+            probes = [send for send in sends if "-probe-" in send["run_id"]]
+            self.assertEqual([set(probe["body"]) for probe in probes], [{"action", "cn_param", "cn_nonce"}], sends)
+            self.assertTrue(versions["v2"]["replay_result"]["passed"])
+            self.assertEqual(versions["v2"]["replay_result"]["response_status"], 200)
+            self.assertEqual(coordinator._active_version, "v2")
+            self.assertEqual(log.count("worker_start"), 1)
+            # A 400 is never PASS: v1 keeps passed=False (what the exporter checks) and gets no worker.
+            self.assertFalse(versions["v1"]["replay_result"]["passed"])
+            self.assertEqual(versions["v1"]["status"], "guard_unverified")
+            self.assertNotEqual(versions["v1"]["worker_status"], "started")
+            self.assertFalse([e for e in self._v1_events(coordinator) if e.get("status") == "PASS"])
+            self.assertIsNone(coordinator.state["terminal_status"])
+
+    def test_callback_baseline_400_replay_leaves_no_probe_rows_on_the_unverified_child(self):
+        # A 400 trace can read several unsent fields; only one is probed, the rest stay queued on v1.
+        # v1 can never pass a gate again (its replay is the 400), so a later drain that restarts it
+        # would stop the verified v2 worker and end the campaign. Its rows must not survive.
+        original = OnlineLinkedCoordinator._run_pending_probe
+
+        def run_pending_probe(coordinator, **kwargs):
+            if kwargs["parent"]["version"] == "v1":
+                coordinator.state.setdefault("pending_probe_queue", []).append({
+                    "parent_version": "v1", "dedupe_key": "sibling",
+                    "candidate": {"name": "cn_sibling", "source": "POST", "location": "form"},
+                    "convergence": {}, "evidence": {},
+                })
+            return original(coordinator, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            OnlineLinkedCoordinator, "_run_pending_probe", run_pending_probe,
+        ):
+            coordinator, log, _ = self._guard_chain_campaign(Path(tmp), evidence_origin="v0_gate", missing_status=400)
+            self.assertEqual(coordinator._active_version, "v2")
+            self.assertFalse([row for row in coordinator.state.get("pending_probe_queue", [])
+                              if row.get("parent_version") == "v1"])
+            self.assertTrue([e for e in self._v1_events(coordinator, "PARAMETER_PROBE")
+                             if e.get("status") == "SKIPPED" and e.get("reason") == "PARENT_NOT_VERIFIED"])
+            coordinator._drain_pending_probes()
+            self.assertEqual(coordinator._active_version, "v2")
+            self.assertEqual(log.count("worker_start"), 1)
+            self.assertIsNone(coordinator.state["terminal_status"])
+
+    def test_callback_baseline_400_replay_with_400_descendant_defers_as_before(self):
+        # The probe opens cn_nonce but its child replay is also 400: no descendant passes, so nothing
+        # is handed off and the outcome is the old deferral (approach A does not follow 4xx chains).
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, _ = self._guard_chain_campaign(
+                Path(tmp), evidence_origin="v0_gate", missing_status=400, probe_status=400,
+            )
+            versions = {version["version"]: version for version in coordinator.state["versions"]}
+            self.assertEqual(coordinator.state["terminal_status"], "PARTIAL")
+            self.assertEqual(coordinator.state["terminal_reason"], "GUARD_SATISFACTION_UNKNOWN")
+            self.assertEqual(versions["v1"]["worker_status"], "not_started_guard_unverified")
+            self.assertFalse(versions["v2"]["replay_result"]["passed"])
+            self.assertNotIn("worker_start", log)
+
+    def test_callback_baseline_400_replay_without_new_guard_defers_as_before(self):
+        # The v1 replay stops at cn_nonce (400), but that guard belongs to another callback: nothing to
+        # probe, so the outcome is the old one (no worker for an unproven guard).
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), evidence_origin="v0_gate", missing_status=400, nonce_callback="other_callback",
+            )
+            self.assertFalse([send for send in sends if "-probe-" in send["run_id"] and "cn_nonce" in send["body"]])
+            versions = {version["version"]: version for version in coordinator.state["versions"]}
+            self.assertEqual(coordinator.state["terminal_status"], "PARTIAL")
+            self.assertEqual(coordinator.state["terminal_reason"], "GUARD_SATISFACTION_UNKNOWN")
+            self.assertEqual(versions["v1"]["worker_status"], "not_started_guard_unverified")
+            self.assertEqual(versions["v1"]["terminal_reason"], "GUARD_SATISFACTION_UNKNOWN")
+            self.assertNotIn("worker_start", log)
+            self.assertEqual([(e["status"], e["reason"]) for e in self._v1_events(coordinator)],
+                             [("DEFERRED", "GUARD_SATISFACTION_UNKNOWN")])
+            # A 4xx child whose round sends nothing says why, so a stuck callback can be diagnosed.
+            self.assertEqual([(e["status"], e["reason"]) for e in self._v1_events(coordinator, "REPLAY_GUARD_DISCOVERY")],
+                             [("STOPPED", "NO_PROBE")])
+
+    def test_callback_baseline_400_replay_discovery_terminal_status_is_kept(self):
+        # A discovery round that ends the campaign (container gone, NOT_VERIFIED) must not be relabelled
+        # as an unknown guard: the real stop reason is what the operator needs.
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def discover(coordinator, child, evidence, *, deadline, running_parent=None):
+                calls.append(child["version"])
+                coordinator.state.update(terminal_status="NOT_VERIFIED", terminal_reason="DISCOVERY_STOPPED")
+                return child
+
+            with patch.object(OnlineLinkedCoordinator, "_discover_replay_guards", discover):
+                coordinator, log, _ = self._guard_chain_campaign(
+                    Path(tmp), evidence_origin="v0_gate", missing_status=400,
+                )
+            self.assertEqual(calls, ["v1"])
+            self.assertEqual(coordinator.state["terminal_status"], "NOT_VERIFIED")
+            self.assertEqual(coordinator.state["terminal_reason"], "DISCOVERY_STOPPED")
+            self.assertNotIn("worker_start", log)
+
+    def test_non_ajax_400_child_still_defers(self):
+        # Replay guard discovery is AJAX-only; a non-AJAX 400 child keeps the old deferral.
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "online_linked.coordination.worker_runner._is_ajax", return_value=False,
+        ):
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), evidence_origin="v0_gate", missing_status=400,
+            )
+            self.assertFalse([send for send in sends if "-probe-" in send["run_id"] and "cn_nonce" in send["body"]])
+            self.assertEqual(coordinator.state["terminal_reason"], "GUARD_SATISFACTION_UNKNOWN")
+            self.assertNotIn("worker_start", log)
 
     def test_ajax_child_replay_probes_missing_guard_before_worker_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -8948,6 +9080,57 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
 
         return coordinator, v0, discover
 
+    def _method_probe_round(self, tmp, status):
+        coordinator, v0, discover = self._guard_round(tmp)
+        v0["status"] = status
+        method_probe = {"name": "", "source": "POST", "location": "form", "method_probe": True,
+                        "probe_method": "POST", "request_method": "GET", "request_id": "req-v0"}
+        calls = []
+
+        def converge(**kwargs):
+            calls.append(kwargs)
+            # SiteOrigin manage: a GET replay reaches empty($_POST['widget']), a POST field the
+            # request could never carry, so the trace proposes a POST method probe, no unsent guard.
+            return {
+                "status": "CONTINUE",
+                "observed_parameters": [{"name": "widget", "source": "POST", "location": "form",
+                                         "candidate_reason": "method_transition_required"}],
+                "pending_probes": [dict(method_probe)],
+            }
+
+        coordinator.converge_fn = converge
+        sent = []
+
+        def probe(**kwargs):
+            sent.append(dict(kwargs["probe"]))
+            return None
+
+        discover(probe)
+        coordinator.converge_calls = calls
+        return coordinator, sent
+
+    def test_guard_round_sends_method_probe_from_a_guard_unverified_child(self):
+        # The 4xx child stopped at a POST field on a GET request: only a POST request can show the
+        # field and get past the guard, so the round must send the trace's method probe.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, sent = self._method_probe_round(tmp, "guard_unverified")
+            # Its GET came back 4xx, so GET is not proven: converge may build the POST probe from a
+            # runtime-observed GET seed (it refuses that switch for a GET that passed).
+            self.assertEqual([call.get("method_unverified") for call in coordinator.converge_calls], [True])
+            self.assertEqual([probe.get("method_probe") for probe in sent], [True])
+            self.assertTrue(any(
+                event.get("kind") == "REPLAY_GUARD_DISCOVERY" and event.get("reason") == "METHOD_TRANSITION"
+                for event in coordinator.state["events"]
+            ))
+
+    def test_guard_round_keeps_method_probe_to_worker_poll_for_a_passed_child(self):
+        # A passed child's worker already reports its POST accesses; the replay round leaves them alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, sent = self._method_probe_round(tmp, "replay_pass")
+            self.assertFalse([probe for probe in sent if probe.get("method_probe")])
+            self.assertTrue(coordinator.converge_calls)
+            self.assertFalse(any(call.get("method_unverified") for call in coordinator.converge_calls))
+
     def test_guard_round_skips_covered_queue_rows_one_checkpoint_at_a_time(self):
         """Each skipped queue row is its own checkpoint, and it saves the remaining rows in order.
 
@@ -8982,6 +9165,45 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertEqual([row["candidate"]["name"] for row in coordinator.state["pending_probe_queue"]], ["d"])
             self.assertEqual(target["version"], "v1")
             self.assertEqual(v0["worker_status"], "not_started_superseded")
+
+    def _running_parent_queue_round(self, tmp, child_method):
+        """SiteOrigin manage: running v0 queued a deferred POST method probe, then the gate round
+        adopted a descendant. Queue rows sit on the running parent ("vR"), not on a superseded one."""
+        def parameter(name):
+            return {"name": name, "source": "POST", "location": "form", "request_id": "req-v0"}
+
+        method_probe = {"name": "", "source": "POST", "location": "form", "method_probe": True,
+                        "probe_method": "POST", "request_method": "GET", "request_id": "req-v0"}
+        coordinator, v0, discover = self._guard_round(
+            tmp, running_parent={"version": "vR"}, child_parameters=[parameter("widget")],
+            # Only the seed's method matters here: the descendant's request has (not) made the transition.
+            child_fields={"evidence_origin": "v0_gate", "seed_item": {"seed": {"method": child_method}}},
+        )
+        coordinator.state["pending_probe_queue"] = [
+            {"parent_version": "vR", "candidate": dict(method_probe)},
+            {"parent_version": "vR", "candidate": parameter("widget")},
+            {"parent_version": "vR", "candidate": parameter("other")},
+        ]
+        target = discover()
+        return coordinator, target
+
+    def test_guard_round_drops_running_parent_rows_its_post_descendant_covers(self):
+        # Left queued, the drain stops the handed-off descendant to restart the parent, re-sends the
+        # method probe (NO_SEMANTIC_PROGRESS) and the parent, with nothing to fuzz, ends the campaign
+        # EMPTY_FUZZ_EVIDENCE_INCOMPLETE (run so-widgets-bundle-20261209T080939Z).
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, target = self._running_parent_queue_round(tmp, "POST")
+            self.assertEqual(target["version"], "v1")
+            self.assertEqual([(row["candidate"]["name"], row["candidate"].get("method_probe"))
+                              for row in coordinator.state["pending_probe_queue"]], [("other", None)])
+
+    def test_guard_round_keeps_running_parent_method_probe_for_a_get_descendant(self):
+        # A GET descendant has not made the method transition: the probe still has work to do.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, _ = self._running_parent_queue_round(tmp, "GET")
+            self.assertEqual([(row["candidate"]["name"], row["candidate"].get("method_probe"))
+                              for row in coordinator.state["pending_probe_queue"]],
+                             [("", True), ("other", None)])
 
     def test_guard_round_resets_discovery_flag_when_probe_raises(self):
         """A failing guard probe still clears the discovery flag (the finally clause).

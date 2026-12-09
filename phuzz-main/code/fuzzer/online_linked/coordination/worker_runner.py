@@ -281,33 +281,39 @@ class WorkerRunner:
                 "probe_id": None, "parameter": None, "timing": dict(replay_result["timing"]),
             })
 
-        if replay_passed and non_success_response:
-            child["status"] = "guard_unverified"
-            child["worker_status"] = "not_started_guard_unverified"
-            child["terminal_reason"] = "GUARD_SATISFACTION_UNKNOWN"
-            if not self._host._replay_discovery_active:
-                self._host.state.update(terminal_status="PARTIAL", terminal_reason="GUARD_SATISFACTION_UNKNOWN")
-            record_replay_event("DEFERRED", "GUARD_SATISFACTION_UNKNOWN")
-            self._host._write_state()
-            return False
-
         if replay_passed:
-            child["status"] = "replay_pass"
-            child["terminal_reason"] = ""
+            if non_success_response:
+                # The response never counts as a pass, but the callback ran with a verified identity,
+                # so its trace still shows the guards it stopped at (SiteOrigin: empty($_POST['widget'])
+                # then wp_die(..., 400)). Only a descendant whose own replay passes is handed off.
+                child["status"] = "guard_unverified"
+                child["worker_status"] = "not_started_guard_unverified"
+                child["terminal_reason"] = "GUARD_SATISFACTION_UNKNOWN"
+            else:
+                child["status"] = "replay_pass"
+                child["terminal_reason"] = ""
             self._host._write_state()
-            if self._host._replay_discovery_active:
+            if self._host._replay_discovery_active and not non_success_response:
                 # The caller hands off once, after choosing among verified children.
                 self._host._replay_evidence[version_name] = {**baseline, "evidence_origin": "child_replay"}
                 return True
-            if _is_ajax(child):
+            target = child
+            if _is_ajax(child) and not self._host._replay_discovery_active:
                 target = self._host._discover_replay_guards(
                     child, {**baseline, "evidence_origin": "child_replay"}, deadline=deadline,
                     running_parent=parent,
                 )
+            if non_success_response and target is child:
+                if not self._host._replay_discovery_active and not self._host.state.get("terminal_status"):
+                    self._host.state.update(terminal_status="PARTIAL", terminal_reason="GUARD_SATISFACTION_UNKNOWN")
+                record_replay_event("DEFERRED", "GUARD_SATISFACTION_UNKNOWN")
+                self._host._write_state()
+                return False
+            if _is_ajax(child):
                 if self._host.state.get("terminal_status") in {"NOT_VERIFIED", "VULN_FOUND"} or not self._host._active_container:
                     child["worker_status"] = "not_started_parent_exited"
                     child["terminal_reason"] = str(self._host.state.get("terminal_reason") or "PARENT_WORKER_EXITED")
-                    record_replay_event("PASS", child["terminal_reason"])
+                    record_replay_event("DEFERRED" if non_success_response else "PASS", child["terminal_reason"])
                     self._host._write_state()
                     return False
                 if deadline is not None and self._host._deadline is not None:

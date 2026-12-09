@@ -263,6 +263,8 @@ class GateRunner:
                     candidate_key=None,
                     runtime_cookie_probes=self._host.runtime_cookie_probes,
                     probe_unsent_guards=True,
+                    # A 4xx GET child did not prove GET; a passed one keeps its method.
+                    method_unverified=current.get("status") == "guard_unverified",
                 )
             except (OSError, RuntimeError, ValueError) as exc:
                 self._host._record_event({
@@ -272,6 +274,14 @@ class GateRunner:
                 })
                 break
             probes, reason, numeric_seeds = unsent_guard_probes(result), "UNSENT_GUARD", None
+            if not probes and current.get("status") == "guard_unverified":
+                # A 4xx GET child stopped at a $_POST field (SiteOrigin: empty($_POST['widget'])):
+                # only a POST request can carry it. A passed child's worker reports these itself.
+                probes = [
+                    dict(row) for row in (result.get("pending_probes") or [])
+                    if isinstance(row, Mapping) and row.get("method_probe") is True
+                ][:1]
+                reason = "METHOD_TRANSITION"
             if not probes:
                 try:
                     numeric_seeds, probes = self.numeric_retry_probes(current, evidence, raw_report, result)
@@ -283,6 +293,12 @@ class GateRunner:
                     break
                 reason = "NUMERIC_RETRY"
             if not probes:
+                if current.get("status") == "guard_unverified":
+                    # This child ends PARTIAL; say the round found nothing to send.
+                    self._host._record_event({
+                        "kind": "REPLAY_GUARD_DISCOVERY", "status": "STOPPED", "reason": "NO_PROBE",
+                        "version": version_name, "request_id": evidence.get("request_id"),
+                    })
                 break
             self._host._record_event({
                 "kind": "REPLAY_GUARD_DISCOVERY", "status": "PENDING", "reason": reason,
@@ -322,9 +338,18 @@ class GateRunner:
                 str(version.get("version")) for version in self._host.state["versions"]
                 if version.get("worker_status") == "not_started_superseded"
             }
+            if running_parent is not None:
+                superseded.add(str(running_parent.get("version")))  # it hands off to the descendant
+            transitioned = str(((next_child.get("seed_item") or {}).get("seed") or {}).get("method") or "").upper() == "POST"
+
+            def is_covered(candidate: Mapping[str, Any]) -> bool:
+                if candidate.get("method_probe") is True:
+                    return transitioned  # the descendant already sends POST
+                return _parameter_key(candidate) in covered
+
             queue = self._host.state.get("pending_probe_queue", [])
             for row in [row for row in queue if row.get("parent_version") in superseded
-                        and _parameter_key(row.get("candidate") or {}) in covered]:
+                        and is_covered(row.get("candidate") or {})]:
                 # Otherwise a later drain would stop the descendant to restart this version.
                 queue.remove(row)
                 self._host._record_event({
@@ -333,12 +358,26 @@ class GateRunner:
                     "candidate": dict(row.get("candidate") or {}),
                 })
             self._host._record_event({
-                "kind": "CHILD_REPLAY", "status": "PASS", "reason": current["terminal_reason"],
+                # A 4xx/5xx child is searched for guards but never passes.
+                "kind": "CHILD_REPLAY",
+                "status": "DEFERRED" if current.get("status") == "guard_unverified" else "PASS",
+                "reason": current["terminal_reason"],
                 "hook_name": current.get("hook_name"), "version": version_name,
                 "probe_id": None, "parameter": None,
                 "timing": dict((current.get("replay_result") or {}).get("timing") or {}),
             })
             current, evidence = next_child, next_evidence
+        if child.get("status") == "guard_unverified":
+            # A 4xx/5xx child can never pass a gate again: a drain that restarted it for a queued
+            # sibling probe would stop the handed-off descendant and end the campaign.
+            queue = self._host.state.get("pending_probe_queue", [])
+            for row in [row for row in queue if row.get("parent_version") == child["version"]]:
+                queue.remove(row)
+                self._host._record_event({
+                    "kind": "PARAMETER_PROBE", "status": "SKIPPED", "reason": "PARENT_NOT_VERIFIED",
+                    "version": row.get("parent_version"), "request_id": (row.get("candidate") or {}).get("request_id"),
+                    "candidate": dict(row.get("candidate") or {}),
+                })
         return current
 
     def numeric_retry_probes(

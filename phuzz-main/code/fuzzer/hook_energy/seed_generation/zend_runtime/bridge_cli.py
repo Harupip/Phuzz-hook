@@ -297,11 +297,14 @@ def converge_iteration(
     candidate_key: str | None = None,
     runtime_cookie_probes: bool = False,
     probe_unsent_guards: bool = False,
+    method_unverified: bool = False,
 ) -> dict[str, Any]:
     """Correlate one replay and materialize its direct runtime discoveries.
 
     With ``probe_unsent_guards`` (AJAX), an isset()/empty() guard on a new GET/POST
     field this request never sent becomes a probe proposal instead of accepted input.
+    With ``method_unverified`` the replayed GET got a non-success response, so it does
+    not prove GET and a POST read may still become a GET-to-POST method probe.
     """
     raw_report, pass_run_summary = _filter_iteration_inputs(
         raw_report,
@@ -441,6 +444,7 @@ def converge_iteration(
     elif pending_candidates and candidate.get("entrypoint_type") == "ajax":
         merged, pending_probes = _materialize_ajax_runtime_probes(
             raw_for_iteration, pending_candidates, runtime_cookie_probes=runtime_cookie_probes,
+            method_unverified=method_unverified,
         )
         query = seed.get("query_params") if isinstance(seed, Mapping) else None
         if isinstance(query, Mapping) and "action" in query and "action" in candidate.get("fixed_bootstrap", {}):
@@ -629,6 +633,7 @@ def _materialize_ajax_runtime_probes(
     candidates: Sequence[Mapping[str, Any]],
     *,
     runtime_cookie_probes: bool = False,
+    method_unverified: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Create one replay-only probe seed per flat runtime candidate."""
     items = report.get("suggested_seeds")
@@ -662,7 +667,7 @@ def _materialize_ajax_runtime_probes(
         seen.add(identity)
         seed = deepcopy(dict(raw_seed))
         if source == "POST" and str(seed.get("method") or "").upper() == "GET":
-            if seed.get("method_source") != "bootstrap_probe":
+            if seed.get("method_source") != "bootstrap_probe" and not method_unverified:
                 continue
             seed.update({
                 "method": "POST", "resolved_method": "POST", "candidate_methods": ["POST"],

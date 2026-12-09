@@ -190,6 +190,26 @@ class ZendDiscoveryTests(unittest.TestCase):
         self.assertEqual(probes, [])
         self.assertEqual(merged["suggested_seeds"], [])
 
+    def test_ajax_runtime_get_that_failed_its_guard_still_gets_a_post_method_probe(self) -> None:
+        # SiteOrigin manage: the child's GET ran the callback (runtime_observed) but died 400 at
+        # empty($_POST['widget']). A 4xx GET proves nothing, and only a POST can carry the field.
+        raw = self.raw_seed_item()
+        raw["seed"].update({
+            "method": "GET", "resolved_method": "GET", "method_source": "runtime_observed",
+            "body": {}, "query_params": {"action": "demo_fetch_items", "_wpnonce": "FUZZ"},
+            "fixed_params": ["action"],
+        })
+        method_probe = {"name": "", "source": "POST", "location": "form", "method_probe": True}
+        merged, probes = _materialize_ajax_runtime_probes(
+            {"suggested_seeds": [raw]}, [method_probe], method_unverified=True,
+        )
+        self.assertEqual([probe.get("method_probe") for probe in probes], [True])
+        post = merged["suggested_seeds"][0]["seed"]
+        self.assertEqual(post["method"], "POST")
+        self.assertEqual(post["method_transition"], {"from": "GET", "to": "POST"})
+        self.assertEqual(post["query_params"]["_wpnonce"], "FUZZ")
+        self.assertEqual(post["body"], {"action": "demo_fetch_items"})
+
     def test_ajax_empty_get_bootstrap_has_one_post_method_probe(self) -> None:
         raw = self.raw_seed_item()
         raw["seed"].update({
