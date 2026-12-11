@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ class ComparisonPromptTests(unittest.TestCase):
             paths = create_batch(Path(directory))
             batch_dir = paths["chosen"].parent.parent
             with patch("sys.stdin.isatty", return_value=True), patch(
-                "builtins.input", side_effect=["y", "1", str(paths["reference"])]
+                "builtins.input", side_effect=["y", "1", "1", str(paths["reference"])]
             ):
                 self.assertEqual(main(["--prompt-batch", str(batch_dir)]), 0)
             report = json.loads((batch_dir / "config-comparison.json").read_text())
@@ -59,10 +60,113 @@ class ComparisonPromptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             paths = create_batch(Path(directory))
             batch_dir = paths["chosen"].parent.parent
-            for answers, expected in [(["y", "99"], 2), (["y", "oops"], 2), (["y", ""], 0), (["y", "1", ""], 0), ([EOFError()], 0)]:
+            for answers, expected in [
+                (["y", "x"], 2), (["y", "3"], 2), (["y", ""], 0),
+                (["y", "1", "99"], 2), (["y", "1", "oops"], 2), (["y", "1", ""], 0), (["y", "1", "1", ""], 0),
+                ([EOFError()], 0),
+            ]:
                 with self.subTest(answers=answers), patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=answers):
                     self.assertEqual(main(["--prompt-batch", str(batch_dir)]), expected)
             self.assertFalse((batch_dir / "config-comparison.json").exists())
+
+
+class ParamDiffPromptTests(unittest.TestCase):
+    """Mode 2 of the post-run prompt: where this run's final configs differ from PHUZZ old (experiment) configs.
+
+    It must score the run that just finished, find the experiment folder by plugin slug, and only add
+    report files: batch-state.json is the run's verdict and a diff report is not one.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.run_dir = self.root / "online-linked" / "alpha-20261210T000000Z"
+        self.refs = self.root / "experiment-configs"
+        final = {"target": "http://web/wp-admin/admin-ajax.php", "methods": ["POST"],
+                 "query_params": {"weight": 1, "fixed": ["action"], "fuzz": [], "data": [{"name": "action", "value": "do-a"}]},
+                 "body_params": {"weight": 1, "fixed": [], "fuzz": ["id"], "data": [{"name": "id", "value": "1"}]}}
+        reference = copy.deepcopy(final)
+        reference["body_params"] = {"weight": 1, "fixed": [], "fuzz": ["old_only"], "data": [{"name": "old_only", "value": "fuzz"}]}
+        write_json(self.run_dir / "final-configs" / "fuzzer-config.wp_ajax_do-a.json", final)
+        write_json(self.run_dir / "final-config-summary.json", {"candidates": [{
+            "hook_name": "wp_ajax_do-a", "selected_version": "v1",
+            "exported_configs": [{"version": "v1", "config_path": "fuzzer-config.wp_ajax_do-a.json"}]}]})
+        write_json(self.run_dir / "batch-state.json", {
+            "mode": "online-linked-batch", "plugin_slug": "alpha", "legacy_run_id": self.run_dir.name,
+            "campaign_status": "complete", "candidates": []})
+        write_json(self.refs / "1000-alpha.1.0.zip" / "a" / "fuzzer-config.do-a.json", reference)
+        self.state_before = (self.run_dir / "batch-state.json").read_bytes()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _prompt(self, answers: list[str], extra_args: list[str] | None = None, default_root: Path | None = None) -> int:
+        from config_comparison import online_linked
+
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=answers), \
+                patch.object(online_linked, "DEFAULT_REFERENCES_ROOT", default_root or self.refs), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return online_linked.main(["--prompt-batch", str(self.run_dir), *(extra_args or [])])
+
+    def _assert_nothing_written(self) -> None:
+        self.assertFalse((self.run_dir / "config-param-diff.json").exists())
+        self.assertFalse((self.run_dir / "config-param-diff.md").exists())
+        self.assertEqual((self.run_dir / "batch-state.json").read_bytes(), self.state_before)
+
+    def test_mode_two_writes_diff_for_this_run_and_keeps_batch_state(self) -> None:
+        self.assertEqual(self._prompt(["y", "2"]), 0)
+
+        markdown = (self.run_dir / "config-param-diff.md").read_text(encoding="utf-8")
+        self.assertIn("| `body_params:old_only` (fuzz) | — |", markdown)
+        self.assertIn("| — | `body_params:id` (fuzz) |", markdown)
+        report = json.loads((self.run_dir / "config-param-diff.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["plugins"]["alpha"]["run"], self.run_dir.name)
+        self.assertEqual((self.run_dir / "batch-state.json").read_bytes(), self.state_before)
+
+    def test_missing_experiment_folder_asks_for_a_path_and_enter_cancels(self) -> None:
+        shutil.rmtree(self.refs)
+        self.assertEqual(self._prompt(["y", "2", ""]), 0)
+        self._assert_nothing_written()
+
+    def test_typed_experiment_folder_is_used_when_slug_has_none(self) -> None:
+        typed = self.root / "typed"
+        shutil.move(str(self.refs / "1000-alpha.1.0.zip"), str(typed))
+        self.assertEqual(self._prompt(["y", "2", f'"{typed}"']), 0)
+        self.assertTrue((self.run_dir / "config-param-diff.md").exists())
+
+    def test_two_experiment_folders_for_one_slug_is_ambiguous(self) -> None:
+        shutil.copytree(self.refs / "1000-alpha.1.0.zip", self.refs / "1000-alpha.2.0.zip")
+        self.assertEqual(self._prompt(["y", "2"]), 2)
+        self._assert_nothing_written()
+
+    def test_configured_root_from_env_replaces_the_default(self) -> None:
+        # ONLINE_COMPARE_REFERENCES_DIR reaches Python as --references-root; the repo default must not win.
+        configured = self.root / "moved-experiment"
+        shutil.move(str(self.refs), str(configured))
+        self.assertEqual(self._prompt(["y", "2"], ["--references-root", str(configured)],
+                                      default_root=self.root / "missing-default"), 0)
+        report = json.loads((self.run_dir / "config-param-diff.json").read_text(encoding="utf-8"))
+        self.assertEqual(Path(report["references_dir"]).parent.resolve(), configured.resolve())
+
+    def test_configured_root_that_does_not_exist_fails_without_asking(self) -> None:
+        # A wrong path in phuzz.env is a setup error to fix, not something to paper over with a prompt.
+        self.assertEqual(self._prompt(["y", "2"], ["--references-root", str(self.root / "typo")]), 2)
+        self._assert_nothing_written()
+
+    def test_references_root_needs_prompt_batch(self) -> None:
+        from config_comparison import online_linked
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            online_linked.main(["--compare-final-config", "a.json", "--compare-with", "b.json",
+                                "--references-root", str(self.refs)])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_unfinished_run_is_not_scored(self) -> None:
+        state = json.loads(self.state_before)
+        write_json(self.run_dir / "batch-state.json", {**state, "campaign_status": "running"})
+        self.state_before = (self.run_dir / "batch-state.json").read_bytes()
+        self.assertEqual(self._prompt(["y", "2"]), 2)
+        self._assert_nothing_written()
 
 
 def comparison_config() -> dict:
@@ -426,7 +530,8 @@ class OnlineLinkedConfigComparisonFilesystemTests(unittest.TestCase):
             original_writer = online_linked._write_json_atomic
 
             def write_report_then_fail(path: Path, payload: dict) -> None:
-                if path == paths["report"]:
+                # run_comparison writes to the resolved path; on Windows the temp dir may be an 8.3 short name.
+                if path.resolve() == paths["report"].resolve():
                     original_writer(path, payload)
                     return
                 raise OSError("state replace blocked")

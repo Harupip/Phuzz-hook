@@ -92,11 +92,39 @@ archived under `final-configs/superseded/`. See [export contract](../online_link
 `phuzz.env` controls the optional prompt at the end of a successful online-linked
 run: `ONLINE_COMPARE_PROMPT=1` enables it, `0` disables it (missing key defaults
 to disabled). The checked-in env enables it. In an interactive terminal with
-exported final configs, answer `y`, select a numbered final config from that run,
-then enter the experiment reference JSON path. Relative paths are resolved from
-`phuzz-main/code`; absolute paths are also accepted. Enter cancels at each step.
+exported final configs, answer `y`, then pick a mode:
+
+- `1`: select a numbered final config from that run, then enter the experiment
+  reference JSON path. Relative paths are resolved from `phuzz-main/code`;
+  absolute paths are also accepted.
+- `2`: param diff of the whole run against PHUZZ old configs. The experiment
+  folder is found by plugin slug in `ONLINE_COMPARE_REFERENCES_DIR` from
+  `phuzz.env` (relative to `phuzz-main/code` or absolute; passed to Python as
+  `--references-root`). Empty or missing key uses
+  `<repo>/experiment/02-0day-vulns/configs` (those configs are the unedited
+  output of PHUZZ's `01-analyze-plugin.py`). A configured folder that does not
+  exist is an error (exit 2); when no plugin folder matches, enter a folder path. Writes `config-param-diff.json` and
+  `config-param-diff.md` in the run directory and leaves `batch-state.json`
+  unchanged. Two matching folders are an error (`AMBIGUOUS_REFERENCE`).
+
+Enter cancels at each step.
 Redirected/non-interactive input skips the prompt. Comparison results and errors
 are reported separately and do not change the discovery exit status.
+
+## Param diff of all runs (PHUZZ old vs HookPhuzz)
+
+`benchmark.py` scores the latest completed run of every plugin against the
+experiment configs. Add `--markdown` to also write where the two sides differ:
+per plugin and hook, params on both sides, only PHUZZ old, only HookPhuzz,
+fixed/fuzz differences (with each side's choice) and nonce differences. Neither
+side is treated as correct. From `phuzz-main/code/fuzzer`:
+
+```text
+python -m config_comparison.benchmark --runs output/online-linked --references ../../../experiment/02-0day-vulns/configs --output REPORT.json --markdown REPORT.md
+```
+
+`--markdown` must be outside `--runs`/`--references` and differ from
+`--output`/`--baseline`.
 
 After `online-linked` finishes and exports `final-configs`, inspect that
 directory and choose exactly one final JSON plus exactly one experiment

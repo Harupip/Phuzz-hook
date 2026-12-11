@@ -16,6 +16,7 @@ function Invoke-OnlineLinked {
         [int]$OnlineParallelSeconds = 240,
         [int]$OnlineKeepRuntimeArtifacts = 0,
         [bool]$OnlineComparePrompt = $false,
+        [string]$OnlineCompareReferencesDir = "",
         [Parameter(Mandatory)][string]$OverridePath,
         [Parameter(Mandatory)][string[]]$ComposeArgs
     )
@@ -90,7 +91,11 @@ function Invoke-OnlineLinked {
     if ($OnlineComparePrompt) {
         Push-Location $ScriptRoot
         try {
-            python -m fuzzer.config_comparison.online_linked --prompt-batch (Split-Path -Parent $statePath)
+            $compareArgs = @("-m", "fuzzer.config_comparison.online_linked", "--prompt-batch", (Split-Path -Parent $statePath))
+            if (-not [string]::IsNullOrWhiteSpace($OnlineCompareReferencesDir)) {
+                $compareArgs += @("--references-root", $OnlineCompareReferencesDir)
+            }
+            python @compareArgs
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "Config comparison returned exit code $LASTEXITCODE. Online-linked discovery status is unchanged."
             }

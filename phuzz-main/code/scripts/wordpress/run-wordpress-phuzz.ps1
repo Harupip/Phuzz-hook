@@ -883,6 +883,7 @@ try {
         -OnlineParallelSeconds $OnlineParallelSeconds `
         -OnlineKeepRuntimeArtifacts $OnlineKeepRuntimeArtifacts `
         -OnlineComparePrompt ([bool]$runtimeSettings["OnlineComparePrompt"] -and -not $NoComparePrompt) `
+        -OnlineCompareReferencesDir $runtimeSettings["OnlineCompareReferencesDir"] `
         -OverridePath $overridePath `
         -ComposeArgs $composeArgs
 } finally {

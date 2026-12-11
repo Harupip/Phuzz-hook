@@ -18,7 +18,9 @@ from .cli import _load_json
 from .identity import request_identity
 from .models import NormalizedConfig
 from .normalizer import normalize_config
-from .online_linked import COMPARISON_POLICY, _VALID_CAMPAIGN_STATUSES, _output_conflicts, _write_json_atomic
+from .online_linked import (
+    COMPARISON_POLICY, _VALID_CAMPAIGN_STATUSES, _output_conflicts, _same_path, _write_json_atomic, _write_text_atomic,
+)
 
 
 SECTIONS = ("query_params", "body_params", "headers", "cookies")
@@ -109,8 +111,16 @@ def _export_auth(hook: str) -> str:
     return "nopriv" if hook.startswith(("wp_ajax_nopriv_", "admin_post_nopriv_")) else "priv"
 
 
+_HOOK_PREFIXES = {"ajax": "wp_ajax_", "admin_post": "admin_post_"}
+
+
 def _hook_label(key: tuple[str, str]) -> str:
-    return key[0] if key[1] == "priv" else f"{key[0]} (nopriv)"
+    """WordPress hook name, as HookPhuzz exports are named: ajax:x + nopriv -> wp_ajax_nopriv_x."""
+    family, _, action = key[0].partition(":")
+    prefix = _HOOK_PREFIXES.get(family)
+    if prefix is None:
+        return key[0] if key[1] == "priv" else f"{key[0]} (nopriv)"
+    return f"{prefix}{'nopriv_' if key[1] == 'nopriv' else ''}{action}"
 
 
 def _request_view(params: set[tuple[str, str]]) -> set[tuple[str, str]]:
@@ -265,6 +275,16 @@ def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[st
         "extra_params": sorted(map(_label, actual_params - ref_params)),
         "ignored_params": sorted(map(_label, all_actual - actual_params)),
         "classification_mismatches": [_label(p) for p in mismatched],
+        "shared_params": sorted(map(_label, shared)),
+        # fixed/fuzz of every counted param on each side, for the side-by-side Markdown view.
+        "param_classes": {
+            "reference": {_label(p): _classify(ref_config, *p) for p in sorted(ref_params)},
+            "actual": {_label(p): _classify(config, *p) for p in sorted(actual_params)},
+        },
+        "classification_differences": [
+            {"param": _label(p), "reference": _classify(ref_config, *p), "actual": _classify(config, *p)}
+            for p in mismatched
+        ],
         "nonce_differences": {
             "only_reference": sorted(map(_label, ref_nonces - actual_nonces)),
             "only_actual": sorted(map(_label, actual_nonces - ref_nonces)),
@@ -367,7 +387,26 @@ def build_report(runs_dir: Path, references_dir: Path) -> dict:
             plugins[slug] = {"status": "NO_COMPLETED_RUN"}
         else:
             plugins[slug] = _score_plugin(run[0], run[1], refs[0])
+    return _report(runs_dir, references_dir, plugins, skipped)
 
+
+def build_run_report(run_dir: Path, reference_dir: Path) -> dict:
+    """Score one run (the one that just finished, not the latest per plugin) against one experiment dir."""
+    run_dir, reference_dir = Path(run_dir), Path(reference_dir)
+    batch, error = _load_json(run_dir / "batch-state.json")
+    if error is not None or not isinstance(batch, dict) or not batch.get("plugin_slug"):
+        raise ValueError(f"unreadable batch-state.json in {run_dir}")
+    if not reference_dir.is_dir():
+        raise ValueError(f"not a directory: {reference_dir}")
+    plugins = {batch["plugin_slug"]: _score_plugin(run_dir, batch, reference_dir)}
+    return _report(run_dir.parent, reference_dir, plugins, [])
+
+
+_POLICY = ("semantic; params by (section, name), request_* merge query+body; "
+           "headers:Content-Type, nonce params and body action beside query action ignored")
+
+
+def _report(runs_dir: Path, references_dir: Path, plugins: dict[str, dict], skipped: list[dict]) -> dict:
     scored = [p for p in plugins.values() if p["status"] == "SCORED"]
     totals: Counter = Counter()
     reasons: Counter = Counter()
@@ -377,7 +416,7 @@ def build_report(runs_dir: Path, references_dir: Path) -> dict:
     return {
         "runs_dir": str(runs_dir),
         "references_dir": str(references_dir),
-        "policy": "semantic; params by (section, name), request_* merge query+body; headers:Content-Type, nonce params and body action beside query action ignored",
+        "policy": _POLICY,
         "aggregate": {
             "status_counts": dict(sorted(Counter(p["status"] for p in plugins.values()).items())),
             "counts": dict(totals),
@@ -387,6 +426,107 @@ def build_report(runs_dir: Path, references_dir: Path) -> dict:
         "plugins": plugins,
         "skipped_runs": skipped,
     }
+
+
+# Markdown view of a report: where PHUZZ old (experiment configs, the output of PHUZZ's
+# 01-analyze-plugin.py) and HookPhuzz final configs differ. Neither side is treated as correct.
+# One entry per line: one param per table row, nested bullets in lists.
+OLD, NEW = "PHUZZ old", "HookPhuzz"
+
+
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def _code(item: str) -> str:
+    return f"`{_cell(item)}`"
+
+
+def _bullets(label: str, items: list[str]) -> list[str]:
+    return [f"- {label}:", *(f"  - {item}" for item in items)] if items else [f"- {label}: —"]
+
+
+def _param_counts(counts: dict) -> tuple[int, int, int, int]:
+    shared = counts.get("hit_params", 0)
+    return (shared, counts.get("reference_params", 0) - shared, counts.get("actual_params", 0) - shared,
+            counts.get("shared_params", 0) - counts.get("agreed_params", 0))
+
+
+def _pair_is_identical(pair: dict) -> bool:
+    nonces = pair["nonce_differences"]
+    return not (pair["missing_params"] or pair["extra_params"] or pair["classification_mismatches"]
+                or nonces["only_reference"] or nonces["only_actual"])
+
+
+def _pair_markdown(pair: dict) -> list[str]:
+    """Two columns, one param per row: shared params, then only PHUZZ old, only HookPhuzz, nonces, configs."""
+    old, new = pair["param_classes"]["reference"], pair["param_classes"]["actual"]
+
+    def side(param: str, classes: dict[str, str]) -> str:
+        return f"{_code(param)} ({classes[param]})" if param in classes else "—"
+
+    nonces = pair["nonce_differences"]
+    rows = [(side(p, old), side(p, new)) for p in pair["shared_params"]]
+    rows += [(side(p, old), "—") for p in pair["missing_params"]]
+    rows += [("—", side(p, new)) for p in pair["extra_params"]]
+    rows += [(f"nonce {_code(p)}", "—") for p in nonces["only_reference"]]
+    rows += [("—", f"nonce {_code(p)}") for p in nonces["only_actual"]]
+    rows.append((f"Config: {_code(pair['reference'])}", f"Config: {_code(pair['config'])}"))
+    return [f"### {_cell(pair['hook'])}", "", f"| {OLD} | {NEW} |", "|---|---|",
+            *(f"| {left} | {right} |" for left, right in rows), ""]
+
+
+def render_markdown(report: dict) -> str:
+    plugins = report["plugins"]
+    scored = {slug: p for slug, p in plugins.items() if p["status"] == "SCORED"}
+    lines = [
+        f"# {OLD} vs {NEW}: config differences", "",
+        f"- Runs: `{report['runs_dir']}`",
+        f"- {OLD}: `{report['references_dir']}`",
+        "- Rules:",
+        "  - params are compared by (section, name)",
+        "  - `headers:Content-Type` and a body `action` next to the query `action` are not counted",
+        "  - nonces are listed in their own rows", "",
+        "## Summary", "",
+        f"| Plugin | Run | Hooks both | Hooks only {OLD} | Hooks only {NEW} | Params both | Params only {OLD} "
+        f"| Params only {NEW} | Fixed/fuzz differences |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    totals = [0] * 7
+    for slug, plugin in scored.items():
+        row = [plugin["counts"].get("paired_reference_hooks", 0), len(plugin["missing_hooks"]),
+               len(plugin["unreferenced_exports"]), *_param_counts(plugin["counts"])]
+        totals = [a + b for a, b in zip(totals, row)]
+        lines.append(f"| {_cell(slug)} | {_cell(plugin['run'])} | " + " | ".join(map(str, row)) + " |")
+    lines.append("| **Total** | | " + " | ".join(f"**{value}**" for value in totals) + " |")
+
+    for slug, plugin in scored.items():
+        pairs = plugin["pairs"]
+        identical = [f"{_code(p['hook'])} ({len(p.get('shared_params', []))} params)"
+                     for p in pairs if _pair_is_identical(p)]
+        lines += ["", f"## {_cell(slug)} — run {_cell(plugin['run'])}", ""]
+        lines += _bullets(f"Hooks only {OLD}", [_code(h) for h in plugin["missing_hooks"]])
+        lines += _bullets(f"Hooks only {NEW}", [_code(h) for h in plugin["unreferenced_exports"]])
+        lines.append(f"- {NEW} candidates not exported: {plugin['counts'].get('unexported_candidates', 0)}")
+        lines += _bullets("Errors", [_cell(error) for error in plugin["errors"]]) if plugin["errors"] else []
+        lines += _bullets("Identical hooks", identical)
+        lines.append("")
+        for pair in pairs:
+            if not _pair_is_identical(pair):
+                lines += _pair_markdown(pair)
+
+    unscored: dict[str, list[str]] = {}
+    for slug, plugin in plugins.items():
+        if plugin["status"] != "SCORED":
+            unscored.setdefault(plugin["status"], []).append(slug)
+    if unscored:
+        lines += ["", "## Not compared", ""]
+        for status, slugs in sorted(unscored.items()):
+            lines.append(f"- {status} ({len(slugs)}):")
+            for slug in slugs:
+                lines.append(f"  - {_cell(slug)}")
+                lines += [f"    - {_cell(error)}" for error in plugins[slug].get("errors", [])]
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def diff_baseline(baseline: dict, current: dict) -> dict:
@@ -442,12 +582,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--references", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--markdown", type=Path, help="Also write a PHUZZ old vs HookPhuzz diff as Markdown")
     args = parser.parse_args(argv)
 
     baseline = None
     # The report must never replace a run, a reference config or the baseline it compares against.
     if _output_conflicts(args.output, [args.runs, args.references]):
         print("Benchmark error: --output must be outside --runs and --references", file=sys.stderr)
+        return 2
+    if args.markdown is not None and (
+        _output_conflicts(args.markdown, [args.runs, args.references, *([args.baseline] if args.baseline else [])])
+        or _same_path(args.markdown, args.output)
+    ):
+        print("Benchmark error: --markdown must be outside --runs/--references and differ from --output/--baseline",
+              file=sys.stderr)
         return 2
     if args.baseline is not None:
         if _output_conflicts(args.output, [args.baseline]):
@@ -469,6 +617,13 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, TypeError, ValueError) as exc:
         print(f"Benchmark error: cannot write {args.output}: {exc}", file=sys.stderr)
         return 2
+    if args.markdown is not None:
+        try:
+            _write_text_atomic(args.markdown, render_markdown(report))
+        except OSError as exc:
+            print(f"Benchmark error: cannot write {args.markdown}: {exc}", file=sys.stderr)
+            return 2
+        print(f"Markdown: {args.markdown}")
     _print_summary(report, args.output)
     statuses = report["aggregate"]["status_counts"]
     if not statuses.get("SCORED") and (statuses.get("INVALID_EXPORT_SUMMARY") or statuses.get("INVALID_EXPORTS")):

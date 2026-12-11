@@ -44,8 +44,9 @@ $pluginZipDir = $runtimeSettings["PluginZipDirectory"]
             result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe), str(CODE_DIR), str(root)], capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
             state = json.loads(result.stdout)
-            self.assertEqual(Path(state["preferred"]), preferred / "same.zip")
-            self.assertEqual(Path(state["fallback"]), original / "fallback.zip")
+            # resolve(): on Windows the temp dir may be an 8.3 short name while PowerShell returns the long one.
+            self.assertEqual(Path(state["preferred"]).resolve(), (preferred / "same.zip").resolve())
+            self.assertEqual(Path(state["fallback"]).resolve(), (original / "fallback.zip").resolve())
             self.assertEqual(state["slugs"], ["fallback", "preferred", "same"])
 
     def test_empty_absolute_and_missing_directories_keep_original_fallback(self):
@@ -68,7 +69,8 @@ Resolve-PhuzzPluginZip -ScriptRoot $Root -PluginZipDirectory $settings["PluginZi
                     result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe), str(CODE_DIR), str(root)], capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     expected = preferred / "demo.zip" if configured == str(preferred) else root / "web/applications/wordpress/_plugins/demo.zip"
-                    self.assertEqual(Path(result.stdout.strip()), expected)
+                    # resolve(): on Windows the temp dir may be an 8.3 short name while PowerShell returns the long one.
+                    self.assertEqual(Path(result.stdout.strip()).resolve(), expected.resolve())
 
     def test_compose_mounts_preferred_archives_and_keeps_original_directory(self):
         # Both target and dependency ZIPs must reach the install script, while

@@ -6,18 +6,8 @@ from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parents[2]
 
-class PhuzzWrapperContractTests(unittest.TestCase):
-
-    def test_comparison_prompt_env_and_success_only_handoff(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            entrypoint = root / "fuzzer" / "online_linked" / "__main__.py"
-            entrypoint.parent.mkdir(parents=True)
-            entrypoint.touch()
-            for name in ("seeds.json", "registry.json"):
-                (root / name).write_text("{}")
-            probe = root / "probe.ps1"
-            probe.write_text(r'''
+# Runs Invoke-OnlineLinked with phuzz.env settings and records every python call.
+PROBE = r'''
 param($CodeDir, $Root, [int]$DiscoveryExit, [int]$ComparisonExit)
 $ErrorActionPreference = "Stop"
 . (Join-Path $CodeDir "scripts/wordpress/read-phuzz-env.ps1")
@@ -36,10 +26,24 @@ try {
         -CallbackRegistry (Join-Path $Root "registry.json") -Service fuzzer `
         -OnlineTimeoutSeconds 1 -OnlineMaxVersions 1 -OnlineMaxCandidates 1 `
         -OnlineCampaignTimeoutSeconds 1 -OverridePath unused -ComposeArgs @("ComposeStub", "compose") `
-        -OnlineComparePrompt ([bool]$settings["OnlineComparePrompt"])
+        -OnlineComparePrompt ([bool]$settings["OnlineComparePrompt"]) `
+        -OnlineCompareReferencesDir $settings["OnlineCompareReferencesDir"]
 } catch { $failed = $true }
 @{ calls = @($global:calls.ToArray()); failed = $failed; exit_code = $global:LASTEXITCODE } | ConvertTo-Json -Compress -Depth 5
-''', encoding="utf-8")
+'''
+
+class PhuzzWrapperContractTests(unittest.TestCase):
+
+    def test_comparison_prompt_env_and_success_only_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = root / "fuzzer" / "online_linked" / "__main__.py"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.touch()
+            for name in ("seeds.json", "registry.json"):
+                (root / name).write_text("{}")
+            probe = root / "probe.ps1"
+            probe.write_text(PROBE, encoding="utf-8")
             import json
 
             for enabled, discovery_exit, comparison_exit in ((0, 0, 0), (1, 0, 0), (1, 0, 1), (1, 0, 2), (1, 7, 0)):
@@ -58,6 +62,39 @@ try {
                     if should_prompt:
                         self.assertEqual(state["calls"][1][:3], ["-m", "fuzzer.config_comparison.online_linked", "--prompt-batch"])
                         self.assertEqual(Path(state["calls"][1][3]), root / "fuzzer" / "output" / "online-linked" / "run-1")
+    def test_comparison_references_dir_env_reaches_the_prompt(self):
+        """ONLINE_COMPARE_REFERENCES_DIR picks the PHUZZ old configs for prompt mode 2.
+
+        Relative values resolve from the phuzz.env folder (like PLUGIN_ZIP_DIR); unset keeps Python's default.
+        """
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = root / "fuzzer" / "online_linked" / "__main__.py"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.touch()
+            for name in ("seeds.json", "registry.json"):
+                (root / name).write_text("{}")
+            probe = root / "probe.ps1"
+            probe.write_text(PROBE, encoding="utf-8")
+            cases = (("", None), ("../experiment configs", (root.parent / "experiment configs").resolve()))
+            for value, expected in cases:
+                with self.subTest(value=value):
+                    line = f'ONLINE_COMPARE_REFERENCES_DIR="{value}"\n' if value else ""
+                    (root / "phuzz.env").write_text("ONLINE_COMPARE_PROMPT=1\n" + line)
+                    result = subprocess.run(
+                        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe), str(CODE_DIR), str(root), "0", "0"],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    call = json.loads(result.stdout.strip().splitlines()[-1])["calls"][1]
+                    if expected is None:
+                        self.assertNotIn("--references-root", call)
+                    else:
+                        self.assertEqual(call[4], "--references-root")
+                        self.assertEqual(Path(call[5]).resolve(), expected)
+
     def test_runtime_reset_sends_unix_line_endings_from_windows_checkout(self):
         source = (CODE_DIR / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1").read_text(encoding="utf-8-sig")
         function = source.split("function Reset-ZendRuntimeArtifacts", 1)[1].split("function New-PluginOverrideFile", 1)[0]

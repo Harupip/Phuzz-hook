@@ -45,7 +45,7 @@ Mỗi plugin có run ID, campaign budget và artifacts riêng. Batch tắt compa
 
 `ONLINE_PARALLEL` (0/1, mặc định 0) bật thêm node cho config của candidate hiện tại khi cửa sổ yên lặng kết thúc. `ONLINE_PARALLEL_NODES` tính cả worker đang chạy (2–50, mặc định 10). `ONLINE_PARALLEL_SECONDS` tính sau bước startup (1–86400 giây, mặc định 240). Budget campaign vẫn trừ cả thời gian startup và fuzz. Các candidate và plugin ZIP trong batch vẫn chạy tuần tự. [Vòng đời Parallel](online-linked-flow.md#giai-đoạn-fuzz-song-song-n-node-opt-in-2026-11-13).
 
-`ONLINE_COMPARE_PROMPT=1` hỏi so sánh khi single-plugin run kết thúc, terminal tương tác và có final export. Chạy `-NonInteractive` hoặc đặt setting `0` để batch tooling không đợi trả lời. `-NoFollowLogs` giữ tương thích, không vô hiệu prompt này. `-StopOnVulnCount 0` chỉ tắt dừng theo số finding.
+`ONLINE_COMPARE_PROMPT=1` hỏi so sánh khi single-plugin run kết thúc, terminal tương tác và có final export. Trả lời `y` rồi chọn `1` (một final config với một file experiment) hoặc `2` (so param cả run với config PHUZZ cũ, ghi `config-param-diff.md`/`.json` vào thư mục run). Thư mục config PHUZZ cũ lấy từ `ONLINE_COMPARE_REFERENCES_DIR` trong `phuzz.env` (tương đối so với `phuzz-main/code` hoặc tuyệt đối); để trống thì dùng `<repo>/experiment/02-0day-vulns/configs`. Chạy `-NonInteractive` hoặc đặt setting `0` để batch tooling không đợi trả lời. `-NoFollowLogs` giữ tương thích, không vô hiệu prompt này. `-StopOnVulnCount 0` chỉ tắt dừng theo số finding.
 
 Bootstrap/build/cleanup có thời gian riêng, ngoài campaign budget; hard campaign cap mặc định có thể lên 86400s. Khi chạy bằng automation, đặt outer process timeout theo hard cap cộng phần bootstrap/cleanup và tổng số plugin. Không coi initial `3600` là wall-clock trần toàn lệnh. Không tăng budget để bỏ qua replay/provenance failure.
 
@@ -91,6 +91,29 @@ docker compose ps
 ```
 
 Không gọi lại wrapper để resume cùng run: nó tạo run ID mới. Python coordinator có `--resume` với input/Compose/budget context cũ; xem [checkpoint/resume](online-linked-flow.md#checkpoint-và-resume). HTTP 200, file count hoặc exit 0 chưa chứng minh fuzzing PASS.
+
+## So sánh param mọi run với config PHUZZ cũ
+
+Lệnh này so final config của mọi plugin đã chạy với config PHUZZ cũ (experiment), chỉ đọc file, không chạy Docker. Chạy từ `phuzz-main/code`:
+
+```powershell
+python -m fuzzer.config_comparison.benchmark --runs fuzzer/output/online-linked --references ../../experiment/02-0day-vulns/configs --output REPORT.json --markdown REPORT.md
+```
+
+- `--runs`: thư mục chứa các run online-linked. Mỗi plugin lấy run mới nhất có `campaign_status` là `complete` hoặc `complete_with_skips`.
+- `--references`: thư mục config PHUZZ cũ, mỗi plugin một thư mục `<installs>-<slug>[.<version>].zip`.
+- `--output`: báo cáo JSON (số liệu, metric).
+- `--markdown`: báo cáo đọc bằng mắt. Phải nằm ngoài `--runs`/`--references` và khác file `--output`.
+- `--baseline`: (tùy chọn) file JSON của lần chạy trước để so chênh lệch. Baseline tạo trước 2026-12-11 ghi tên hook dạng `ajax:x` nên lệch tên với báo cáo mới; chạy lại để tạo baseline mới.
+
+Đọc `REPORT.md`:
+
+- `## Summary`: mỗi plugin một dòng: số hook/param cả hai cùng có, chỉ PHUZZ cũ có, chỉ HookPhuzz có, số param lệch fixed/fuzz. Không bên nào được coi là đúng.
+- Mỗi plugin: hook chỉ một bên có (tên dạng `wp_ajax_…`, `wp_ajax_nopriv_…`, `admin_post_…`), số candidate HookPhuzz không xuất được config, các hook giống hệt (một dòng), rồi bảng 2 cột `PHUZZ old | HookPhuzz` cho từng hook khác nhau: mỗi param một dòng kèm fixed/fuzz, bên thiếu ghi `—`, dòng `nonce …` cho nonce khác nhau, dòng cuối là đường dẫn 2 file config.
+- Nonce (`nonce`, `security`, `_ajax_nonce`, `_wpnonce`) không tính vào số param, chỉ liệt kê.
+- `## Not compared`: plugin không so được. `NO_RUN` là chưa có run, `NO_COMPLETED_RUN` là run chưa xong (`running`, `PARTIAL`), `NO_REFERENCE` là không có config PHUZZ cũ.
+
+Muốn so riêng một run vừa chạy thì dùng prompt cuối run (`ONLINE_COMPARE_PROMPT=1`, trả lời `y` rồi `2`); kết quả ghi vào `config-param-diff.md` trong thư mục run. Chi tiết tiếng Anh: [config_comparison/README.md](../../fuzzer/config_comparison/README.md#param-diff-of-all-runs-phuzz-old-vs-hookphuzz).
 
 ## Hướng dẫn matrix lịch sử
 

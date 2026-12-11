@@ -139,6 +139,16 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertEqual(plugin["metrics"]["param_precision"], 1.0)
         # Shared: action(fixed/fixed), token(fixed/fixed), option_id(fuzz/fixed) -> 2/3 agree.
         self.assertEqual(pair["classification_mismatches"], ["body_params:option_id"])
+        # The diff report needs both what is shared and which side made a param fixed or fuzz.
+        self.assertEqual(pair["shared_params"], ["body_params:option_id", "body_params:token", "query_params:action"])
+        self.assertEqual(pair["classification_differences"],
+                         [{"param": "body_params:option_id", "reference": "fuzz", "actual": "fixed"}])
+        # The side-by-side view also needs fixed/fuzz of params only one side has (`other`).
+        self.assertEqual(pair["param_classes"]["reference"], {
+            "body_params:option_id": "fuzz", "body_params:other": "fuzz", "body_params:token": "fixed",
+            "query_params:action": "fixed"})
+        self.assertEqual(pair["param_classes"]["actual"], {
+            "body_params:option_id": "fixed", "body_params:token": "fixed", "query_params:action": "fixed"})
         self.assertAlmostEqual(plugin["metrics"]["classification_agreement"], 2 / 3)
         self.assertEqual(plugin["metrics"]["param_match_count"], 0)
 
@@ -337,8 +347,22 @@ class PairingAndMetricsTests(BenchmarkFixture):
         plugin = self.score()["plugins"]["gamma"]
 
         self.assertEqual(plugin["metrics"]["hook_recall"], 0.5)
-        self.assertEqual(plugin["missing_hooks"], ["ajax:g-b"])
+        self.assertEqual(plugin["missing_hooks"], ["wp_ajax_g-b"])
         self.assertEqual(plugin["unreferenced_exports"], ["wp_ajax_g-extra"])
+
+    def test_missing_reference_hooks_use_wordpress_hook_names(self) -> None:
+        """PHUZZ-old-only hooks are named like HookPhuzz exports (wp_ajax_[nopriv_]x, admin_post_x).
+
+        The report lists both sides next to each other; two naming schemes make the same hook look different.
+        """
+        write_json(self.refs / "1000-omicron.zip" / "h" / "fuzzer-config.nopriv_o-a.json", ajax_config("o-a", [], [], []))
+        admin_post = {**ajax_config("o-p", [], [], []), "target": "http://web/wp-admin/admin-post.php"}
+        write_reference(self.refs, "1000-omicron.zip", "p", admin_post)
+        write_run(self.runs, "omicron", "20261101T000000Z", "complete", {})
+
+        plugin = self.score()["plugins"]["omicron"]
+
+        self.assertEqual(plugin["missing_hooks"], ["admin_post_o-p", "wp_ajax_nopriv_o-a"])
 
     def test_auth_and_nopriv_exports_both_pair_with_one_reference(self) -> None:
         write_reference(self.refs, "1000-delta.zip", "a", ajax_config("d-a", [], [], []))
@@ -391,7 +415,7 @@ class PairingAndMetricsTests(BenchmarkFixture):
         plugin = self.score()["plugins"]["lam"]
 
         self.assertEqual(plugin["errors"], [])
-        self.assertEqual(plugin["missing_hooks"], ["ajax:l-a"])
+        self.assertEqual(plugin["missing_hooks"], ["wp_ajax_l-a"])
         self.assertEqual(plugin["counts"]["unexported_candidates"], 1)
 
     def test_older_summary_schema_uses_candidate_config_path(self) -> None:
@@ -619,3 +643,106 @@ class BaselineAndCliTests(BenchmarkFixture):
         # Writing the report over its own baseline would silently destroy the baseline.
         self.assertEqual(benchmark.main(args + ["--baseline", str(out)]), 2)
         self.assertEqual(out.read_bytes(), before)
+
+
+class MarkdownTests(BenchmarkFixture):
+    """The Markdown report answers "where do PHUZZ-old (experiment) and HookPhuzz configs differ".
+
+    Reference = PHUZZ old (experiment output of 01-analyze-plugin.py), actual = HookPhuzz final config.
+    A swapped side would tell the reader the opposite tool found a parameter.
+    """
+
+    def _section(self, markdown: str, heading: str) -> str:
+        start = markdown.index(heading)
+        end = markdown.find("\n#", start + len(heading))
+        return markdown[start:] if end == -1 else markdown[start:end]
+
+    def test_markdown_puts_each_param_on_its_side(self) -> None:
+        ref = ajax_config("do-m", [{"name": "token", "value": "x"}, {"name": "other", "value": "x"}], ["token"], ["other"])
+        write_reference(self.refs, "1000-mu.zip", "m", ref)
+        actual = ajax_config("do-m", [{"name": "token", "value": "x"}, {"name": "extra", "value": "x"}], [], ["token", "extra"])
+        write_run(self.runs, "mu", "20261101T000000Z", "complete", {"wp_ajax_do-m": actual})
+
+        markdown = benchmark.render_markdown(self.score())
+        hook = self._section(markdown, "### wp_ajax_do-m")
+
+        # PHUZZ old on the left, HookPhuzz on the right, one param per row; a swapped side would credit the wrong tool.
+        self.assertIn("| PHUZZ old | HookPhuzz |", hook)
+        self.assertIn("| `query_params:action` (fixed) | `query_params:action` (fixed) |", hook)
+        self.assertIn("| `body_params:token` (fixed) | `body_params:token` (fuzz) |", hook)
+        self.assertIn("| `body_params:other` (fuzz) | — |", hook)
+        self.assertIn("| — | `body_params:extra` (fuzz) |", hook)
+        # The last row holds both config paths side by side so the two files can be opened together.
+        self.assertRegex(hook, r"\| Config: `[^`]*fuzzer-config\.m\.json` \| Config: `[^`]*fuzzer-config\.wp_ajax_do-m\.json` \|")
+        # Totals row of the plugin: hooks both/only-old/only-new, params both/only-old/only-new, fixed/fuzz diffs.
+        self.assertIn("| mu | mu-20261101T000000Z | 1 | 0 | 0 | 2 | 1 | 1 | 1 |", markdown)
+
+    def test_markdown_nonce_rows_stay_on_their_side(self) -> None:
+        ref = ajax_config("do-n", [{"name": "id", "value": "x"}], [], ["id"])
+        write_reference(self.refs, "1000-nu.zip", "n", ref)
+        actual = ajax_config("do-n", [{"name": "id", "value": "x"}, {"name": "nonce", "value": "x"}], ["nonce"], ["id"])
+        write_run(self.runs, "nu", "20261101T000000Z", "complete", {"wp_ajax_do-n": actual})
+
+        hook = self._section(benchmark.render_markdown(self.score()), "### wp_ajax_do-n")
+
+        self.assertIn("| — | nonce `body_params:nonce` |", hook)
+
+    def test_markdown_identical_hook_is_one_line(self) -> None:
+        config = ajax_config("do-s", [{"name": "id", "value": "x"}], [], ["id"])
+        write_reference(self.refs, "1000-sigma.zip", "s", config)
+        write_run(self.runs, "sigma", "20261101T000000Z", "complete", {"wp_ajax_do-s": config})
+
+        markdown = benchmark.render_markdown(self.score())
+
+        self.assertIn("- Identical hooks:\n  - `wp_ajax_do-s` (2 params)", markdown)
+        self.assertNotIn("### wp_ajax_do-s", markdown)
+
+    def test_markdown_lists_only_side_hooks_and_unscored_plugins(self) -> None:
+        write_reference(self.refs, "1000-tau.zip", "a", ajax_config("only-old", [], [], []))
+        write_reference(self.refs, "1000-tau.zip", "b", ajax_config("both", [], [], []))
+        write_run(self.runs, "tau", "20261101T000000Z", "complete", {
+            "wp_ajax_both": ajax_config("both", [], [], []),
+            "wp_ajax_only-new": ajax_config("only-new", [], [], []),
+        })
+        write_reference(self.refs, "1000-norun.zip", "n", ajax_config("n", [], [], []))
+        write_run(self.runs, "noref", "20261101T000000Z", "complete", {"wp_ajax_z": ajax_config("z", [], [], [])})
+
+        markdown = benchmark.render_markdown(self.score())
+        plugin = self._section(markdown, "## tau")
+
+        self.assertIn("- Hooks only PHUZZ old:\n  - `wp_ajax_only-old`", plugin)
+        self.assertIn("- Hooks only HookPhuzz:\n  - `wp_ajax_only-new`", plugin)
+        self.assertIn("- NO_RUN (1):\n  - norun", markdown)
+        self.assertIn("- NO_REFERENCE (1):\n  - noref", markdown)
+
+    def test_markdown_escapes_pipe(self) -> None:
+        ref = ajax_config("do-p", [{"name": "a|b", "value": "x"}], [], ["a\\|b"])
+        write_reference(self.refs, "1000-pi.zip", "p", ref)
+        write_run(self.runs, "pi", "20261101T000000Z", "complete", {"wp_ajax_do-p": ajax_config("do-p", [], [], [])})
+
+        markdown = benchmark.render_markdown(self.score())
+
+        self.assertIn("| `body_params:a\\|b` (fuzz) | — |", markdown)
+
+    def test_cli_writes_markdown_and_rejects_conflicts(self) -> None:
+        write_reference(self.refs, "1000-beta.zip", "b", ajax_config("do-b", [], [], []))
+        write_run(self.runs, "beta", "20261101T000000Z", "complete", {"wp_ajax_do-b": ajax_config("do-b", [], [], [])})
+        out, md = self.root / "report.json", self.root / "report.md"
+        args = ["--runs", str(self.runs), "--references", str(self.refs), "--output", str(out)]
+
+        self.assertEqual(benchmark.main(args + ["--markdown", str(md)]), 0)
+        self.assertIn("# PHUZZ old vs HookPhuzz", md.read_text(encoding="utf-8"))
+
+        baseline = self.root / "baseline.json"
+        baseline.write_bytes(out.read_bytes())
+        for target in (out, self.runs / "r.md", self.refs / "r.md", baseline):
+            with self.subTest(target=target.name):
+                fresh_out = self.root / "fresh.json"
+                before = target.read_bytes() if target.exists() else None
+                code = benchmark.main(["--runs", str(self.runs), "--references", str(self.refs),
+                                       "--output", str(fresh_out if target != out else out),
+                                       "--baseline", str(baseline), "--markdown", str(target)])
+                self.assertEqual(code, 2)
+                self.assertEqual(target.read_bytes() if target.exists() else None, before)
+                if target != out:
+                    self.assertFalse(fresh_out.exists(), "a rejected run must not write the JSON either")

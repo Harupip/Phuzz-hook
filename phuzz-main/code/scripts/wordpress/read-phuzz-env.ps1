@@ -80,8 +80,17 @@ function Resolve-PhuzzRuntimeSettings {
         }
         $pluginZipDirectory = [System.IO.Path]::GetFullPath($pluginZipDirectory)
     }
+    # PHUZZ old (experiment) config root for comparison prompt mode 2; empty keeps the Python default.
+    $compareReferencesDirectory = [string]$settings["ONLINE_COMPARE_REFERENCES_DIR"]
+    if (-not [string]::IsNullOrWhiteSpace($compareReferencesDirectory)) {
+        if (-not [System.IO.Path]::IsPathRooted($compareReferencesDirectory)) {
+            $compareReferencesDirectory = Join-Path (Split-Path -Parent $Path) $compareReferencesDirectory
+        }
+        $compareReferencesDirectory = [System.IO.Path]::GetFullPath($compareReferencesDirectory)
+    }
     return [ordered]@{
         PluginZipDirectory = $pluginZipDirectory
+        OnlineCompareReferencesDir = $compareReferencesDirectory
         OnlineComparePrompt = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineComparePrompt" -Key "ONLINE_COMPARE_PROMPT" -Default 0 -Minimum 0 -Maximum 1
         OnlineTimeoutSeconds = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineTimeoutSeconds" -Key "ONLINE_TIMEOUT_SECONDS" -Default 120 -Minimum 1 -Maximum 120
         OnlineMaxVersions = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineMaxVersions" -Key "ONLINE_MAX_VERSIONS" -Default 2 -Minimum 1 -Maximum 20

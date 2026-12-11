@@ -62,6 +62,10 @@ def _safe_batch_path(path: Path, batch_dir: Path) -> bool:
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
+    _write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -73,8 +77,7 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
             delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            json.dump(payload, stream, indent=2, ensure_ascii=False)
-            stream.write("\n")
+            stream.write(text)
         temporary.replace(path)
     finally:
         if temporary is not None:
@@ -187,7 +190,72 @@ def run_comparison(final_path: Path, reference_path: Path) -> int:
     return comparison_exit_code
 
 
-def prompt_comparison(batch_dir: Path) -> int:
+# PHUZZ old configs: experiment/02-0day-vulns/configs is the output of PHUZZ's 01-analyze-plugin.py.
+DEFAULT_REFERENCES_ROOT = Path(__file__).resolve().parents[4] / "experiment" / "02-0day-vulns" / "configs"
+PARAM_DIFF_JSON = "config-param-diff.json"
+PARAM_DIFF_MARKDOWN = "config-param-diff.md"
+
+
+def run_param_diff(batch_dir: Path, references_root: Path | None = None) -> int:
+    """Write where this run's final configs and the PHUZZ old configs of its plugin differ.
+
+    Only adds report files to the run: batch-state.json holds the run's verdict, a diff is not one.
+    """
+    from . import benchmark  # benchmark imports this module
+
+    batch_dir = Path(batch_dir).resolve()
+    state_path = batch_dir / "batch-state.json"
+    batch, batch_error = _load_json(state_path)
+    if batch_error is not None:
+        return _input_failure(state_path, batch_error["message"])
+    validation_error = _validate_batch(batch, batch_dir)
+    if validation_error is not None:
+        return _input_failure(state_path, validation_error)
+    slug = batch.get("plugin_slug")
+    if not isinstance(slug, str) or not slug:
+        return _input_failure(state_path, "batch state has no plugin_slug")
+
+    if references_root is not None and not Path(references_root).is_dir():
+        # Set in phuzz.env (ONLINE_COMPARE_REFERENCES_DIR): a wrong path is a setup error, not a prompt.
+        return _input_failure(Path(references_root), "PHUZZ old config root is not a directory")
+    root = DEFAULT_REFERENCES_ROOT if references_root is None else Path(references_root)
+    matches = sorted(
+        path for path in root.iterdir() if path.is_dir() and benchmark.reference_slug(path.name) == slug
+    ) if root.is_dir() else []
+    if len(matches) > 1:
+        return _input_failure(root, f"AMBIGUOUS_REFERENCE for {slug}: " + ", ".join(path.name for path in matches))
+    if matches:
+        reference_dir = matches[0]
+    else:
+        typed = input(f"PHUZZ old config folder for {slug} (Enter to cancel): ").strip().strip('"').strip("'")
+        if not typed:
+            return 0
+        reference_dir = Path(typed)
+        if not reference_dir.is_dir():
+            return _input_failure(reference_dir, "not a directory")
+
+    json_path, markdown_path = batch_dir / PARAM_DIFF_JSON, batch_dir / PARAM_DIFF_MARKDOWN
+    if any(_output_conflicts(path, [reference_dir]) for path in (json_path, markdown_path)):
+        return _input_failure(reference_dir, "report would be written inside the PHUZZ old config folder")
+    report = benchmark.build_run_report(batch_dir, reference_dir)
+    _write_json_atomic(json_path, report)
+    _write_text_atomic(markdown_path, benchmark.render_markdown(report))
+
+    plugin = report["plugins"][slug]
+    print(f"PHUZZ old configs: {reference_dir}")
+    if plugin["status"] == "SCORED":
+        counts = plugin["counts"]
+        shared, only_old, only_new, class_diff = benchmark._param_counts(counts)
+        print(f"{slug}: hooks both={counts.get('paired_reference_hooks', 0)} only_old={len(plugin['missing_hooks'])} "
+              f"only_hookphuzz={len(plugin['unreferenced_exports'])}; params both={shared} only_old={only_old} "
+              f"only_hookphuzz={only_new}; fixed/fuzz diff={class_diff}")
+    else:
+        print(f"{slug}: {plugin['status']}: " + "; ".join(plugin.get("errors", [])), file=sys.stderr)
+    print(f"Param diff report: {markdown_path}")
+    return 0 if plugin["status"] == "SCORED" else 2
+
+
+def prompt_comparison(batch_dir: Path, references_root: Path | None = None) -> int:
     if not sys.stdin.isatty():
         print("Config comparison prompt skipped: no interactive terminal.")
         return 0
@@ -198,6 +266,15 @@ def prompt_comparison(batch_dir: Path) -> int:
     try:
         if input("Compare an online-linked final config? [y/N]: ").strip().lower() not in {"y", "yes"}:
             return 0
+        print("  1) One final config with one experiment config")
+        print("  2) Param diff of this run against PHUZZ old (experiment) configs")
+        mode = input("Select comparison mode [1-2] (Enter to cancel): ").strip()
+        if not mode:
+            return 0
+        if mode not in {"1", "2"}:
+            return _input_failure(batch_dir, "invalid comparison mode")
+        if mode == "2":
+            return run_param_diff(batch_dir, references_root)
         for index, path in enumerate(final_configs, 1):
             print(f"  {index}) {path.name}")
         selection = input("Select final config number (Enter to cancel): ").strip()
@@ -220,6 +297,8 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--compare-final-config")
     source.add_argument("--prompt-batch", type=Path)
     parser.add_argument("--compare-with")
+    parser.add_argument("--references-root", type=Path,
+                        help="PHUZZ old config root for prompt mode 2 (phuzz.env ONLINE_COMPARE_REFERENCES_DIR)")
     return parser
 
 
@@ -230,9 +309,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--compare-with cannot be combined with --prompt-batch")
     if args.prompt_batch is None and not args.compare_with:
         parser.error("--compare-with is required with --compare-final-config")
+    if args.prompt_batch is None and args.references_root is not None:
+        parser.error("--references-root is only used with --prompt-batch")
     try:
         if args.prompt_batch is not None:
-            return prompt_comparison(args.prompt_batch)
+            return prompt_comparison(args.prompt_batch, args.references_root)
         return run_comparison(Path(args.compare_final_config), Path(args.compare_with))
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         print(f"Config comparison failed: {exc}", file=sys.stderr)
