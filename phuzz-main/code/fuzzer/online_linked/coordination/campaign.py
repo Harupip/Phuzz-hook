@@ -144,8 +144,12 @@ def run_online_linked(args: argparse.Namespace) -> int:
     queue: list[tuple[int, Mapping[str, Any], str]] = []
     queued_ids: set[str] = set()
     queued_context_keys: set[str] = set()
+    # Debug aid: HOOKPHUZZ_ONLY_HOOK=hook_a,hook_b runs only those hooks.
+    only_hooks = {h.strip() for h in os.environ.get("HOOKPHUZZ_ONLY_HOOK", "").split(",") if h.strip()}
     for index, raw_item in enumerate(items, start=1):
         if not isinstance(raw_item, Mapping):
+            continue
+        if only_hooks and str(raw_item.get("hook_name") or "") not in only_hooks:
             continue
         if not isinstance(raw_item.get("seed"), Mapping):
             # No HTTP seed: build_config_for_seed_item raises missing_seed and

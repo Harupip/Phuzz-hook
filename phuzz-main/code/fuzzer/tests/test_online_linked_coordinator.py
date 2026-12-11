@@ -3259,6 +3259,41 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 [("admin_enqueue_scripts", "missing_seed"), ("add_meta_boxes", "missing_seed")],
             )
 
+    def test_only_hook_env_limits_initial_candidates_to_named_hooks(self):
+        # Debug aid: re-running one failing hook must not spend the campaign on every other hook.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suggested = root / "suggested.json"
+            suggested.write_text(json.dumps({"suggested_seeds": [
+                {"hook_name": name, "callback_id": name, "seed": {}}
+                for name in ("wp_ajax_a", "wp_ajax_b", "wp_ajax_c")
+            ]}), encoding="utf-8")
+            registry = root / "registry.json"
+            registry.write_text("{}", encoding="utf-8")
+            calls = []
+
+            class Candidate:
+                def __init__(self, **kwargs):
+                    item = json.loads(Path(kwargs["suggested_seeds"]).read_text(encoding="utf-8"))["suggested_seeds"][0]
+                    calls.append(item["hook_name"])
+                    self.state_path = root / f"state-{len(calls)}.json"
+                    self.state = {"terminal_status": "BOUNDED_ONLINE_COMPLETE", "versions": [], "candidate_queue": []}
+
+                def run(self):
+                    return 0
+
+            args = SimpleNamespace(
+                suggested_seeds=str(suggested), bootstrap_config="", config_root=str(root / "configs"),
+                output_root=str(root / "output"), plugin_slug="fixture", legacy_run_id="run",
+                max_seconds=1, max_versions=2, max_candidates=3, hard_max_candidates=3,
+                callback_registry=str(registry), service="fuzzer-wordpress-plugin",
+            )
+            with patch.dict(os.environ, {"HOOKPHUZZ_ONLY_HOOK": " wp_ajax_c, ,wp_ajax_a "}), \
+                    patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", Candidate), \
+                    patch("online_linked.coordination.campaign.export_online_linked_batch", return_value=0):
+                self.assertEqual(run_online_linked(args), 0)
+            self.assertEqual(sorted(calls), ["wp_ajax_a", "wp_ajax_c"])
+
     def test_online_linked_batch_continues_after_candidate_vulnerability(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
