@@ -24,7 +24,7 @@ def child(
     stable_id=None,
     **extra,
 ):
-    return {
+    row = {
         "hook_name": hook_name,
         "callback_id": callback_id,
         "callback_repr": callback_id,
@@ -36,6 +36,18 @@ def child(
         "source_line": 12,
         **extra,
     }
+    row.setdefault(
+        "_executed_callback",
+        {
+            "callback_id": callback_id,
+            "hook_name": hook_name,
+            "callback_repr": callback_id,
+            "request_id": f"req-{callback_id}",
+            "http_method": "POST",
+            "target_plugin": "fixture",
+        },
+    )
+    return row
 
 
 def coverage(*callbacks):
@@ -49,6 +61,24 @@ def coverage(*callbacks):
 
 
 class RecursiveChildHookSeedTests(unittest.TestCase):
+    def test_mixed_child_exports_distinct_method_variants(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source = Path(tmp_dir) / "child.php"
+            source.write_text("<?php\nfunction child_callback() {\n"
+                              "return [$_GET['q'], $_REQUEST['r'], $_POST['p']];\n}\n")
+            report = build_recursive_seed_report([coverage(child(
+                source_file=str(source), start_line=2, end_line=4,
+                _executed_callback=None,
+            ))])
+        seeds = [item["seed"] for item in report["suggested_seeds"]]
+        self.assertEqual([seed["method"] for seed in seeds], ["GET", "POST"])
+        self.assertEqual(seeds[0]["body"], {})
+        self.assertEqual(seeds[1]["body"]["p"], "FUZZ")
+        for seed in seeds:
+            self.assertEqual(seed["query_params"]["q"], "FUZZ")
+            self.assertEqual(seed["query_params"]["r"], "FUZZ")
+            self.assertNotIn("methods", seed)
+
     def test_level_one_child_generates_seed_with_provenance(self):
         report = build_recursive_seed_report([coverage(child())])
 
@@ -59,8 +89,8 @@ class RecursiveChildHookSeedTests(unittest.TestCase):
         self.assertEqual(item["child_hook_name"], "wp_ajax_nopriv_child")
         self.assertEqual(item["child_callback"], "cb-child")
         self.assertEqual(item["seed"]["path"], "/wp-admin/admin-ajax.php")
-        self.assertEqual(item["seed"]["query_params"]["action"], "child")
-        self.assertNotIn("action", item["seed"]["body"])
+        self.assertEqual(item["seed"]["body"]["action"], "child")
+        self.assertNotIn("action", item["seed"]["query_params"])
 
     def test_duplicate_children_use_stable_id_then_hook_and_callback(self):
         duplicate = child(stable_id="stable-child")

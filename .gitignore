@@ -1,8 +1,14 @@
 .gitnexus
 .claude
 .worktrees/
+# Local PHUZZ old reference configs; never push.
+/experiment/
 
 AGENTS.md
+!/AGENTS.md
 CLAUDE.md
 # Added by code-review-graph
 .code-review-graph/
+
+# Immutable runtime artifacts from local Zend discovery runs.
+phuzz-main/code/fuzzer/output/zend-discovery/

@@ -13,8 +13,10 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy import bootstrap_probe_runner, entry_classifier, seed_validator
-from hook_energy.phuzz_config_writer import write_candidate_configs
+from discovery.entrypoints import classifier as entry_classifier
+from discovery.wordpress import bootstrap_probe_runner
+from seed_generation.verification import seed_validator
+from seed_generation.config.phuzz_config_writer import write_candidate_configs
 
 
 FINAL_REPORT = "bootstrap_entry_discovery_report.json"
@@ -76,7 +78,10 @@ def run_discovery_pipeline(
     )
 
     direct_candidates = _load_candidates(classification_paths["direct_http_candidates"])
-    selected = select_candidates_for_validation(direct_candidates, max_validate=max_validate)
+    selected = select_candidates_for_validation(
+        [item for item in direct_candidates if _has_resolved_method(item)],
+        max_validate=max_validate,
+    )
     config_by_candidate = {item["candidate_id"]: item["path"] for item in generated_configs}
     validation_summaries = []
     for candidate in selected:
@@ -180,6 +185,15 @@ def select_candidates_for_validation(candidates: list[dict[str, Any]], *, max_va
         else:
             remaining.append(candidate)
     return (unauthenticated + authenticated + remaining)[: max(0, max_validate)]
+
+
+def _has_resolved_method(candidate: Mapping[str, Any]) -> bool:
+    template = candidate.get("http_template")
+    return (
+        isinstance(template, Mapping)
+        and bool(str(template.get("method") or "").strip())
+        and candidate.get("method_status") != "ambiguous"
+    )
 
 
 def build_final_report(
@@ -299,7 +313,11 @@ def _registry_from_request_artifacts(hook_coverage_dir: Path) -> dict[str, Any]:
     blindspots: dict[str, dict[str, Any]] = {}
     requests_dir = hook_coverage_dir / "requests"
     for artifact in sorted(requests_dir.glob("*.json")) if requests_dir.exists() else []:
-        payload = _load_json(artifact)
+        from artifacts.request_artifacts import load_request_artifact_file
+        try:
+            payload = load_request_artifact_file(artifact)
+        except (OSError, json.JSONDecodeError):
+            continue
         if not isinstance(payload, Mapping):
             continue
         coverage = payload.get("hook_coverage", {})
@@ -307,7 +325,7 @@ def _registry_from_request_artifacts(hook_coverage_dir: Path) -> dict[str, Any]:
             coverage = {}
         registered.update(_normalize_callback_map(coverage.get("registered_callbacks", {})))
         executed.update(_normalize_callback_map(coverage.get("executed_callbacks", {})))
-        blindspots.update(_normalize_callback_map(coverage.get("blindspot_callbacks", {})))
+        blindspots.update(_normalize_callback_map(seed_validator.request_blindspot_callbacks(payload)))
     return _registry_payload(source="request_artifacts", registered=registered, executed=executed, blindspots=blindspots)
 
 

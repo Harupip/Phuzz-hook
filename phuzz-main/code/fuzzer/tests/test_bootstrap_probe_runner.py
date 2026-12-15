@@ -10,7 +10,7 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy.bootstrap_probe_runner import (
+from discovery.wordpress.bootstrap_probe_runner import (
     BOOTSTRAP_PROBE_REPORT,
     default_probes,
     list_request_artifacts,
@@ -52,7 +52,7 @@ class BootstrapProbeRunnerTests(unittest.TestCase):
             [(probe.name, probe.method, probe.path) for probe in probes],
             [
                 ("frontend_home", "GET", "/"),
-                ("admin_ajax_probe", "POST", "/wp-admin/admin-ajax.php?action=hookphuzz_probe"),
+                ("admin_ajax_probe", "GET", "/wp-admin/admin-ajax.php?action=hookphuzz_probe"),
                 ("admin_post_probe", "POST", "/wp-admin/admin-post.php?action=hookphuzz_probe"),
                 ("rest_api_index", "GET", "/wp-json/"),
                 ("rest_route_index", "GET", "/?rest_route=/"),

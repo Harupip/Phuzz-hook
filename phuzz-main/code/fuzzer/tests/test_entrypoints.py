@@ -8,7 +8,7 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy.entrypoints import direct_http_details, rest_http_template, seed_template_for_callback
+from discovery.entrypoints.entrypoints import direct_http_details, rest_http_template, seed_template_for_callback
 
 
 class EntrypointRuleTests(unittest.TestCase):
@@ -26,6 +26,9 @@ class EntrypointRuleTests(unittest.TestCase):
         self.assertEqual(details["entry_type"], "ajax_unauthenticated")
         self.assertFalse(details["auth_required"])
         self.assertEqual(details["http_template"]["body_params"], {"action": "demo_lookup"})
+        self.assertIsNone(details["http_template"]["method"])
+        self.assertEqual(details["candidate_methods"], [])
+        self.assertEqual(details["method_confidence"], "ambiguous")
 
     def test_heartbeat_uses_exact_admin_ajax_action(self) -> None:
         details = direct_http_details("heartbeat_received")
@@ -46,7 +49,8 @@ class EntrypointRuleTests(unittest.TestCase):
         self.assertIsNotNone(details)
         self.assertEqual(details['entry_type'], 'admin_post_unauthenticated')
         self.assertFalse(details['auth_required'])
-        self.assertEqual(details['http_template']['method'], 'POST')
+        self.assertIsNone(details['http_template']['method'])
+        self.assertEqual(details['method_status'], 'ambiguous')
         self.assertEqual(details['http_template']['path'], '/wp-admin/admin-post.php')
         self.assertEqual(details['http_template']['body_params'], {'action': 'export_orders'})
 
@@ -56,7 +60,7 @@ class EntrypointRuleTests(unittest.TestCase):
         self.assertIsNotNone(details)
         self.assertEqual(details['entry_type'], 'login_form')
         self.assertFalse(details['auth_required'])
-        self.assertEqual(details['http_template']['method'], 'POST')
+        self.assertIsNone(details['http_template']['method'])
         self.assertEqual(details['http_template']['path'], '/wp-login.php')
         self.assertEqual(details['http_template']['query_params'], {'action': 'resetpass'})
 

@@ -1,71 +1,129 @@
-import json
-import os
-import shutil
-import sys
-import tempfile
 import unittest
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
-
 
 CODE_DIR = Path(__file__).resolve().parents[2]
 
+# Runs Invoke-OnlineLinked with phuzz.env settings and records every python call.
+PROBE = r'''
+param($CodeDir, $Root, [int]$DiscoveryExit, [int]$ComparisonExit)
+$ErrorActionPreference = "Stop"
+. (Join-Path $CodeDir "scripts/wordpress/read-phuzz-env.ps1")
+. (Join-Path $CodeDir "scripts/wordpress/invoke-online-linked.ps1")
+$settings = Resolve-PhuzzRuntimeSettings -Path (Join-Path $Root "phuzz.env") -BoundParameters @{}
+$global:calls = [Collections.Generic.List[object]]::new()
+function ComposeStub { $global:LASTEXITCODE = 0 }
+function python {
+    $global:calls.Add(@($args))
+    $global:LASTEXITCODE = if ($args -contains "--prompt-batch") { $ComparisonExit } else { $DiscoveryExit }
+}
+$failed = $false
+try {
+    Invoke-OnlineLinked -ScriptRoot $Root -PluginSlug demo -LegacyRunId run-1 `
+        -SuggestedSeedsPath (Join-Path $Root "seeds.json") -BootstrapConfig unused `
+        -CallbackRegistry (Join-Path $Root "registry.json") -Service fuzzer `
+        -OnlineTimeoutSeconds 1 -OnlineMaxVersions 1 -OnlineMaxCandidates 1 `
+        -OnlineCampaignTimeoutSeconds 1 -OverridePath unused -ComposeArgs @("ComposeStub", "compose") `
+        -OnlineComparePrompt ([bool]$settings["OnlineComparePrompt"]) `
+        -OnlineCompareReferencesDir $settings["OnlineCompareReferencesDir"]
+} catch { $failed = $true }
+@{ calls = @($global:calls.ToArray()); failed = $failed; exit_code = $global:LASTEXITCODE } | ConvertTo-Json -Compress -Depth 5
+'''
 
 class PhuzzWrapperContractTests(unittest.TestCase):
-    def test_guided_wrapper_exposes_menu_and_flag_interfaces(self):
-        script_path = CODE_DIR / "phuzz.ps1"
 
-        self.assertTrue(script_path.exists(), "Expected phuzz-main/code/phuzz.ps1 to exist")
-        script = script_path.read_text(encoding="utf-8-sig")
+    def test_comparison_prompt_env_and_success_only_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = root / "fuzzer" / "online_linked" / "__main__.py"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.touch()
+            for name in ("seeds.json", "registry.json"):
+                (root / name).write_text("{}")
+            probe = root / "probe.ps1"
+            probe.write_text(PROBE, encoding="utf-8")
+            import json
 
-        self.assertIn("[ValidateSet(\"default\", \"seed-config\", \"generated\", \"recursive\")]", script)
-        self.assertIn("[string]$Mode", script)
-        self.assertIn("[switch]$DryRun", script)
-        self.assertIn("[switch]$Help", script)
-        self.assertIn("[switch]$RunRecursiveConfigs", script)
-        self.assertIn("Read-Host", script)
+            for enabled, discovery_exit, comparison_exit in ((0, 0, 0), (1, 0, 0), (1, 0, 1), (1, 0, 2), (1, 7, 0)):
+                with self.subTest(enabled=enabled, discovery_exit=discovery_exit, comparison_exit=comparison_exit):
+                    (root / "phuzz.env").write_text(f"ONLINE_COMPARE_PROMPT={enabled}\n")
+                    result = subprocess.run(
+                        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe), str(CODE_DIR), str(root), str(discovery_exit), str(comparison_exit)],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    state = json.loads(result.stdout.strip().splitlines()[-1])
+                    should_prompt = enabled and discovery_exit == 0
+                    self.assertEqual(len(state["calls"]), 2 if should_prompt else 1)
+                    self.assertEqual(state["failed"], discovery_exit != 0)
+                    self.assertEqual(state["exit_code"], discovery_exit)
+                    if should_prompt:
+                        self.assertEqual(state["calls"][1][:3], ["-m", "fuzzer.config_comparison.online_linked", "--prompt-batch"])
+                        self.assertEqual(Path(state["calls"][1][3]), root / "fuzzer" / "output" / "online-linked" / "run-1")
+    def test_comparison_references_dir_env_reaches_the_prompt(self):
+        """ONLINE_COMPARE_REFERENCES_DIR picks the PHUZZ old configs for prompt mode 2.
 
-    def test_guided_wrapper_delegates_to_existing_wordpress_runner(self):
-        script = (CODE_DIR / "phuzz.ps1").read_text(encoding="utf-8-sig")
+        Relative values resolve from the phuzz.env folder (like PLUGIN_ZIP_DIR); unset keeps Python's default.
+        """
+        import json
 
-        self.assertIn("scripts\\wordpress\\run-wordpress-phuzz.ps1", script)
-        self.assertIn("RunGeneratedConfigs", script)
-        self.assertIn("-NoFollowLogs", script)
-        self.assertIn("[string]$PluginSlug", script)
-        self.assertIn("$runnerParams", script)
-        self.assertIn("& $runnerPath @runnerParams", script)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = root / "fuzzer" / "online_linked" / "__main__.py"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.touch()
+            for name in ("seeds.json", "registry.json"):
+                (root / name).write_text("{}")
+            probe = root / "probe.ps1"
+            probe.write_text(PROBE, encoding="utf-8")
+            cases = (("", None), ("../experiment configs", (root.parent / "experiment configs").resolve()))
+            for value, expected in cases:
+                with self.subTest(value=value):
+                    line = f'ONLINE_COMPARE_REFERENCES_DIR="{value}"\n' if value else ""
+                    (root / "phuzz.env").write_text("ONLINE_COMPARE_PROMPT=1\n" + line)
+                    result = subprocess.run(
+                        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe), str(CODE_DIR), str(root), "0", "0"],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    call = json.loads(result.stdout.strip().splitlines()[-1])["calls"][1]
+                    if expected is None:
+                        self.assertNotIn("--references-root", call)
+                    else:
+                        self.assertEqual(call[4], "--references-root")
+                        self.assertEqual(Path(call[5]).resolve(), expected)
 
-    def test_guided_wrapper_lists_and_passes_local_plugin_slug(self):
-        script = (CODE_DIR / "phuzz.ps1").read_text(encoding="utf-8-sig")
+    def test_runtime_reset_sends_unix_line_endings_from_windows_checkout(self):
+        source = (CODE_DIR / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1").read_text(encoding="utf-8-sig")
+        function = source.split("function Reset-ZendRuntimeArtifacts", 1)[1].split("function New-PluginOverrideFile", 1)[0]
+        # Capture the Docker boundary without deleting campaign artifacts.
+        harness = '''
+$ErrorActionPreference = "Stop"
+function Invoke-Compose {
+    param([string[]]$ComposeArgs, [string[]]$AdditionalArgs)
+    if (($AdditionalArgs[0..4] -join ' ') -ne 'exec -T web sh -lc') { throw 'Wrong shell invocation' }
+    $command = $AdditionalArgs[5]
+    if ($command.Contains("`r")) { throw 'CR passed to Unix shell' }
+    if (-not $command.StartsWith("set -eu`n")) { throw 'Missing fail-fast shell options' }
+    if (($command -split "`n").Count -ne 4) { throw 'Lost reset commands' }
+}
+'''
+        harness += "function Reset-ZendRuntimeArtifacts" + function
+        harness += '\nReset-ZendRuntimeArtifacts -ComposeArgs @("docker", "compose")\n'
+        with tempfile.TemporaryDirectory() as temp_dir:
+            script = Path(temp_dir) / "reset-contract.ps1"
+            for newline in ("\n", "\r\n"):
+                with self.subTest(newline=repr(newline)):
+                    script.write_bytes(harness.replace("\n", newline).encode("utf-8"))
+                    result = subprocess.run(
+                        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
-        self.assertIn("Get-LocalPluginSlugs", script)
-        self.assertIn("web\\applications\\wordpress\\_plugins", script)
-        self.assertIn("fuzzer\\configs\\wordpress", script)
-        self.assertIn("PluginSlug", script)
-
-    def test_guided_wrapper_exposes_recursive_child_hook_mode(self):
-        script = (CODE_DIR / "phuzz.ps1").read_text(encoding="utf-8-sig")
-
-        self.assertIn("recursive_child_hook_seeds.py", script)
-        self.assertIn("Copy-ContainerRequestArtifacts", script)
-        self.assertIn("Write-RecursiveContainerTarget", script)
-        self.assertIn("Mode recursive target plugin", script)
-        self.assertIn("Write-RecursiveSummary", script)
-        self.assertIn("No child-hook metadata found", script)
-        self.assertIn("Start-ArtifactSyncJob", script)
-        self.assertIn("--base-url", script)
-        self.assertIn("--hook-coverage-dir", script)
-        self.assertIn("--max-hook-depth", script)
-
-    def test_guided_wrapper_cleans_recursive_container_artifacts_after_run(self):
-        script = (CODE_DIR / "phuzz.ps1").read_text(encoding="utf-8-sig")
-
-        self.assertIn("Clear-RecursiveContainerArtifacts", script)
-        self.assertIn("Cleaning recursive hook coverage artifacts", script)
-        self.assertIn("docker compose stop --timeout 30 fuzzer-wordpress-plugin", script)
-        self.assertIn("/shared-tmpfs/hook-coverage/requests", script)
-
-    def test_guided_wrapper_recursive_dry_run_prints_helper_command(self):
+    def test_guided_wrapper_online_linked_mode_forwards_bounded_discovery(self):
         result = subprocess.run(
             [
                 "powershell",
@@ -73,10 +131,11 @@ class PhuzzWrapperContractTests(unittest.TestCase):
                 "Bypass",
                 "-File",
                 str(CODE_DIR / "phuzz.ps1"),
-                "-Mode",
-                "recursive",
-                "-RecursiveInputFile",
-                "sample.json",
+                "-Mode", "online-linked",
+                "-PluginSlug", "hookphuzz-rest-get-param-fixture",
+                "-UseZendDiscovery",
+                "-OnlineTimeoutSeconds", "60",
+                "-OnlineMaxVersions", "3",
                 "-DryRun",
             ],
             capture_output=True,
@@ -85,309 +144,72 @@ class PhuzzWrapperContractTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("recursive_child_hook_seeds.py", result.stdout)
-        self.assertIn("--input-file sample.json", result.stdout)
-        self.assertIn("--base-url http://localhost:8080", result.stdout)
-        self.assertIn("--hook-coverage-dir", result.stdout)
-        self.assertNotIn("--skip-validation", result.stdout)
+        self.assertIn("run-wordpress-phuzz.ps1", result.stdout)
+        self.assertIn("-UseZendDiscovery", result.stdout)
+        self.assertIn("-OnlineTimeoutSeconds 60", result.stdout)
+        self.assertIn("-OnlineMaxVersions 3", result.stdout)
+        self.assertIn("-OnlineMaxCandidates 32", result.stdout)
+        self.assertIn("-OnlineCampaignTimeoutSeconds 3600", result.stdout)
 
-    def test_guided_wrapper_recursive_dry_run_without_input_prints_container_placeholder(self):
-        result = subprocess.run(
-            [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(CODE_DIR / "phuzz.ps1"),
-                "-Mode",
-                "recursive",
-                "-DryRun",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        script = (CODE_DIR / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("invoke-online-linked.ps1", script)
+        self.assertIn('-BootstrapConfig $requiredConfig', script)
+        worker_module = CODE_DIR / "fuzzer" / "online_linked" / "coordination" / "worker.py"
+        self.assertIn('"HOOKPHUZZ_CMPLOG=1"', worker_module.read_text(encoding="utf-8"))
+        launcher = (CODE_DIR / "scripts" / "wordpress" / "invoke-online-linked.ps1").read_text(encoding="utf-8")
+        self.assertIn('"--bootstrap-config", $BootstrapConfig', launcher)
+        self.assertIn("$env:COMPOSE_FILE", launcher)
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("web:/shared-tmpfs/hook-coverage/requests", result.stdout)
-        self.assertNotIn("--input-file \n", result.stdout)
-        self.assertIn("Mode recursive step", result.stdout)
-
-    def test_guided_wrapper_recursive_dry_run_prepares_selected_plugin_first(self):
-        result = subprocess.run(
-            [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(CODE_DIR / "phuzz.ps1"),
-                "-Mode",
-                "recursive",
-                "-PluginSlug",
-                "gamipress",
-                "-DryRun",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Mode recursive step 0/4", result.stdout)
-        self.assertIn("-PluginSlug gamipress", result.stdout)
-        self.assertIn("-NoFollowLogs", result.stdout)
-        self.assertIn("recursive_child_hook_seeds.py", result.stdout)
-
-    def test_guided_wrapper_recursive_dry_run_prints_config_runner_when_enabled(self):
-        result = subprocess.run(
-            [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(CODE_DIR / "phuzz.ps1"),
-                "-Mode",
-                "recursive",
-                "-RecursiveInputFile",
-                "sample.json",
-                "-RunRecursiveConfigs",
-                "-DryRun",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("generated_config_runner.py", result.stdout)
-        self.assertIn("recursive_config_run_summary.json", result.stdout)
-        self.assertIn("--output-format recursive", result.stdout)
-
-    def test_guided_wrapper_recursive_config_runner_is_not_blocked_by_seed_validation_failure(self):
-        script = (CODE_DIR / "phuzz.ps1").read_text(encoding="utf-8-sig")
-
-        self.assertIn("$recursiveExitCode -ne $null -and $recursiveExitCode -ne 0 -and -not $RunRecursiveConfigs", script)
-        self.assertIn("Recursive seed validation failed; continuing to recursive config runner", script)
-
-    def test_recursive_config_runner_skips_pre_runner_artifact_cleanup(self):
-        script = (CODE_DIR / "phuzz.ps1").read_text(encoding="utf-8-sig")
-
-        self.assertIn("if ($copiedContainerArtifacts -and -not $RunRecursiveConfigs)", script)
-        self.assertIn("Mode recursive step 4/4: running recursive generated configs", script)
-
-    def test_recursive_config_runner_summary_controls_exit_after_seed_validation_failure(self):
-        output_dir = CODE_DIR / "fuzzer" / "output" / "recursive-child-hooks"
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            backup_dir = tmp_path / "recursive-child-hooks.backup"
-            if output_dir.exists():
-                shutil.move(str(output_dir), str(backup_dir))
-            try:
-                coverage_dir = tmp_path / "coverage"
-                requests_dir = coverage_dir / "requests"
-                requests_dir.mkdir(parents=True)
-                input_file = requests_dir / "sample.json"
-                input_file.write_text(json.dumps({"hook_coverage": {"registered_callbacks": {}}}), encoding="utf-8")
-
-                fake_bin = tmp_path / "bin"
-                fake_bin.mkdir()
-                calls_log = tmp_path / "calls.log"
-                fake_python = tmp_path / "fake_python.py"
-                fake_python.write_text(
-                    """
-import json
-import os
-import sys
-from pathlib import Path
-
-args = sys.argv[1:]
-script = Path(args[0]).name if args else ""
-Path(os.environ["CALLS_LOG"]).open("a", encoding="utf-8").write(script + "\\n")
-
-def arg_value(name):
-    return args[args.index(name) + 1]
-
-if script == "recursive_child_hook_seeds.py":
-    out = Path(arg_value("--output-dir"))
-    (out / "configs").mkdir(parents=True, exist_ok=True)
-    (out / "recursive_child_hook_seeds.json").write_text(json.dumps({"summary": {"generated": 2, "manual_analysis": 0, "duplicates_skipped": 0, "depth_skipped": 0}}), encoding="utf-8")
-    (out / "validation_result.json").write_text(json.dumps({"summary": {"total": 2, "callback_reached": 0}, "validations": [{"status": "no_artifact"}, {"status": "no_artifact"}]}), encoding="utf-8")
-    (out / "generated_config_summary.json").write_text(json.dumps({"generated": [{"config_slug": "generated-hooks/one", "hook_name": "hook-one", "callback_id": "cb-one"}, {"config_slug": "generated-hooks/two", "hook_name": "hook-two", "callback_id": "cb-two"}]}), encoding="utf-8")
-    (out / "configs" / "one.json").write_text("{}", encoding="utf-8")
-    (out / "configs" / "two.json").write_text("{}", encoding="utf-8")
-    sys.exit(1)
-
-if script == "generated_config_runner.py":
-    output = Path(arg_value("--output-file"))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps({"total_configs": 2, "passed": 2, "failed": 0, "timed_out": 0, "results": [{"status": "callback_reached"}, {"status": "callback_reached"}]}), encoding="utf-8")
-    sys.exit(1)
-
-sys.exit(2)
-""",
-                    encoding="utf-8",
-                )
-                (fake_bin / "python.cmd").write_text(f'@"{sys.executable}" "{fake_python}" %*\n', encoding="utf-8")
-                (fake_bin / "docker.cmd").write_text("@exit /b 0\n", encoding="utf-8")
-                env = os.environ.copy()
-                env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
-                env["CALLS_LOG"] = str(calls_log)
-
-                result = subprocess.run(
+    def test_guided_wrapper_reads_changeable_settings_from_env_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            temp_runner_dir = temp_root / "scripts" / "wordpress"
+            temp_runner_dir.mkdir(parents=True)
+            shutil.copy2(CODE_DIR / "phuzz.ps1", temp_root / "phuzz.ps1")
+            shutil.copy2(
+                CODE_DIR / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1",
+                temp_runner_dir / "run-wordpress-phuzz.ps1",
+            )
+            shutil.copy2(
+                CODE_DIR / "scripts" / "wordpress" / "read-phuzz-env.ps1",
+                temp_runner_dir / "read-phuzz-env.ps1",
+            )
+            (temp_root / "phuzz.env").write_text(
+                "\n".join(
                     [
-                        "powershell",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(CODE_DIR / "phuzz.ps1"),
-                        "-Mode",
-                        "recursive",
-                        "-RecursiveInputFile",
-                        str(input_file),
-                        "-RecursiveHookCoverageDir",
-                        str(coverage_dir),
-                        "-RunRecursiveConfigs",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    env=env,
+                        "ONLINE_TIMEOUT_SECONDS=17",
+                        "ONLINE_MAX_VERSIONS=4",
+                        "ONLINE_MAX_CANDIDATES=9",
+                        "ONLINE_CAMPAIGN_TIMEOUT_SECONDS=123",
+                    ]
                 )
+                + "\n",
+                encoding="utf-8",
+            )
 
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["recursive_child_hook_seeds.py", "generated_config_runner.py"])
-                summary = json.loads((output_dir / "recursive_config_run_summary.json").read_text(encoding="utf-8-sig"))
-                self.assertEqual(summary["seed_validation_status"], "failed")
-                self.assertEqual(summary["seed_validation_failed_count"], 2)
-                self.assertEqual(summary["config_runner_status"], "passed")
-                self.assertIn(summary["overall_e2e_status"], {"passed_with_seed_validation_warning", "passed_config_runner"})
-            finally:
-                if output_dir.exists():
-                    shutil.rmtree(output_dir)
-                if backup_dir.exists():
-                    shutil.move(str(backup_dir), str(output_dir))
-
-    def test_guided_wrapper_dry_run_does_not_prompt_when_mode_is_passed(self):
-        result = subprocess.run(
-            [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(CODE_DIR / "phuzz.ps1"),
-                "-Mode",
-                "generated",
-                "-GeneratedConfigTimeoutSeconds",
-                "30",
-                "-PluginSlug",
-                "gamipress",
-                "-NoFollowLogs",
-                "-DryRun",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("-RunGeneratedConfigs", result.stdout)
-        self.assertIn("-GeneratedConfigTimeoutSeconds 30", result.stdout)
-        self.assertIn("-PluginSlug gamipress", result.stdout)
-
-    def test_guided_wrapper_generated_mode_defaults_to_30_second_config_runs(self):
-        result = subprocess.run(
-            [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(CODE_DIR / "phuzz.ps1"),
-                "-Mode",
-                "generated",
-                "-PluginSlug",
-                "gamipress",
-                "-NoFollowLogs",
-                "-DryRun",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("-GeneratedConfigTimeoutSeconds 30", result.stdout)
-
-    def test_guided_wrapper_rejects_generated_config_timeout_above_30(self):
-        result = subprocess.run(
-            [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(CODE_DIR / "phuzz.ps1"),
-                "-Mode",
-                "generated",
-                "-GeneratedConfigTimeoutSeconds",
-                "31",
-                "-PluginSlug",
-                "gamipress",
-                "-NoFollowLogs",
-                "-DryRun",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("GeneratedConfigTimeoutSeconds", result.stderr)
-
-    def test_guided_wrapper_interactive_dry_run_does_not_ask_force_download(self):
-        result = subprocess.run(
-            [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(CODE_DIR / "phuzz.ps1"),
-                "-DryRun",
-            ],
-            input="3\n\nn\n",
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("Force plugin download", result.stdout)
-        self.assertIn("-RunGeneratedConfigs", result.stdout)
-
-    def test_guided_wrapper_generated_mode_lists_plugins_without_manual_config(self):
-        plugin_zip = CODE_DIR / "web" / "applications" / "wordpress" / "_plugins" / "zzzz-generated-only.zip"
-        config_file = CODE_DIR / "fuzzer" / "configs" / "wordpress" / "zzzz-generated-only.json"
-        self.assertFalse(config_file.exists())
-        try:
-            plugin_zip.write_bytes(b"")
             result = subprocess.run(
                 [
                     "powershell",
                     "-ExecutionPolicy",
                     "Bypass",
                     "-File",
-                    str(CODE_DIR / "phuzz.ps1"),
+                    str(temp_root / "phuzz.ps1"),
+                    "-Mode",
+                    "online-linked",
+                    "-PluginSlug",
+                    "demo-plugin",
                     "-DryRun",
                 ],
-                input="3\n\nn\n",
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
-        finally:
-            if plugin_zip.exists():
-                plugin_zip.unlink()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("zzzz-generated-only", result.stdout)
+        self.assertIn("-OnlineTimeoutSeconds 17", result.stdout)
+        self.assertIn("-OnlineMaxVersions 4", result.stdout)
+        self.assertIn("-OnlineMaxCandidates 9", result.stdout)
+        self.assertIn("-OnlineCampaignTimeoutSeconds 123", result.stdout)
 
     def test_guided_wrapper_rejects_invalid_timeout_before_delegating(self):
         result = subprocess.run(
@@ -398,7 +220,7 @@ sys.exit(2)
                 "-File",
                 str(CODE_DIR / "phuzz.ps1"),
                 "-Mode",
-                "default",
+                "online-linked",
                 "-WebTimeoutSeconds",
                 "0",
                 "-DryRun",
@@ -410,7 +232,6 @@ sys.exit(2)
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("WebTimeoutSeconds", result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

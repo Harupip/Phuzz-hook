@@ -15,22 +15,112 @@ from queue import PriorityQueue
 from urllib.parse import urlencode
 from itertools import product
 from functools import reduce
-from collections import ChainMap, Counter
+from collections import ChainMap, Counter, OrderedDict
 
 import traceback
 import requests
-import utils
-from candidate import Candidate
-from mutator import DefaultMutator, EmptyQueueMutator, SingleMutator
-from scoring import DefaultScoringFormula
-from vulncheck import DefaultVulnChecker, ParamBasedVulnChecker
-from utils import fuzz_open
+from core import utils
+from core.candidate import Candidate, sync_dir
+from core.mutator import DefaultMutator, EmptyQueueMutator, SingleMutator
+from core.scoring import DefaultScoringFormula, phuzz_base_energy
+from core.utils import fuzz_open
+from core.finding_artifact import build_finding_record, write_finding_artifact
+from core import online_handoff as handoff
+from core.online_handoff import PauseGate
+
+# Config root inside the worker container; HOOKPHUZZ_PRIORITY_SEED names a replay config below it.
+PRIORITY_CONFIG_DIR = "./configs"
+from fuzz_guidance.cmplog.hints import (
+    apply_cmplog_hint,
+    normalize_comparison_events,
+)
 
 #def print(*args, **kwargs):
 #    pass
 
+
+def _request_auth_context_from_config(config):
+    metadata = config.get('metadata') or {}
+    hook = str(metadata.get('hook_name') or config.get('hook_name') or '')
+    entrypoint = str(config.get('entrypoint_type') or metadata.get('entrypoint_type') or '')
+    if (hook.startswith(('wp_ajax_nopriv_', 'admin_post_nopriv_'))
+            or hook == 'heartbeat_nopriv_received'
+            or entrypoint in {'ajax_unauthenticated', 'admin_post_unauthenticated'}):
+        return 'guest'
+    context = metadata.get('auth_context', 'authenticated')
+    if context not in {'guest', 'authenticated'}:
+        raise ValueError('unsupported auth_context')
+    return context
+
+
+def _disable_auth_cookies_from_config(config):
+    if _request_auth_context_from_config(config) == 'guest':
+        return True
+    metadata = config.get('metadata') if isinstance(config, dict) else {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    auth_mode = str(metadata.get('auth_mode') or config.get('auth_mode') or '').strip().lower()
+    if auth_mode in {'unauth-capable', 'unauthenticated', 'nopriv', 'public'}:
+        return True
+    if auth_mode in {'authenticated', 'auth'}:
+        return False
+    hook_name = str(metadata.get('hook_name') or config.get('hook_name') or '')
+    return hook_name.startswith('wp_ajax_nopriv_')
+
+
+def _without_auth_cookies(cookies):
+    return {
+        name: value for name, value in cookies.items()
+        if not (str(name).startswith('wordpress_') and str(name) != 'wordpress_test_cookie')
+    }
+
+
+def _prepare_request(
+    config, *, base_url, http_method, fuzz_params, fixed_params, request_id, run_id,
+    force_run_id=False,
+):
+    url_parts = list(urlparse.urlparse(base_url))
+    query = dict(urlparse.parse_qsl(url_parts[4]))
+    url_parts[4] = ''
+
+    the_params = {**query, **fuzz_params['query_params'], **fixed_params['query_params']}
+    the_body_params = {**fuzz_params['body_params'], **fixed_params['body_params']}
+    the_cookies = {**fuzz_params['cookies'], **fixed_params['cookies']}
+    if _disable_auth_cookies_from_config(config):
+        the_cookies = _without_auth_cookies(the_cookies)
+    the_headers = {**fuzz_params['headers'], **fixed_params['headers']}
+    auth_context = _request_auth_context_from_config(config)
+    the_headers = {name: value for name, value in the_headers.items()
+                   if name.lower() != 'x-hookphuzz-auth-context'
+                   and not (auth_context == 'guest' and name.lower() == 'cookie')}
+    the_headers['X-HookPhuzz-Auth-Context'] = auth_context
+    the_headers['X-Fuzzer-Covid'] = request_id
+    the_headers['X-HookPhuzz-Request-ID'] = request_id
+    if run_id:
+        if force_run_id:
+            the_headers['X-HookPhuzz-Run-ID'] = run_id
+        else:
+            the_headers.setdefault('X-HookPhuzz-Run-ID', run_id)
+
+    if http_method in ['GET', 'OPTIONS', 'TRACE']:
+        req = requests.Request(method=http_method, url=urlparse.urlunparse(url_parts),
+                                params=the_params, cookies=the_cookies, headers=the_headers)
+    elif http_method in ['POST', 'PUT', 'PATCH', 'DELETE']:
+        content_type = the_headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+        kwargs = {'method': http_method, 'url': urlparse.urlunparse(url_parts),
+                  'params': the_params, 'cookies': the_cookies, 'headers': the_headers}
+        if content_type == 'application/json':
+            kwargs['json'] = the_body_params
+        else:
+            kwargs['data'] = the_body_params
+        req = requests.Request(**kwargs)
+    else:
+        raise Exception('Unknown HTTP method!')
+    return req.prepare()
+
+
 class Fuzzer:
-    def __init__(self, fuzzer_id):
+    def __init__(self, fuzzer_id, config_only=False):
 
         self.fuzzer_id = fuzzer_id
         self.start_time = int(time.time())
@@ -45,6 +135,17 @@ class Fuzzer:
         self.seen_mutations = set()
         self.trace_requests = os.environ.get("PHUZZ_TRACE_REQUESTS", "0") == "1"
         self.request_counter = 0
+        self.cmplog_enabled = os.environ.get("HOOKPHUZZ_CMPLOG", "0") == "1"
+        try:
+            self.stop_on_vuln_count = int(os.environ.get("HOOKPHUZZ_STOP_ON_VULN", "0"))
+        except ValueError as exc:
+            raise ValueError("HOOKPHUZZ_STOP_ON_VULN must be a non-negative integer") from exc
+        if self.stop_on_vuln_count < 0:
+            raise ValueError("HOOKPHUZZ_STOP_ON_VULN must be a non-negative integer")
+        self.vulnerability_count = 0
+        self.cmplog_hints = []
+        self._cmplog_hint_keys = set()
+        self.cmplog_seen_artifacts = set()
 
         self.session = requests.Session()
         self.login_script = None
@@ -84,23 +185,25 @@ class Fuzzer:
             "/shared-tmpfs/", "pathtraversal-error-reports")
         self.xxe_errors_folder = os.path.join(
             "/shared-tmpfs/", "xxe-error-reports")
-        self.output_dir = os.path.join("./output", f"fuzzer-{fuzzer_id}")
+        self.output_dir = os.path.join("./output", "workers", f"fuzzer-{fuzzer_id}")
         if os.path.exists(self.output_dir):
             shutil.rmtree(self.output_dir)
-        os.mkdir(self.output_dir)
+        os.makedirs(self.output_dir, exist_ok=True)
 
         ### 
         # BEGIN Define Fuzzing modules
         ####
         self.scoring_formula = DefaultScoringFormula()
         self.mutator = DefaultMutator()
-        #self.vulnchecker = DefaultVulnChecker(
-        self.vulnchecker = ParamBasedVulnChecker(
-            mysql_errors_folder=self.mysql_errors_folder,
-            shell_errors_folder=self.shell_errors_folder,
-            unserialize_errors_folder=self.unserialize_errors_folder,
-            pathtraversal_errors_folder=self.pathtraversal_errors_folder,
-            xxe_errors_folder=self.xxe_errors_folder,
+        self.vulnchecker = None
+        if not config_only:
+            from core.vulncheck import ParamBasedVulnChecker
+            self.vulnchecker = ParamBasedVulnChecker(
+                mysql_errors_folder=self.mysql_errors_folder,
+                shell_errors_folder=self.shell_errors_folder,
+                unserialize_errors_folder=self.unserialize_errors_folder,
+                pathtraversal_errors_folder=self.pathtraversal_errors_folder,
+                xxe_errors_folder=self.xxe_errors_folder,
             )
         ### 
         # END Define Fuzzing modules
@@ -141,6 +244,8 @@ class Fuzzer:
         elif candidate.is_initial_candidate:
             parts.append("candidate=initial")
 
+        parts.append(f"mutation_source={getattr(candidate, 'mutation_source', 'normal')}")
+
         if response is not None:
             parts.append(f"status={response.status_code}")
             parts.append(f"bytes={len(response.text)}")
@@ -149,6 +254,30 @@ class Fuzzer:
             parts.append(f"error={self._short_repr(str(error))}")
 
         print(" ".join(parts))
+
+    def _ingest_cmplog_hints(self, candidate):
+        """Normalize one completed Zend artifact before the next mutation."""
+        if not self.cmplog_enabled:
+            return
+        artifact_path = os.path.join(
+            "/shared", "opcode-events", f"{candidate.coverage_id}.json"
+        )
+        if artifact_path in self.cmplog_seen_artifacts or not os.path.exists(artifact_path):
+            return
+        self.cmplog_seen_artifacts.add(artifact_path)
+        try:
+            with fuzz_open(artifact_path, "r") as artifact_file:
+                artifact = json.load(artifact_file)
+        except (OSError, ValueError):
+            return
+        if not isinstance(artifact, dict) or artifact.get("request_id") != candidate.coverage_id:
+            return
+        for hint in normalize_comparison_events(artifact, candidate.fuzz_params):
+            hint_key = json.dumps(hint, sort_keys=True, default=str)
+            if hint_key in self._cmplog_hint_keys:
+                continue
+            self._cmplog_hint_keys.add(hint_key)
+            self.cmplog_hints.append(hint)
 
     def save_output_vulnerable(self):
         with open(
@@ -178,6 +307,33 @@ class Fuzzer:
                 if not os.path.exists(vuln_info_file):
                     continue
                 shutil.copyfile(vuln_info_file, os.path.join(self.output_dir, f"{k}-{candidate.coverage_id}.json"))
+
+        run_id = os.environ.get("HOOKPHUZZ_LEGACY_RUN_ID", "") or f"fuzzer-{self.fuzzer_id}-{self.start_time}"
+        finding_records = []
+        for vuln_type, candidates in self.vulnerable_candidates.items():
+            for candidate in candidates:
+                finding_records.append(
+                    build_finding_record(candidate, vuln_type=vuln_type, run_id=run_id)
+                )
+
+        finding_path = os.environ.get("HOOKPHUZZ_FINDING_ARTIFACT", "")
+        if not finding_path:
+            safe_run_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", run_id).strip(".-") or "worker"
+            finding_path = os.path.join(
+                "/shared-tmpfs",
+                "fuzzer-findings",
+                f"{safe_run_id}.json",
+            )
+        try:
+            write_finding_artifact(
+                finding_path,
+                run_id=run_id,
+                fuzzer_id=self.fuzzer_id,
+                findings=finding_records,
+                run_token=os.environ.get("HOOKPHUZZ_FINDING_RUN_TOKEN", ""),
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"Could not save vulnerability finding artifact: {exc}")
 
         print("Vulnerable candidates saved!")
 
@@ -237,7 +393,7 @@ class Fuzzer:
         # Make sure that 'print_timestamps' is set
         self.config['print_timestamps'] = self.config.get('print_timestamps', False)
 
-        if "login" in self.config and self.config["login"]:
+        if "login" in self.config and self.config["login"] and not self._disable_auth_cookies():
             login_cookies = self.login()
             for k,v in login_cookies.items():
                 if 'cookies' in self.config and 'login' in self.config['cookies']:
@@ -271,11 +427,14 @@ class Fuzzer:
                         param_name = param['name']
                         if r.match(param_name):
                             if not param_name in fixed_dict:
-                                fixed_dict[param_name] = set()
+                                fixed_dict[param_name] = []
                             if 'value' in param:
-                                fixed_dict[param_name].add(param['value'])
+                                if param['value'] not in fixed_dict[param_name]:
+                                    fixed_dict[param_name].append(param['value'])
                             elif 'seeds' in param:
-                                fixed_dict[param_name].update(param['seeds'])
+                                for value in param['seeds']:
+                                    if value not in fixed_dict[param_name]:
+                                        fixed_dict[param_name].append(value)
                             else:
                                 raise Exception(f"Neither seeds nor value for param {param_name}")
 
@@ -294,11 +453,14 @@ class Fuzzer:
                             continue
                         if r.match(param_name):
                             if not param_name in fuzz_dict:
-                                fuzz_dict[param_name] = set()
+                                fuzz_dict[param_name] = []
                             if 'value' in param:
-                                fuzz_dict[param_name].add(param['value'])
+                                if param['value'] not in fuzz_dict[param_name]:
+                                    fuzz_dict[param_name].append(param['value'])
                             elif 'seeds' in param:
-                                fuzz_dict[param_name].update(param['seeds'])
+                                for value in param['seeds']:
+                                    if value not in fuzz_dict[param_name]:
+                                        fuzz_dict[param_name].append(value)
                             else:
                                 raise Exception(f"Neither seeds nor value for param {param_name}")
             else:
@@ -311,11 +473,14 @@ class Fuzzer:
                     if config_key == 'headers' and param_name.lower() in ["host", "cookie"]:
                         continue
                     if not param_name in fuzz_dict:
-                        fuzz_dict[param_name] = set()
+                        fuzz_dict[param_name] = []
                     if 'value' in param:
-                        fuzz_dict[param_name].add(param['value'])
+                        if param['value'] not in fuzz_dict[param_name]:
+                            fuzz_dict[param_name].append(param['value'])
                     elif 'seeds' in param:
-                        fuzz_dict[param_name].update(param['seeds'])
+                        for value in param['seeds']:
+                            if value not in fuzz_dict[param_name]:
+                                fuzz_dict[param_name].append(value)
                     else:
                         raise Exception(f"Neither seeds nor value for param {param_name}")
 
@@ -327,10 +492,10 @@ class Fuzzer:
             setattr(self, f"fuzz_{config_key}", fuzz_dict)
             setattr(self, f"fixed_{config_key}", fixed_dict)
 
-    def load_config(self, config_path):
+    def load_config(self, config_path, config_dir="./configs"):
         try:
             self.config = json.load(
-                open(os.path.join("./configs", f"{config_path}.json"))
+                open(os.path.join(config_dir, f"{config_path}.json"))
             )
         except Exception as e:
             print(e)
@@ -494,55 +659,25 @@ class Fuzzer:
             return False
 
     def prepare_request(self, candidate):
-        base_url = candidate.http_target
+        legacy_run_id = os.environ.get("HOOKPHUZZ_LEGACY_RUN_ID", "")
+        return _prepare_request(
+            self.config,
+            base_url=candidate.http_target,
+            http_method=candidate.http_method,
+            fuzz_params=candidate.fuzz_params,
+            fixed_params=candidate.fixed_params,
+            request_id=candidate.coverage_id,
+            run_id=legacy_run_id,
+        )
 
-        # based on https://stackoverflow.com/a/2506477
-        url_parts = list(urlparse.urlparse(base_url))
-        query = dict(urlparse.parse_qsl(url_parts[4]))
-        url_parts[4] = '' # reset query string, which we will set using params={...}
+    def _request_auth_context(self):
+        return _request_auth_context_from_config(self.config)
 
-        the_params = {**query, **candidate.fuzz_params['query_params'], **candidate.fixed_params['query_params']}
-        the_body_params = {**candidate.fuzz_params['body_params'], **candidate.fixed_params['body_params']}
-        the_cookies = {**candidate.fuzz_params['cookies'], **candidate.fixed_params['cookies']} # self._urlencode_dict()
-        the_headers = {**candidate.fuzz_params['headers'], **candidate.fixed_params['headers']}
-        the_headers["X-FUZZER-COVID"] = candidate.coverage_id
+    def _disable_auth_cookies(self):
+        return _disable_auth_cookies_from_config(self.config)
 
-        # print({
-        #     'query': the_params,
-        #     'cookies': the_cookies,
-        #     'headers': the_headers,
-        #     'body': the_body_params    
-        #     })
-
-        if candidate.http_method in ["GET", "OPTIONS", "TRACE"]:
-            req = requests.Request(method=candidate.http_method, 
-                                    url=urlparse.urlunparse(url_parts),
-                                    params=the_params,
-                                    cookies=the_cookies,
-                                    headers=the_headers)
-
-        elif candidate.http_method in ["POST", "PUT", "DELETE"]:
-            if the_headers.get('Content-Type', '') in ['application/json']:
-                req = requests.Request(method=candidate.http_method, 
-                                    url=urlparse.urlunparse(url_parts),
-                                    params=the_params,
-                                    cookies=the_cookies,
-                                    headers=the_headers,
-                                    json=the_body_params)
-            else:
-                req = requests.Request(method=candidate.http_method, 
-                                    url=urlparse.urlunparse(url_parts),
-                                    params=the_params,
-                                    cookies=the_cookies,
-                                    headers=the_headers,
-                                    data=the_body_params)
-
-        else:
-            raise Exception("Unknown HTTP method!")
-
-        prepared = req.prepare()
-
-        return prepared
+    def _without_auth_cookies(self, cookies):
+        return _without_auth_cookies(cookies)
 
     def run(self):
         self.load_request_data()
@@ -565,19 +700,57 @@ class Fuzzer:
         return c
 
 
-    def ff_mutate(self, c):
+    def ff_mutate(self, c, *, target=None):
+        """Mutate one field; ``target`` = (bucket, name) pins it and leaves CmpLog hints queued."""
+
+        while target is None and self.cmplog_hints:
+            hint = self.cmplog_hints.pop(0)
+            if (hint.get("opcode") == "TYPE_CHECK" and hint.get("candidate_value") is None
+                    and hint.get("mutation") != "remove"):
+                headers = {**c.fuzz_params['headers'], **c.fixed_params['headers']}
+                content_type = headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+                if c.http_method not in ['POST', 'PUT', 'PATCH', 'DELETE'] or content_type != 'application/json':
+                    continue
+            applied = apply_cmplog_hint(c.fuzz_params, hint)
+            if applied is None:
+                continue
+            http_target = c.http_target
+            if hint.get("mutation") == "remove" and applied["mutated_param_type"] == "query_params":
+                target = urlparse.urlsplit(http_target)
+                query = [(key, value) for key, value in urlparse.parse_qsl(target.query, keep_blank_values=True)
+                         if key != applied["mutated_param_name"]]
+                http_target = urlparse.urlunsplit(target._replace(query=urlencode(query)))
+            return Candidate(
+                parent=c,
+                priority=self.scoring_formula.calculate_priority(c),
+                http_target=http_target,
+                http_method=c.http_method,
+                fixed_params=copy.deepcopy(c.fixed_params),
+                fuzz_params=applied["fuzz_params"],
+                fuzz_weights=copy.deepcopy(c.fuzz_weights),
+                fuzzer_id=self.fuzzer_id,
+                mutated_param_type=applied["mutated_param_type"],
+                mutated_param_name=applied["mutated_param_name"],
+                mutation_source=applied["mutation_source"],
+                cmplog_hint=applied["cmplog_hint"],
+            )
 
         mutator = SingleMutator()
 
-        choice_keys = list(filter(lambda x: c.fuzz_params[x], c.fuzz_params))
-        choice_weights = list(map(lambda x: c.fuzz_weights[x], choice_keys))
-        if not choice_keys or not choice_weights:
-            return None
-        param_type = random.choices(choice_keys, weights=choice_weights)[0]
-        param_name = random.choice(list(c.fuzz_params[param_type].keys()))
+        if target is not None:
+            param_type, param_name = target
+            if param_name not in c.fuzz_params.get(param_type, {}):
+                return None
+        else:
+            choice_keys = list(filter(lambda x: c.fuzz_params[x], c.fuzz_params))
+            choice_weights = list(map(lambda x: c.fuzz_weights[x], choice_keys))
+            if not choice_keys or not choice_weights:
+                return None
+            param_type = random.choices(choice_keys, weights=choice_weights)[0]
+            param_name = random.choice(list(c.fuzz_params[param_type].keys()))
 
         param_value = c.fuzz_params[param_type][param_name]
-        new_value = mutator.mutate(param_value)
+        new_value = "" if param_value is None else mutator.mutate(param_value)
 
         fuzz_params = copy.deepcopy(c.fuzz_params)
         fuzz_params[param_type][param_name] = new_value
@@ -626,6 +799,7 @@ class Fuzzer:
                 vuln_id = c.get_paths_hash()
                 if not vuln_id in self.unique_vulnerable_candidates[k]:
                     self.unique_vulnerable_candidates[k].add(vuln_id)
+                self.vulnerability_count += 1
 
                 print(
                     f"{k}: {len(self.vulnerable_candidates[k])} ({len(self.unique_vulnerable_candidates[k])})"
@@ -690,7 +864,7 @@ class Fuzzer:
         candidate.number_of_new_paths = number_of_new_paths
 
     def ff_sync_candidates(self):
-        sync_path = "/sync-tmpfs/"
+        sync_path = os.path.join(sync_dir(), "")
 
         file_hashes = set(map(lambda x: x.replace(sync_path,"").replace(".json", ""), glob.glob(sync_path + "[a-z0-9]*.json")))
 
@@ -735,22 +909,251 @@ class Fuzzer:
                 if re.match(r, k):
                     candidate.fixed_params['cookies'][k] = v[0] # Always use the first value
 
-    def fuzz_fast(self):
-        counter = 0
+    def _ff_attempt(self, candidate, *, pause_gate, round_id, energy, attempt, target=None):
+        """One mutation attempt of a round; True when the mutation found new paths."""
+        if pause_gate:
+            pause_gate.wait_if_paused(round_id=round_id, allocated_energy=energy, attempts_used=attempt)
+        interesting = False
+        if self.stop_on_vuln_count > 0 and os.path.exists("/sync-tmpfs/vuln_found"):
+            sys.exit(1337)
 
-        self.ff_candidates = [] 
+        mutated_candidate = (self.ff_mutate(candidate) if target is None
+                             else self.ff_mutate(candidate, target=target))
+        if not mutated_candidate:
+            return False
+        mutated_candidate_hash = mutated_candidate.get_params_hash()
+
+        #print("Mutation: ", mutated_candidate_hash, mutated_candidate.fuzz_params)
+        if mutated_candidate_hash in self.seen_mutations:
+            return False
+        else:
+            self.seen_mutations.add(mutated_candidate_hash)
+
+        if os.path.exists(mutated_candidate.get_sync_file()):
+            mutated_candidate = self.ff_load_candidate(mutated_candidate_hash)
+            if mutated_candidate.is_interesting and mutated_candidate_hash not in self.ff_interesting_candidates_hashes:
+                self.ff_interesting_candidates.append(mutated_candidate)
+                self.ff_interesting_candidates_hashes.add(mutated_candidate_hash)
+            return False
+
+        if pause_gate:
+            # A request that arrived while this mutation was generated.
+            pause_gate.wait_if_paused(round_id=round_id, allocated_energy=energy, attempts_used=attempt)
+        self.ff_send_request(mutated_candidate)
+        self._ingest_cmplog_hints(mutated_candidate)
+
+        measured = self.ff_get_coverage(mutated_candidate) != 0
+        self.calculate_score(mutated_candidate)
+        self.calculate_priority(mutated_candidate)
+        self._remember_scored(mutated_candidate, pause_gate, measured=measured)
+
+
+        if self.ff_has_exceptions(mutated_candidate):
+            pass
+
+        if self.ff_has_vulns(mutated_candidate):
+            self.ff_vulnerable_candidates.append(mutated_candidate)
+
+            for vuln_type in mutated_candidate.vulns:
+                stop = int(time.time())
+                diff = stop - self.start_time
+                print(f"\n\n\n\n\n\nFound {vuln_type}! in {diff}s\n\n\n\n\n\n")
+            if self.stop_on_vuln_count > 0 and self.vulnerability_count >= self.stop_on_vuln_count:
+                stop = int(time.time())
+                diff = stop - self.start_time
+                with open("/sync-tmpfs/vuln_found", "w") as f:
+                    f.write(f"Found by {self.fuzzer_id} in {diff}s")
+                sys.exit(1337)
+
+        if self.ff_is_interesting(mutated_candidate):
+            #print("TP priority / score:", mutated_candidate.priority, mutated_candidate.score)
+            self.ff_interesting_candidates.append(mutated_candidate)
+            self.ff_interesting_candidates_hashes.add(mutated_candidate_hash)
+            if (mutated_candidate.mutated_param_type and mutated_candidate.mutated_param_name
+                    and mutated_candidate.mutated_param_name in mutated_candidate.fuzz_params.get(
+                        mutated_candidate.mutated_param_type, {})):
+                fixed_params = copy.deepcopy(mutated_candidate.fixed_params)
+                fuzz_params = copy.deepcopy(mutated_candidate.fuzz_params)
+                fuzz_weights = copy.deepcopy(mutated_candidate.fuzz_weights)
+
+                fixed_params[mutated_candidate.mutated_param_type][mutated_candidate.mutated_param_name] = mutated_candidate.fuzz_params[mutated_candidate.mutated_param_type][mutated_candidate.mutated_param_name]
+                del fuzz_params[mutated_candidate.mutated_param_type][mutated_candidate.mutated_param_name]
+                if not fuzz_params[mutated_candidate.mutated_param_type]:
+                    del fuzz_weights[mutated_candidate.mutated_param_type]
+
+                new_candidate = Candidate(
+                    parent=mutated_candidate.parent,
+                    score=mutated_candidate.parent.score,
+                    priority=mutated_candidate.parent.priority,
+                    http_target=mutated_candidate.http_target,
+                    http_method=mutated_candidate.http_method,
+                    fixed_params=fixed_params,
+                    fuzz_params=fuzz_params,
+                    fuzz_weights=fuzz_weights,
+                    fuzzer_id=self.fuzzer_id
+                    )
+                #print("NEW params: ", new_candidate.fuzz_params, "with prio:", new_candidate.priority)
+                self.ff_interesting_candidates.append(new_candidate)
+                self.ff_interesting_candidates_hashes.add(new_candidate.get_params_hash())
+            interesting = True
+
+        mutated_candidate.write_sync_file()
+        if os.environ["FUZZER_CLEANUP"] == "1":
+            self.cleanup(mutated_candidate)
+        return interesting
+
+    def _remember_scored(self, candidate, pause_gate, *, measured):
+        """Online-linked only: original PHUZZ energy of recent sent requests, by request ID (= coverage ID).
+
+        Numbers only, so no response body or parent chain stays alive. A request without
+        coverage has no measured energy (ff_get_coverage returned 0), so it is not cached.
+        """
+        if pause_gate is None or not measured:
+            return
+        self._scored_energy[candidate.coverage_id] = int(phuzz_base_energy(candidate, candidate.score))
+        while len(self._scored_energy) > 4096:
+            self._scored_energy.popitem(last=False)
+
+    def _phuzz_energy_for(self, request_id):
+        return self._scored_energy.get(request_id)
+
+    def _reject_priority_seed(self, reason, detail=""):
+        """A handoff promised the verified seed first: stop instead of fuzzing without it."""
+        self._priority_log({"status": "REJECTED", "reason": reason, "detail": detail})
+        sys.exit(f"HOOKPHUZZ_PRIORITY_SEED rejected: {reason}")
+
+    def _choose_priority_target(self, targets):
+        return random.choice(targets)
+
+    def _priority_log(self, payload):
+        print("[priority] " + json.dumps(payload, sort_keys=True))
+        # Host copy for later checks and scripts/wordpress/watch-online-linked.ps1: stdout dies with the
+        # container and fuzzer-N is wiped on start, so keep one file per worker run beside those folders.
+        run_id = os.environ.get("HOOKPHUZZ_LEGACY_RUN_ID", "")
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "-", run_id).strip("-") or f"fuzzer-{self.fuzzer_id}"
+        path = os.path.join(os.path.dirname(self.output_dir), "priority", name + ".json")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as handle:
+                json.dump({**payload, "worker_run_id": run_id}, handle, sort_keys=True)
+            os.replace(path + ".tmp", path)
+        except OSError as exc:
+            print(f"[priority] could not save {path}: {exc}")
+
+    def _load_priority_seed(self):
+        """Build the verified replay seed of HOOKPHUZZ_PRIORITY_SEED, or None after logging why not."""
+        raw = os.environ.get("HOOKPHUZZ_PRIORITY_SEED", "")
+        if not raw:
+            return None
+        try:
+            descriptor = json.loads(raw)
+            slug = str(descriptor["replay_slug"])
+            if not slug or os.path.isabs(slug) or ".." in slug.replace("\\", "/").split("/"):
+                raise ValueError("replay_slug must stay under the config root")
+            mode = handoff.priority_energy_mode(descriptor.get("mode"))
+            for name in ("allocated_energy", "attempts_used", "seed_phuzz_energy"):
+                if name in descriptor and type(descriptor[name]) is not int:
+                    raise ValueError(f"{name} must be an integer")
+            with open(os.path.join(PRIORITY_CONFIG_DIR, slug + ".json"), encoding="utf-8-sig") as f:
+                replay = json.load(f)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._reject_priority_seed("PRIORITY_SEED_UNREADABLE", str(exc))
+        if handoff.config_hash(replay) != descriptor.get("replay_hash"):
+            self._reject_priority_seed("REPLAY_HASH_MISMATCH")
+        buckets = ["headers", "cookies", "query_params", "body_params"]
+        targets = []
+        for row in descriptor.get("targets") or []:
+            if (isinstance(row, list) and len(row) == 2 and row[0] in buckets
+                    and row[1] in getattr(self, f"fuzz_{row[0]}", {})):
+                targets.append((row[0], row[1]))
+        if not targets:
+            self._reject_priority_seed("NO_FUZZABLE_TARGET")
+        fixed_params, fuzz_params = {}, {}
+        for bucket in buckets:
+            section = replay.get(bucket) if isinstance(replay.get(bucket), dict) else {}
+            values = {row["name"]: row["value"] for row in section.get("data", [])
+                      if isinstance(row, dict) and "name" in row and "value" in row}
+            # The updated config decides fixed/fuzz; the replay supplies the branch-opening values.
+            fixed_params[bucket] = {name: values.get(name, seeds[0] if seeds else "")
+                                    for name, seeds in getattr(self, f"fixed_{bucket}").items()}
+            fuzz_params[bucket] = {name: values.get(name, seeds[0] if seeds else "")
+                                   for name, seeds in getattr(self, f"fuzz_{bucket}").items()}
+        seed = Candidate(
+            score=100, priority=100, http_target=self.config["target"],
+            http_method=(replay.get("methods") or self.http_methods)[0], is_initial_candidate=True,
+            fixed_params=fixed_params, fuzz_params=fuzz_params,
+            fuzz_weights={bucket: getattr(self, f"weight_{bucket}") for bucket in buckets},
+            fuzzer_id=self.fuzzer_id,
+        )
+        self.ff_reset_cookies(seed)
+        return {"candidate": seed, "targets": targets, "descriptor": {**descriptor, "mode": mode}}
+
+    def _ff_priority_round(self, priority, pause_gate):
+        """Send the verified seed, then mutate only its new fields before any normal seed."""
+        seed, targets, descriptor = priority["candidate"], priority["targets"], priority["descriptor"]
+        if pause_gate:
+            pause_gate.wait_if_paused(round_id=0, allocated_energy=0, attempts_used=0)
+        self.ff_send_request(seed)
+        self._ingest_cmplog_hints(seed)
+        coverage_missing = self.ff_get_coverage(seed) == 0
+        self.calculate_score(seed)
+        self.calculate_priority(seed)
+        if self.ff_is_interesting(seed):
+            self.ff_interesting_candidates.append(seed)
+            self.ff_interesting_candidates_hashes.add(seed.get_params_hash())
+        self.ff_candidates.append(seed)
+        self.seen_mutations.add(seed.get_params_hash())
+        self._remember_scored(seed, pause_gate, measured=not coverage_missing)
+        # The old worker's PHUZZ energy of the verified request itself; else score the rebuilt seed.
+        if type(descriptor.get("seed_phuzz_energy")) is int and descriptor["seed_phuzz_energy"] > 0:
+            seed_energy, seed_source = descriptor["seed_phuzz_energy"], "WORKER_SCORE"
+        elif coverage_missing:
+            seed_energy, seed_source = 1, "SEED_COVERAGE_UNAVAILABLE"
+        else:
+            # seed-plus-bonus is defined on original PHUZZ, not on the scheduler's scoring mode.
+            seed_energy, seed_source = int(phuzz_base_energy(seed, seed.score)), "RESCORED"
+        allocated = int(descriptor.get("allocated_energy") or 0)
+        used = int(descriptor.get("attempts_used") or 0)
+        energy = handoff.priority_energy(descriptor["mode"], seed_energy=seed_energy, target_count=len(targets),
+                                         allocated_energy=allocated, attempts_used=used)
+        per_field = Counter()
+        for attempt in range(energy):
+            target = self._choose_priority_target(targets)
+            per_field[f"{target[0]}:{target[1]}"] += 1
+            self._ff_attempt(seed, pause_gate=pause_gate, round_id=0, energy=energy, attempt=attempt, target=target)
+        self._priority_log({
+            "status": "DONE", "mode": descriptor["mode"], "allocated_energy": allocated, "attempts_used": used,
+            "seed_energy": seed_energy, "seed_energy_source": seed_source,
+            "bonus": len(targets) if descriptor["mode"] == "seed-plus-bonus" else 0,
+            "granted": energy, "attempted": sum(per_field.values()), "per_field": dict(per_field),
+            "seed_coverage": "SEED_COVERAGE_UNAVAILABLE" if coverage_missing else "AVAILABLE",
+        })
+
+    def fuzz_fast(self):
+        self.ff_candidates = []
         # Th is self.seen_mutations
         self.ff_interesting_candidates = []
         self.ff_interesting_candidates_hashes = set()
         self.ff_vulnerable_candidates = []
+        self._scored_energy = OrderedDict()
+        # Online-linked handoff: stop between requests while the coordinator verifies a child.
+        pause_gate = PauseGate.from_env(energy_for=self._phuzz_energy_for)
+
+        # A config activated by a verified handoff fuzzes its new fields first.
+        priority = self._load_priority_seed()
+        if priority is not None:
+            self._ff_priority_round(priority, pause_gate)
 
         # Send initial requests first
         for c in self.generate_initial_candidates():
+            if pause_gate:
+                pause_gate.wait_if_paused(round_id=0, allocated_energy=0, attempts_used=0)
             self.ff_send_request(c)
-            counter += 1
-            self.ff_get_coverage(c)
+            self._ingest_cmplog_hints(c)
+            measured = self.ff_get_coverage(c) != 0
             self.calculate_score(c)
             self.calculate_priority(c)
+            self._remember_scored(c, pause_gate, measured=measured)
             if self.ff_is_interesting(c):
                 self.ff_interesting_candidates.append(c)
                 self.ff_interesting_candidates_hashes.add(c.get_params_hash())
@@ -761,7 +1164,7 @@ class Fuzzer:
         print("Synced new candidates (total / new / interesting): ", sync_total, sync_new, sync_interesting)
 
         choose_offset = 0
-        round_time = time.time()
+        round_id = 0
         while True:
             sync_total, sync_new, sync_interesting = self.ff_sync_candidates()
             #print("Synced new candidates (total / new / interesting): ", sync_total, sync_new, sync_interesting)
@@ -774,91 +1177,11 @@ class Fuzzer:
             # This is the handoff from score/priority land into scheduler budget.
             energy = self.calculate_energy(candidate)
             #print(energy)
+            round_id += 1
             # This loop is where integer `energy` becomes actual mutation attempts.
             for i in range(energy):
-                if os.path.exists("/sync-tmpfs/vuln_found"):
-                    sys.exit(1337)
-
-                mutated_candidate = self.ff_mutate(candidate)
-                if not mutated_candidate:
-                    continue
-                mutated_candidate_hash = mutated_candidate.get_params_hash()
-
-                #print("Mutation: ", mutated_candidate_hash, mutated_candidate.fuzz_params)
-                if mutated_candidate_hash in self.seen_mutations:
-                    continue
-                else:
-                    self.seen_mutations.add(mutated_candidate_hash)
-
-                if os.path.exists(mutated_candidate.get_sync_file()):
-                    mutated_candidate = self.ff_load_candidate(mutated_candidate_hash)
-                    if mutated_candidate.is_interesting and mutated_candidate_hash not in self.ff_interesting_candidates_hashes:
-                        self.ff_interesting_candidates.append(mutated_candidate)
-                        self.ff_interesting_candidates_hashes.add(mutated_candidate_hash)
-                    continue
-
-                self.ff_send_request(mutated_candidate)
-                counter += 1
-
-                if counter % 100 == 0:
-                    time_diff = time.time() - round_time
-                    #print(
-                    #    f"Performance: {time_diff}s for 0.1k reqs -> {1.0/(time_diff/100)} reqs/s"
-                    #)
-                    round_time = time.time()
-
-                self.ff_get_coverage(mutated_candidate)
-                self.calculate_score(mutated_candidate)
-                self.calculate_priority(mutated_candidate)
-
-
-                if self.ff_has_exceptions(mutated_candidate):
-                    pass
-
-                if self.ff_has_vulns(mutated_candidate):
-                    self.ff_vulnerable_candidates.append(mutated_candidate)
-
-                    for vuln_type in mutated_candidate.vulns:
-                        stop = int(time.time())
-                        diff = stop - self.start_time
-                        print(f"\n\n\n\n\n\nFound {vuln_type}! in {diff}s\n\n\n\n\n\n")
-                        with open("/sync-tmpfs/vuln_found", "w") as f:
-                            f.write(f"Found by {self.fuzzer_id} in {diff}s")
-                        sys.exit(1337) #TODO: comment me out!
-
-                if self.ff_is_interesting(mutated_candidate):
-                    #print("TP priority / score:", mutated_candidate.priority, mutated_candidate.score)
-                    self.ff_interesting_candidates.append(mutated_candidate)
-                    self.ff_interesting_candidates_hashes.add(mutated_candidate_hash)
-                    if mutated_candidate.mutated_param_type and mutated_candidate.mutated_param_name:
-                        fixed_params = copy.deepcopy(mutated_candidate.fixed_params)
-                        fuzz_params = copy.deepcopy(mutated_candidate.fuzz_params)
-                        fuzz_weights = copy.deepcopy(mutated_candidate.fuzz_weights)
-
-                        fixed_params[mutated_candidate.mutated_param_type][mutated_candidate.mutated_param_name] = mutated_candidate.fuzz_params[mutated_candidate.mutated_param_type][mutated_candidate.mutated_param_name]
-                        del fuzz_params[mutated_candidate.mutated_param_type][mutated_candidate.mutated_param_name]
-                        if not fuzz_params[mutated_candidate.mutated_param_type]:
-                            del fuzz_weights[mutated_candidate.mutated_param_type]
-
-                        new_candidate = Candidate(
-                            parent=mutated_candidate.parent,
-                            score=mutated_candidate.parent.score,
-                            priority=mutated_candidate.parent.priority,
-                            http_target=mutated_candidate.http_target,
-                            http_method=mutated_candidate.http_method,
-                            fixed_params=fixed_params,
-                            fuzz_params=fuzz_params,
-                            fuzz_weights=fuzz_weights,
-                            fuzzer_id=self.fuzzer_id
-                            )
-                        #print("NEW params: ", new_candidate.fuzz_params, "with prio:", new_candidate.priority)
-                        self.ff_interesting_candidates.append(new_candidate)
-                        self.ff_interesting_candidates_hashes.add(new_candidate.get_params_hash())
+                if self._ff_attempt(candidate, pause_gate=pause_gate, round_id=round_id, energy=energy, attempt=i):
                     choose_offset = 0
-
-                mutated_candidate.write_sync_file()
-                if os.environ["FUZZER_CLEANUP"] == "1":
-                    self.cleanup(mutated_candidate)
 
 
 if __name__ == "__main__":

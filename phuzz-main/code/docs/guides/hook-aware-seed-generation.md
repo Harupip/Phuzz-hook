@@ -1,3 +1,5 @@
+> Historical workflow guide: the generated/zend/online mode commands below were retired on 2026-09-21. Use [online-linked](online-linked-flow.md) for the supported workflow. Library and evidence descriptions remain reference material.
+
 # Runtime Hook Seed Generation
 
 Runtime hook seed generation turns uncovered WordPress callbacks into PHUZZ-compatible HTTP seed suggestions.
@@ -34,20 +36,37 @@ The source file must be readable from the host running the exporter. If a covera
 
 ## Direct HTTP Hook Mapping
 
-The generator creates replayable seeds for these hook families:
+The generator creates replayable seeds for these hook families. A hook prefix identifies the WordPress dispatcher, action, and authentication mode; it does not prove the HTTP verb.
 
-| Hook family | Method | Path | Auth mode | Priority |
+| Hook family | Path | Method decision | Auth mode | Priority |
 | --- | --- | --- | --- | --- |
-| `wp_ajax_nopriv_*` | `POST` | `/wp-admin/admin-ajax.php` | `unauth-capable` | `highest` |
-| `admin_post_nopriv_*` | `POST` | `/wp-admin/admin-post.php` | `unauth-capable` | `highest` |
-| `wp_ajax_*` | `POST` | `/wp-admin/admin-ajax.php` | `authenticated` | `high` |
-| `admin_post_*` | `POST` | `/wp-admin/admin-post.php` | `authenticated` | `high` |
+| `wp_ajax_nopriv_*` | `/wp-admin/admin-ajax.php` | evidence resolver | `unauth-capable` | `highest` |
+| `admin_post_nopriv_*` | `/wp-admin/admin-post.php` | evidence resolver | `unauth-capable` | `highest` |
+| `wp_ajax_*` | `/wp-admin/admin-ajax.php` | evidence resolver | `authenticated` | `high` |
+| `admin_post_*` | `/wp-admin/admin-post.php` | evidence resolver | `authenticated` | `high` |
 
 Other hooks stay manual-only unless later code adds a supported route mapping.
 
+### Why Almost Every Seed Used To Be POST
+
+The original entrypoint rules coupled two different decisions: mapping a hook to its endpoint and choosing a convenient replay method. AJAX, admin-post, login, and heartbeat templates stored `POST`, and `seed_template_for_callback()` copied that value before the generator inspected parameter provenance. `_GET` could therefore move a parameter into the query string without changing the already-selected `POST` method. Tests covered the resulting templates, so the compatibility assumption remained stable even though the hook prefix never proved the verb.
+
+Method selection is centralized in `discovery/entrypoints/method_resolution.py`. The precedence is: declared REST method, exact `GET`/`POST` source evidence, then a callback- and request-ID-correlated runtime request method. Every seed records `resolved_method`, `candidate_methods`, `method_status`, `method_source`, `method_confidence`, `method_evidence`, `observed_request_method`, `route_declared_methods`, and `seed_variant_id`.
+
+### When POST Can Still Appear
+
+- A declared REST `POST`, a correlated successful runtime `POST`, or a callback that reads only `$_POST` is evidence-backed POST.
+- `$_REQUEST` uses a correlated runtime method when available and is labeled `runtime_observed`; this proves that method worked for the observation, not that the endpoint is method-exclusive.
+- `$_REQUEST` without correlated runtime evidence remains unresolved with `method=null`, `method_status=ambiguous`, and `candidate_methods=[GET, POST]`; export blocks it from becoming a single fuzzing-ready config.
+- Cookie-only, unreadable source, `FILES`, raw body, or otherwise absent verb evidence is also ambiguous. Cookie and body placement do not prove a verb.
+- Version 1 artifacts keep their stored method for compatibility and are marked `method_source=legacy_artifact`, not observed.
+- Old runtime artifacts that cannot be correlated by plugin, hook/route, callback, and request ID are not accepted as runtime evidence.
+
+Direct `$_GET`/`INPUT_GET` and `$_POST`/`INPUT_POST` reads are canonical source-exact evidence for GET and POST respectively.
+
 ## Entrypoint Rule Ownership
 
-Entrypoint mapping rules live in `code/fuzzer/hook_energy/entrypoints.py`. That file is grouped by entrypoint family (`WordPress AJAX`, `Admin Post`, `Admin Action`, `Login Form`, `Heartbeat`, and `REST route`) so new mappings have one obvious owner.
+Entrypoint mapping rules live in `code/fuzzer/discovery/entrypoints/entrypoints.py`, while WordPress REST route materialization lives in `code/fuzzer/discovery/wordpress/rest_routes.py`. The modules are grouped by entrypoint family (`WordPress AJAX`, `Admin Post`, `Admin Action`, `Login Form`, `Heartbeat`, and `REST route`) so new mappings have one obvious owner.
 
 When adding a new entrypoint family, update `entrypoints.py`, then cover the classifier, live seed generator, and recursive child seed path when that family should flow through those stages. Keep generated artifacts backward-compatible unless a separate migration is intentional.
 
@@ -55,7 +74,7 @@ When adding a new entrypoint family, update `entrypoints.py`, then cover the cla
 
 The extractor lives at:
 
-- `code/fuzzer/hook_energy/seed_generation/input_extractor.py`
+- `code/fuzzer/seed_generation/source_assisted/input_extractor.py`
 
 It uses static regex scanning. It does not require a PHP parser.
 
@@ -108,19 +127,19 @@ Run:
 
 ```powershell
 cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
-python -m hook_energy.seed_generation.export_cli --coverage-file output\total_coverage.json --output-dir output\seed_generation
+python -m cli.export_seeds --coverage-file output\total_coverage.json --output-dir output\seed_generation
 ```
 
 Direct script mode also works:
 
 ```powershell
-python hook_energy\seed_generation\export_cli.py --coverage-file output\total_coverage.json --output-dir output\seed_generation
+python cli\export_seeds.py --coverage-file output\total_coverage.json --output-dir output\seed_generation
 ```
 
 Convert unauth-capable and authenticated seed suggestions into PHUZZ config JSON:
 
 ```powershell
-python hook_energy\seed_generation\seed_to_config_cli.py --suggested-seeds output\seed_generation\suggested_seeds.json --output-config-dir configs\generated-config\<plugin> --summary output\seed_generation\generated_config_summary.json
+python -m cli.seed_to_config --suggested-seeds output\seed_generation\suggested_seeds.json --output-config-dir configs\generated-config\<plugin> --summary output\seed_generation\generated_config_summary.json
 ```
 
 Generated configs can be run later with `FUZZER_CONFIG=generated-config/<plugin>/<config-slug>`. Authenticated configs rely on the existing WordPress UOPZ overrides for login, capability, and nonce checks. The converter does not perform login automation or start fuzzing the generated configs.
@@ -143,7 +162,6 @@ The wrapper only selects the workflow, plugin, and runner flags. It delegates to
 | `default` | Starts WordPress and the normal PHUZZ fuzzer for the selected plugin config. | Normal PHUZZ console output and `fuzzer/output/`. | Does not generate hook-aware configs first. |
 | `seed-config` | Starts WordPress, exports live hook coverage, writes `suggested_seeds.*`, then converts supported seeds into `configs/generated-config/<plugin>/*.json`. | `fuzzer/output/seed_generation/generated_config_summary.json` | Does not run the generated configs. |
 | `generated` | Does everything in `seed-config`, stops the default fuzzer, then runs each generated config sequentially with `FUZZER_CONFIG=generated-config/<plugin>/<slug>`. | `fuzzer/output/seed_generation/generated_config_run_summary.json` | Does not recursively queue newly discovered child hooks. |
-| `recursive` | Starts the selected plugin/config with the seed export flow, copies the new request artifacts, then runs `recursive_child_hook_seeds.py` with replay validation. If `-RecursiveInputFile` is passed, it skips the setup run and uses that artifact directly. | `fuzzer/output/recursive-child-hooks/recursive_child_hook_seeds.json`, `validation_result.json`, and `generated_config_summary.json` | Does not run PHUZZ against the recursive configs. |
 
 The plugin prompt lists only local plugins that have both:
 
@@ -162,26 +180,6 @@ To inspect the command without running Docker or PHUZZ:
 .\phuzz.ps1 -Mode generated -PluginSlug photo-gallery -GeneratedConfigTimeoutSeconds 30 -NoFollowLogs -DryRun
 ```
 
-Run recursive child-hook seed generation from existing live request artifacts:
-
-```powershell
-.\phuzz.ps1 -Mode recursive
-```
-
-For mode `recursive`, the wrapper chooses the plugin/config first, runs the seed export setup for that plugin, then runs recursive child-hook generation. The console prints `Mode recursive target plugin: <slug>` before it consumes artifacts.
-
-Run recursive child-hook seed generation from one local artifact. The input file should be inside a `requests\` directory, or pass `-RecursiveHookCoverageDir` explicitly.
-
-```powershell
-.\phuzz.ps1 -Mode recursive -RecursiveInputFile fuzzer\output\recursive-child-hooks\coverage-YYYYMMDD-HHMMSS\requests\latest.json
-```
-
-Use a shorter replay timeout while testing:
-
-```powershell
-.\phuzz.ps1 -Mode recursive -RecursiveValidationTimeoutSeconds 3
-```
-
 The useful recursive outputs are:
 
 - `fuzzer/output/recursive-child-hooks/recursive_child_hook_seeds.json`
@@ -189,7 +187,7 @@ The useful recursive outputs are:
 - `fuzzer/output/recursive-child-hooks/generated_config_summary.json`
 - `fuzzer/output/recursive-child-hooks/configs/*.json`
 
-The wrapper prints a recursive summary after the helper exits. If `generated`, `manual_analysis`, `duplicates_skipped`, and `depth_skipped` are all `0`, the copied request artifacts did not contain child-hook metadata, so there was nothing new to convert.
+The helper writes a recursive summary after it exits. If `generated`, `manual_analysis`, `duplicates_skipped`, and `depth_skipped` are all `0`, the input artifacts did not contain child-hook metadata, so there was nothing new to convert.
 
 Interpret `generated_config_run_summary.json` with these status meanings:
 
@@ -201,7 +199,7 @@ Interpret `generated_config_run_summary.json` with these status meanings:
 | `no_artifact` | The run produced no new request artifact for validation. |
 | `not_observed` | Artifacts existed, but they did not show the target hook/callback. |
 
-Recursive child-hook replay is separate from wrapper mode `generated`. Wrapper mode `recursive` turns already observed child hooks into seeds/configs and validates those child-hook seeds against `http://localhost:8080`. It mirrors request artifacts from the running `web` container so validation can compare before/after artifacts.
+Recursive child-hook replay is separate from wrapper modes. The standalone helper turns already observed child hooks into seeds/configs and validates those child-hook seeds against `http://localhost:8080`.
 
 The WordPress runner can execute every generated config sequentially after export:
 
@@ -242,7 +240,7 @@ Akismet also produced an authenticated seed for `wp_ajax_comment_author_deurl`, 
 
 This verification runs one generated config explicitly through `FUZZER_CONFIG`. The opt-in batch runner now automates sequential config selection; callback-level proof still comes from request hook coverage.
 
-Example `suggested_seeds.json` entry:
+Example unresolved `suggested_seeds.json` row:
 
 ```json
 {
@@ -252,10 +250,23 @@ Example `suggested_seeds.json` entry:
   "seed_priority": "highest",
   "generation_status": "supported_http_seed",
   "seed": {
-    "method": "POST",
+    "method": null,
+    "resolved_method": null,
+    "candidate_methods": ["GET", "POST"],
+    "method_status": "ambiguous",
+    "method_source": "ambiguous",
+    "method_confidence": "ambiguous",
+    "method_evidence": {
+      "sources": ["REQUEST"],
+      "candidate_methods": ["GET", "POST"],
+      "reason": "no_exact_source_route_or_correlated_runtime_method"
+    },
+    "seed_variant_id": "ambiguous",
     "path": "/wp-admin/admin-ajax.php",
     "content_type": "application/x-www-form-urlencoded",
-    "body": {
+    "body": {},
+    "query_params": {},
+    "unresolved_params": {
       "action": "example_lookup",
       "item_id": "FUZZ"
     },
@@ -275,17 +286,22 @@ Example `suggested_seeds.json` entry:
         "line": 42
       }
     ],
-    "query_params": {},
     "cookies": {}
   }
 }
 ```
 
+This row is retained for analysis but is not exported until runtime or route evidence resolves a method.
+
 Placement rules:
 
-- `GET` params go into `seed.query_params`.
-- `COOKIE` params go into `seed.cookies`.
-- `POST`, `REQUEST`, `FILES`, and `BODY_JSON` params go into `seed.body`.
+- `GET` source params go into `seed.query_params`; `POST` source params go into `seed.body`.
+- `REQUEST` follows a correlated runtime method; without one it stays in `unresolved_params` and is not exported.
+- If both GET and POST sources exist, each parameter retains its source-based query/body placement in both method variants.
+- `COOKIE` params go into `seed.cookies` and do not select a method.
+- `FILES` and `BODY_JSON` are body-placement evidence only and do not select a method.
+- REST declarations expand to one seed row per method. GET, DELETE, and OPTIONS default to query placement; POST, PUT, and PATCH default to body placement unless parameter provenance is more specific.
+- JSON content type is not inferred without route or request evidence.
 - `action` stays in `fixed_params` and is not added to `fuzzable_params`.
 
 ## Entrypoint Replay Validation
@@ -325,7 +341,7 @@ Run:
 
 ```powershell
 cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
-python hook_energy\bootstrap_probe_runner.py `
+python discovery\wordpress\bootstrap_probe_runner.py `
   --base-url http://localhost:8080 `
   --hook-coverage-dir output\hook-coverage `
   --output-dir output\bootstrap_probe `
@@ -345,7 +361,7 @@ The report includes per-probe method, path, status code, duration, error, and `n
 Run:
 
 ```powershell
-python hook_energy\entry_classifier.py `
+python discovery\entrypoints\classifier.py `
   --input-file output\total_coverage.json `
   --output-dir output\entry_classifier `
   --format auto `
@@ -359,19 +375,19 @@ Outputs:
 - `setup_required_candidates.json`
 - `non_entry_hooks.json`
 
-Direct HTTP candidates receive an `http_template` with method, path, and fixed params. Supported direct mappings include:
+Direct HTTP candidates receive an `http_template` with path and fixed params. The direct classifier establishes replay reachability, not a detected method. Non-REST templates remain explicitly ambiguous until the central resolver sees source or correlated runtime evidence.
 
-| Hook family | Entry type | Method | Path | Auth |
+| Hook family | Entry type | Template method | Path | Auth |
 | --- | --- | --- | --- | --- |
-| `wp_ajax_nopriv_*` | `ajax_unauthenticated` | `POST` | `/wp-admin/admin-ajax.php` | no |
-| `wp_ajax_*` | `ajax_authenticated` | `POST` | `/wp-admin/admin-ajax.php` | yes |
-| `admin_post_nopriv_*` | `admin_post_unauthenticated` | `POST` | `/wp-admin/admin-post.php` | no |
-| `admin_post_*` | `admin_post_authenticated` | `POST` | `/wp-admin/admin-post.php` | yes |
-| `admin_action_*` | `admin_action` | `GET` | `/wp-admin/admin.php` | yes |
-| `login_form_*` | `login_form` | `POST` | `/wp-login.php` | no |
-| `heartbeat_received` | `heartbeat_authenticated` | `POST` | `/wp-admin/admin-ajax.php` | yes |
-| `heartbeat_nopriv_received` | `heartbeat_unauthenticated` | `POST` | `/wp-admin/admin-ajax.php` | no |
-| `rest_route:<namespace>/<route>` | `rest_route` | registered methods | `/wp-json/<namespace>/<route>` | depends on permission callback |
+| `wp_ajax_nopriv_*` | `ajax_unauthenticated` | evidence resolver | `/wp-admin/admin-ajax.php` | no |
+| `wp_ajax_*` | `ajax_authenticated` | evidence resolver | `/wp-admin/admin-ajax.php` | yes |
+| `admin_post_nopriv_*` | `admin_post_unauthenticated` | evidence resolver | `/wp-admin/admin-post.php` | no |
+| `admin_post_*` | `admin_post_authenticated` | evidence resolver | `/wp-admin/admin-post.php` | yes |
+| `admin_action_*` | `admin_action` | evidence resolver | `/wp-admin/admin.php` | yes |
+| `login_form_*` | `login_form` | evidence resolver | `/wp-login.php` | no |
+| `heartbeat_received` | `heartbeat_authenticated` | evidence resolver | `/wp-admin/admin-ajax.php` | yes |
+| `heartbeat_nopriv_received` | `heartbeat_unauthenticated` | evidence resolver | `/wp-admin/admin-ajax.php` | no |
+| `rest_route:<namespace>/<route>` | `rest_route` | declared methods (high) | `/wp-json/<namespace>/<route>` | depends on permission callback |
 
 `setup_required` means the hook can be HTTP-relevant but needs extra setup before automatic PHUZZ config generation, for example shortcode pages, rewrite endpoints, REST route records that were not resolved from `register_rest_route`, or XML-RPC method maps.
 
@@ -393,16 +409,25 @@ Compact candidate shape:
   "parent_hook_name": null,
   "parent_callback_id": null,
   "action": "demo_lookup",
+  "resolved_method": null,
+  "candidate_methods": ["GET", "POST"],
+  "method_status": "ambiguous",
+  "method_source": "ambiguous",
+  "method_confidence": "ambiguous",
+  "method_evidence": {
+    "reason": "no_exact_source_route_or_correlated_runtime_method"
+  },
   "http_template": {
-    "method": "POST",
+    "method": null,
     "path": "/wp-admin/admin-ajax.php",
     "query_params": {},
-    "body_params": {
+    "body_params": {},
+    "unresolved_params": {
       "action": "demo_lookup"
     }
   },
   "auth_required": false,
-  "confidence": "high"
+  "confidence": "low"
 }
 ```
 
@@ -424,13 +449,7 @@ python hook_energy\recursive_child_hook_seeds.py `
   --max-hook-depth 3
 ```
 
-Use wrapper mode `recursive` when you want it to copy request artifacts from the running `web` container first:
-
-```powershell
-.\phuzz.ps1 -Mode recursive
-```
-
-This still writes artifacts and generated configs only. It does not insert recursive child seeds into PHUZZ's live `Candidate` queue.
+This writes artifacts and generated configs only. It does not insert recursive child seeds into PHUZZ's live `Candidate` queue.
 
 ### 4. Replay One Candidate
 
@@ -440,8 +459,10 @@ This validation proves that a generated entrypoint candidate can be replayed and
 
 Run against one candidate from `entrypoint_candidates.json`:
 
+Run from `phuzz-main/code/fuzzer` (the fuzzer root):
+
 ```powershell
-python hook_energy\seed_validator.py `
+python -m seed_generation.verification.seed_validator `
   --base-url http://localhost:8080 `
   --candidate-file output\entry_classifier\entrypoint_candidates.json `
   --candidate-id cb-public `
@@ -502,6 +523,7 @@ python -m unittest `
   tests.test_bootstrap_probe_runner `
   tests.test_entry_classifier `
   tests.test_bootstrap_entry_discovery `
+  tests.test_seed_method_inference `
   tests.test_seed_validator `
   tests.test_uopz_multistage_metadata_contract `
   -v

@@ -20,7 +20,7 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $PSCommandPath
 $scriptRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..\..")).Path
 $scoringEnvPath = Join-Path $scriptRoot "fuzzer\scoring.env"
-$localFuzzerOutputDir = Join-Path $scriptRoot "fuzzer\output\fuzzer-1"
+$localFuzzerOutputDir = Join-Path $scriptRoot "fuzzer\output\workers\fuzzer-1"
 $summaryCliPath = Join-Path $scriptRoot "fuzzer\benchmarking\summary.py"
 $pluginZipRoot = Join-Path $scriptRoot "web\applications\wordpress\_plugins"
 $webUrl = "http://localhost:8080/"
@@ -233,6 +233,13 @@ function Copy-RunArtifacts {
     }
 
     docker cp "${WebContainerId}:/shared-tmpfs/hook-coverage/requests/." $requestsDir | Out-Null
+    docker exec $WebContainerId test -d /shared-tmpfs/hook-coverage/callback-descriptors
+    if ($LASTEXITCODE -eq 0) {
+        $descriptorDir = Join-Path $RunDir 'callback-descriptors'
+        New-Item -ItemType Directory -Force -Path $descriptorDir | Out-Null
+        docker cp "${WebContainerId}:/shared-tmpfs/hook-coverage/callback-descriptors/." $descriptorDir | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not archive callback descriptors for benchmark.' }
+    }
 
     $hasCoverageSnapshot = (docker exec $WebContainerId sh -lc "test -f /shared-tmpfs/hook-coverage/total_coverage.json" 2>$null)
     if ($LASTEXITCODE -eq 0) {

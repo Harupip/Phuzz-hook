@@ -26,12 +26,73 @@ $GLOBALS['__uopz_runtime_hook_contexts'] = [];
 $GLOBALS['__uopz_callback_origin_cache'] = [];
 $GLOBALS['__hookphuzz_callback_stack'] = [];
 
+// Capture the runtime JSON body once. This deliberately uses the PHP request
+// stream instead of inferring values from plugin source or adding a WordPress
+// REST hook. The status distinguishes an absent/invalid body from a valid
+// empty object and keeps false, 0, and null as real decoded values.
+function __uopz_capture_json_params(): array
+{
+    $contentType = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? ''));
+    if (strpos($contentType, 'json') === false) {
+        return ['status' => 'not_json', 'value' => null, 'type' => 'not_json', 'error' => null];
+    }
+
+    $raw = file_get_contents('php://input');
+    if ($raw === false || trim($raw) === '') {
+        return ['status' => 'missing', 'value' => null, 'type' => 'missing', 'error' => 'JSON_BODY_MISSING'];
+    }
+
+    // Keep stdClass objects distinct from arrays so {} and [] survive the
+    // artifact boundary with their original JSON shape.
+    $decoded = json_decode($raw);
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        return [
+            'status' => 'invalid',
+            'value' => null,
+            'type' => 'invalid',
+            'error' => json_last_error_msg(),
+        ];
+    }
+
+    if ($decoded instanceof stdClass) {
+        return [
+            'status' => count(get_object_vars($decoded)) === 0 ? 'empty' : 'decoded',
+            'value' => $decoded,
+            'type' => 'object',
+            'error' => null,
+        ];
+    }
+
+    $type = is_array($decoded) ? 'array' : (
+        is_bool($decoded) ? 'boolean' : (
+            is_int($decoded) || is_float($decoded) ? 'number' : (
+                is_string($decoded) ? 'string' : 'null'
+            )
+        )
+    );
+
+    return [
+        'status' => 'decoded',
+        'value' => $decoded,
+        'type' => $type,
+        'error' => null,
+    ];
+}
+
+$__uopz_json_params = __uopz_capture_json_params();
+
 // Tạo request_id thân thiện: <Giờ-Phút-Giây>_<Method>_<Path>_<Random>
 $__uopz_method = $_SERVER['REQUEST_METHOD'] ?? 'CLI';
 $__uopz_uri = $_SERVER['REQUEST_URI'] ?? '';
 $__uopz_path = parse_url($__uopz_uri, PHP_URL_PATH) ?: '';
 $__uopz_slug = trim(str_replace(['/', '.', '?', '&', '='], '_', $__uopz_path), '_') ?: 'index';
 $__uopz_slug = substr($__uopz_slug, 0, 30);
+$__uopz_generated_request_id = date('His') . "_{$__uopz_method}_{$__uopz_slug}_" . bin2hex(random_bytes(2));
+$__uopz_header_request_id = (string) ($_SERVER['HTTP_X_FUZZER_COVID'] ?? '');
+$__uopz_compat_request_id = (string) ($_SERVER['HTTP_X_HOOKPHUZZ_REQUEST_ID'] ?? '');
+$__uopz_request_id = $__uopz_header_request_id !== '' ? $__uopz_header_request_id : $__uopz_generated_request_id;
+$__uopz_request_id = preg_replace('/[^A-Za-z0-9_.-]/', '_', $__uopz_request_id) ?: $__uopz_generated_request_id;
+$__uopz_legacy_run_id = (string) ($_SERVER['HTTP_X_HOOKPHUZZ_RUN_ID'] ?? '');
 
 // Energy calculation da chuyen sang Python (fuzzing/energy.py).
 // PHP chi can ghi raw hook_coverage vao per-request JSON.
@@ -39,16 +100,26 @@ $__uopz_slug = substr($__uopz_slug, 0, 30);
 
 // Đây là payload chính sẽ được ghi ra JSON khi request kết thúc.
 $GLOBALS['__uopz_request'] = [
-    'schema_version' => 'uopz-request-v3',
-    'request_id' => date('His') . "_{$__uopz_method}_{$__uopz_slug}_" . bin2hex(random_bytes(2)),
+    'schema_version' => 'uopz-request-v4',
+    'request_id' => $__uopz_request_id,
+    'legacy_run_id' => $__uopz_legacy_run_id,
+    'run_id' => $__uopz_legacy_run_id,
+    'compat_request_id' => $__uopz_compat_request_id,
+    'compat_request_id_matches' => $__uopz_compat_request_id === '' || $__uopz_compat_request_id === $__uopz_header_request_id,
     'timestamp' => date('Y-m-d H:i:s'),
     'http_method' => $__uopz_method,
+    'target_plugin' => (string) (getenv('WP_TARGET_PLUGIN') ?: ''),
     'http_target' => $__uopz_uri,
     'endpoint' => __uopz_detect_endpoint(),
     'input_signature' => __uopz_build_input_signature(),
+    'rest_parameter_events' => [],
     'request_params' => [
         'query_params' => $_GET ?? [],
         'body_params' => $_POST ?? [],
+        'json_params' => $__uopz_json_params['value'],
+        'json_params_status' => $__uopz_json_params['status'],
+        'json_params_type' => $__uopz_json_params['type'],
+        'json_params_error' => $__uopz_json_params['error'],
         'headers' => function_exists('getallheaders') ? getallheaders() : [],
         'cookies' => isset($_COOKIE) ? array_keys($_COOKIE) : [],
     ],
@@ -183,23 +254,6 @@ function __is_target_app_code(): bool  //check xem có phải code của app c�
     return false;
 }
 
-function __get_caller_info(): string
-{
-    // Lấy file:line gần nhất thuộc target app để log gọn và dễ đọc.
-    foreach (__uopz_limit_backtrace(12) as $frame) {
-        if (isset($frame['file']) && __uopz_path_matches_target($frame['file'])) {
-            return basename($frame['file']) . ':' . ($frame['line'] ?? '?');
-        }
-    }
-
-    return 'framework-core';
-}
-
-function __uopz_safe_json($data): string
-{
-    return json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-}
-
 function __uopz_now_iso8601(): string
 {
     return gmdate('c');
@@ -297,15 +351,6 @@ function __uopz_callback_repr($callback): string
     }
 
     return 'unknown_callback';
-}
-
-// callback_id la khoa de gom du lieu coverage o muc callback.
-function __uopz_callback_id($callback, $hookName = '', $priority = null): string
-{
-    $repr = __uopz_callback_repr($callback);
-
-    // callback-level identity, gắn thêm hook + priority để phân biệt cùng callback đăng ký ở nhiều nơi
-    return sha1($hookName . '|' . (string) $priority . '|' . $repr);
 }
 
 function __uopz_callback_stable_id($callback): string
@@ -716,11 +761,6 @@ function __uopz_unregister_all_callbacks(string $hookName, $priority = false, st
     }
 }
 
-function __uopz_has_registered_callbacks(): bool
-{
-    return !empty($GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks']);
-}
-
 function __uopz_rest_hook_name(string $namespace, string $route): string
 {
     return 'rest_route:' . trim($namespace, '/') . '/' . trim($route, '/');
@@ -728,18 +768,24 @@ function __uopz_rest_hook_name(string $namespace, string $route): string
 
 function __uopz_normalize_rest_methods($methods): array
 {
-    $items = is_array($methods) ? $methods : [$methods ?: 'GET'];
     $normalized = [];
-    foreach ($items as $item) {
+    $add = static function ($item) use (&$add, &$normalized): void {
+        if (is_array($item)) {
+            foreach ($item as $nested) {
+                $add($nested);
+            }
+            return;
+        }
         foreach (explode(',', str_replace('|', ',', (string) $item)) as $part) {
             $method = strtoupper(trim($part));
             if ($method !== '' && !in_array($method, $normalized, true)) {
                 $normalized[] = $method;
             }
         }
-    }
+    };
+    $add($methods);
 
-    return $normalized ?: ['GET'];
+    return $normalized;
 }
 
 function __uopz_rest_endpoint_args($args): array
@@ -749,10 +795,13 @@ function __uopz_rest_endpoint_args($args): array
     }
 
     if (array_key_exists('callback', $args)) {
+        $args['__hookphuzz_endpoint_index'] = 0;
+        $args['__hookphuzz_common_args'] = [];
         return [$args];
     }
 
     $endpoints = [];
+    $commonArgs = isset($args['args']) && is_array($args['args']) ? $args['args'] : [];
     foreach ($args as $key => $entry) {
         if (!is_int($key) || !is_array($entry) || !array_key_exists('callback', $entry)) {
             continue;
@@ -760,10 +809,35 @@ function __uopz_rest_endpoint_args($args): array
         if (!array_key_exists('permission_callback', $entry) && array_key_exists('permission_callback', $args)) {
             $entry['permission_callback'] = $args['permission_callback'];
         }
+        $entry['__hookphuzz_endpoint_index'] = $key;
+        $entry['__hookphuzz_common_args'] = $commonArgs;
+        $entry['__hookphuzz_final_args'] = array_merge(
+            $commonArgs,
+            isset($entry['args']) && is_array($entry['args']) ? $entry['args'] : []
+        );
         $endpoints[] = $entry;
     }
 
     return $endpoints;
+}
+
+function __uopz_rest_schema_value($value, string $key = '')
+{
+    if ($key === 'validate_callback' || $key === 'sanitize_callback') {
+        return $value === null ? null : __uopz_callback_repr($value);
+    }
+    if (is_null($value) || is_bool($value) || is_int($value) || is_float($value) || is_string($value)) {
+        return $value;
+    }
+    if (is_array($value)) {
+        $normalized = [];
+        foreach ($value as $itemKey => $itemValue) {
+            $normalized[(string) $itemKey] = __uopz_rest_schema_value($itemValue, (string) $itemKey);
+        }
+        ksort($normalized, SORT_STRING);
+        return $normalized;
+    }
+    return is_object($value) ? ['unsupported' => 'object'] : ['unsupported' => gettype($value)];
 }
 
 function __uopz_register_rest_route(string $namespace, string $route, $args): void
@@ -788,9 +862,23 @@ function __uopz_register_rest_route(string $namespace, string $route, $args): vo
         $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['namespace'] = trim($namespace, '/');
         $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['route'] = '/' . trim($route, '/');
         $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['methods'] =
-            __uopz_normalize_rest_methods($entry['methods'] ?? 'GET');
+            __uopz_normalize_rest_methods($entry['methods'] ?? null);
         $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['permission_callback'] =
             $permissionCallback === null ? null : __uopz_callback_repr($permissionCallback);
+        $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['rest_argument_schema_version'] = 1;
+        $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['endpoint_definition_index'] =
+            $entry['__hookphuzz_endpoint_index'] ?? 0;
+        $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['route_common_argument_definitions'] =
+            __uopz_rest_schema_value($entry['__hookphuzz_common_args'] ?? []);
+        $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['argument_definitions'] =
+            __uopz_rest_schema_value($entry['__hookphuzz_final_args'] ?? ($entry['args'] ?? []));
+        $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'][$callbackId]['rest_endpoint_definitions'][] = [
+            'endpoint_definition_index' => $entry['__hookphuzz_endpoint_index'] ?? 0,
+            'methods' => __uopz_normalize_rest_methods($entry['methods'] ?? null),
+            'permission_callback' => $permissionCallback === null ? null : __uopz_callback_repr($permissionCallback),
+            'argument_definitions' => __uopz_rest_schema_value($entry['__hookphuzz_final_args'] ?? ($entry['args'] ?? [])),
+            'route_common_argument_definitions' => __uopz_rest_schema_value($entry['__hookphuzz_common_args'] ?? []),
+        ];
     }
 }
 
@@ -843,6 +931,8 @@ function __uopz_mark_callback_executed(
     $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['source_file'] = $identity['source_file'];
     $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['source_line'] = $identity['source_line'];
     $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['request_id'] = $GLOBALS['__uopz_request']['request_id'];
+    $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['http_method'] = $GLOBALS['__uopz_request']['http_method'];
+    $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['target_plugin'] = $GLOBALS['__uopz_request']['target_plugin'];
     $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['endpoint'] = $GLOBALS['__uopz_request']['endpoint'];
     $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['input_signature'] = $GLOBALS['__uopz_request']['input_signature'];
     $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'][$callbackId]['source'] = $source;
@@ -1059,6 +1149,18 @@ function __uopz_try_hook_method(string $className, string $methodName, Closure $
     return (bool) $ok;
 }
 
+function __uopz_record_rest_parameter($key): void
+{
+    if (!is_scalar($key) || (string) $key === '') {
+        return;
+    }
+
+    $GLOBALS['__uopz_request']['rest_parameter_events'][] = [
+        'accessor' => 'WP_REST_Request::get_param',
+        'name' => (string) $key,
+    ];
+}
+
 // Day la diem cai dat chinh. Co the goi lai an toan sau khi WP load xong.
 function __uopz_install_wp_hooks(): void
 {
@@ -1132,6 +1234,14 @@ function __uopz_install_wp_hooks(): void
         }
 
         __uopz_register_rest_route($namespace, $route, $routeArgs);
+    });
+
+    $installResults[] = __uopz_try_hook_method('WP_REST_Request', 'get_param', function (...$args) {
+        if (!__is_target_app_code() || !array_key_exists(0, $args)) {
+            return;
+        }
+
+        __uopz_record_rest_parameter($args[0]);
     });
 
     $installResults[] = __uopz_try_hook_function('remove_filter', function (...$args) {
@@ -1272,11 +1382,108 @@ function __uopz_compute_blindspots(): void
 }
 
 // Ghi file qua temp + rename de tranh JSON dang do khi request bi ngat giua chung.
-function __uopz_write_json_atomic(string $path, array $data): void
+function __uopz_write_json_atomic(string $path, array $data): bool
 {
+    $json = json_encode($data, JSON_UNESCAPED_UNICODE);
+    if ($json === false) {
+        error_log('HOOKPHUZZ_ARTIFACT_JSON_ENCODE_FAILED path=' . $path . ' reason=' . json_last_error_msg());
+        return false;
+    }
     $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
-    file_put_contents($tmp, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-    rename($tmp, $path);
+    $written = @file_put_contents($tmp, $json);
+    if ($written !== strlen($json)) {
+        $reason = error_get_last()['message'] ?? 'incomplete write';
+        @unlink($tmp);
+        error_log('HOOKPHUZZ_ARTIFACT_WRITE_FAILED path=' . $path . ' expected_bytes=' . strlen($json)
+            . ' written_bytes=' . ($written === false ? 'false' : $written) . ' reason=' . $reason);
+        return false;
+    }
+    if (!@rename($tmp, $path)) {
+        $reason = error_get_last()['message'] ?? 'rename failed';
+        @unlink($tmp);
+        error_log('HOOKPHUZZ_ARTIFACT_RENAME_FAILED path=' . $path . ' reason=' . $reason);
+        return false;
+    }
+    return true;
+}
+
+// Descriptors are immutable; request state stays inline so later requests cannot rewrite evidence.
+function __uopz_externalize_callbacks(array $payload, string $directory): array
+{
+    if (!is_dir($directory) && !@mkdir($directory, 0777, true) && !is_dir($directory)) {
+        error_log('HOOKPHUZZ_DESCRIPTOR_WRITE_FAILED path=' . $directory);
+        return $payload;
+    }
+    $volatile = array_flip([
+        'request_id', 'endpoint', 'input_signature', 'registered_at', 'removed_at', 'removed_from',
+        'is_active', 'status', 'executed_count', 'first_seen', 'last_seen',
+        'callback_runtime_id', 'runtime_id',
+    ]);
+    $shared = $payload;
+    foreach (['registered_callbacks', 'executed_callbacks'] as $section) {
+        foreach (($payload['hook_coverage'][$section] ?? []) as $callbackId => $entry) {
+            if (!is_array($entry) || ($entry['callback_id'] ?? null) !== $callbackId
+                || array_key_exists('descriptor_hash', $entry)) {
+                return $payload;
+            }
+            $descriptor = array_diff_key($entry, $volatile);
+            $state = array_intersect_key($entry, $volatile);
+            $requestFields = [];
+            foreach (['request_id', 'endpoint', 'input_signature'] as $field) {
+                if (array_key_exists($field, $state) && array_key_exists($field, $payload)
+                    && $state[$field] === $payload[$field]) {
+                    $requestFields[] = $field;
+                    unset($state[$field]);
+                }
+            }
+            foreach (['is_active' => true, 'status' => 'registered_only', 'removed_at' => null, 'removed_from' => null] as $field => $default) {
+                if (array_key_exists($field, $state)) {
+                    $descriptor[$field] = $default;
+                    if ($state[$field] === $default) { unset($state[$field]); }
+                }
+            }
+            if (is_array($descriptor['parent_callback'] ?? null)
+                && array_key_exists('runtime_id', $descriptor['parent_callback'])) {
+                $state['parent_callback'] = ['runtime_id' => $descriptor['parent_callback']['runtime_id']];
+                unset($descriptor['parent_callback']['runtime_id']);
+            }
+            $record = ['callback' => $descriptor, 'request_fields' => $requestFields];
+            $json = json_encode($record, JSON_UNESCAPED_UNICODE);
+            if ($json === false) {
+                error_log('HOOKPHUZZ_DESCRIPTOR_WRITE_FAILED reason=encoding');
+                return $payload;
+            }
+            $hash = hash('sha256', $json);
+            $path = $directory . '/' . $hash . '.json';
+            // The name is the content hash, so a file another publisher created holds the same bytes.
+            if (!is_file($path) && !__uopz_write_json_atomic($path, $record) && !is_file($path)) {
+                error_log('HOOKPHUZZ_DESCRIPTOR_WRITE_FAILED path=' . $path);
+                return $payload;
+            }
+            $shared['hook_coverage'][$section][$callbackId] =
+                ['descriptor_hash' => $hash] + $state;
+        }
+    }
+    $shared['schema_version'] = 'uopz-request-v6';
+    return $shared;
+}
+
+// Static callbacks repeat the same full descriptor in every request artifact and can fill
+// the shared tmpfs. Full descriptors stay in total_coverage.json; callbacks registered at
+// runtime (inside another callback or below hook level 0) keep every field for discovery.
+function __uopz_compact_registered_callbacks(array $registered): array
+{
+    $keep = array_flip([
+        'callback_id', 'hook_name', 'type', 'priority', 'callback_repr', 'is_active', 'status',
+        'registered_inside_callback', 'hook_level',
+    ]);
+    foreach ($registered as $callbackId => $data) {
+        if (!is_array($data) || !empty($data['registered_inside_callback']) || (int) ($data['hook_level'] ?? 0) > 0) {
+            continue;
+        }
+        $registered[$callbackId] = array_intersect_key($data, $keep);
+    }
+    return $registered;
 }
 
 function __uopz_build_request_export(): array
@@ -1285,10 +1492,13 @@ function __uopz_build_request_export(): array
     if (isset($requestExport['debug']) && is_array($requestExport['debug'])) {
         unset($requestExport['debug']['install_failures']);
     }
+    $compactFlag = strtolower((string) getenv('FUZZER_COMPACT_REQUEST_ARTIFACTS'));
+    $compactRegistered = in_array($compactFlag, ['1', 'true', 'yes', 'on'], true);
     $requestExport['hook_coverage_summary'] = [
         'registered_callbacks' => count($GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'] ?? []),
         'executed_callbacks' => count($GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'] ?? []),
         'blindspot_callbacks' => count($GLOBALS['__uopz_request']['hook_coverage']['blindspot_callbacks'] ?? []),
+        'registered_callbacks_detail' => $compactRegistered ? 'compact' : 'full',
     ];
 
     $executedHookNames = [];
@@ -1299,11 +1509,12 @@ function __uopz_build_request_export(): array
         }
     }
 
+    $registered = $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'] ?? [];
     $requestExport['hook_coverage'] = [
-        'registered_callbacks' => $GLOBALS['__uopz_request']['hook_coverage']['registered_callbacks'] ?? [],
+        'registered_callbacks' => $compactRegistered ? __uopz_compact_registered_callbacks($registered) : $registered,
         'executed_callbacks' => $GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'] ?? [],
-        'blindspot_callbacks' => $GLOBALS['__uopz_request']['hook_coverage']['blindspot_callbacks'] ?? [],
     ];
+    // v4 blindspot IDs refer to full descriptors in registered_callbacks in this request.
     $requestExport['executed_callback_ids'] = array_values(array_keys($GLOBALS['__uopz_request']['hook_coverage']['executed_callbacks'] ?? []));
     $requestExport['blindspot_callback_ids'] = array_values(array_keys($GLOBALS['__uopz_request']['hook_coverage']['blindspot_callbacks'] ?? []));
     $requestExport['new_callback_ids'] = [];
@@ -1389,6 +1600,12 @@ function __uopz_update_total_coverage(): void
             if (isset($item['request_id'])) {
                 $allExecuted[$id]['request_id'] = $item['request_id'];
             }
+            if (isset($item['http_method'])) {
+                $allExecuted[$id]['http_method'] = $item['http_method'];
+            }
+            if (isset($item['target_plugin'])) {
+                $allExecuted[$id]['target_plugin'] = $item['target_plugin'];
+            }
 
             if (isset($item['endpoint'])) {
                 $allExecuted[$id]['endpoint'] = $item['endpoint'];
@@ -1448,6 +1665,23 @@ register_shutdown_function(function () {
     $GLOBALS['__uopz_request']['response']['status_code'] =
         function_exists('http_response_code') ? http_response_code() : 200;
 
+    if (!empty($GLOBALS['__uopz_request']['guard_redirect_events'])) {
+        $locations = [];
+        foreach (headers_list() as $header) {
+            if (strncasecmp($header, 'Location:', 9) === 0) {
+                $locations[] = trim(substr($header, 9), " \t");
+            }
+        }
+        if (count($locations) === 1 && $locations[0] !== '') {
+            $location = $locations[0];
+            $parts = parse_url($location);
+            if (is_array($parts) && !isset($parts['user']) && !isset($parts['pass'])) {
+                $GLOBALS['__uopz_request']['response']['location_sha256'] = hash('sha256', $location);
+                $GLOBALS['__uopz_request']['response']['location_base'] = substr($location, 0, strcspn($location, '?#'));
+            }
+        }
+    }
+
     $GLOBALS['__uopz_request']['response']['time_ms'] =
         round((microtime(true) - $GLOBALS['__uopz_start_time']) * 1000, 2);
 
@@ -1462,16 +1696,17 @@ register_shutdown_function(function () {
         return;
     }
 
-    // ĐÔNG LẠNH: Vô hiệu hóa việc PHP tự tính Total Coverage! 
-    // Python (energy.py) bây giờ mới là người giữ state in-memory và tự merge 
-    // để nhổ tận gốc cái nút thắt file I/O & JSON decode khổng lồ này.
     __uopz_update_total_coverage();
 
     // Cho phép tắt log request bằng biến môi trường để tránh nghẽn I/O (mặc định vẫn bật để xem)
     $enableRequestLog = getenv('FUZZER_ENABLE_REQUEST_LOG') !== '0' && getenv('FUZZER_ENABLE_REQUEST_LOG') !== 'false';
     if ($enableRequestLog) {
         $requestFile = $requestsDir . '/' . $GLOBALS['__uopz_request']['request_id'] . '.json';
-        __uopz_write_json_atomic($requestFile, __uopz_build_request_export());
+        $payload = __uopz_build_request_export();
+        if (in_array(strtolower((string) getenv('FUZZER_COMPACT_REQUEST_ARTIFACTS')), ['1', 'true', 'yes', 'on'], true)) {
+            $payload = __uopz_externalize_callbacks($payload, dirname($requestsDir) . '/callback-descriptors');
+        }
+        __uopz_write_json_atomic($requestFile, $payload);
     }
 });
 
@@ -1661,9 +1896,4 @@ function __uopz_describe_callback_origin($callback): array
 function __uopz_is_target_callback($callback): bool
 {
     return (bool) (__uopz_describe_callback_origin($callback)['is_target'] ?? false);
-}
-
-function __uopz_get_callback_origin_label($callback): string
-{
-    return (string) (__uopz_describe_callback_origin($callback)['caller_info'] ?? 'framework-core');
 }

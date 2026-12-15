@@ -1,23 +1,25 @@
 # PHUZZ Scoring Modes Mini Doc
 
+Cập nhật theo code **2026-10-09**. Test count cuối tài liệu là lịch sử;
+kiểm chứng hiện tại trong [review record](../reports/2026-10-09-documentation-review.md).
+
 ## Da lam duoc gi
 
-- `DefaultScoringFormula` trong `scoring.py` bay gio la bo chon mode scoring.
-- Mac dinh mode moi la `2`, tuc `PHUZZ+hook`.
-- Mode cu `1`, tuc `PHUZZ`, van con de anh tat hook feedback khi can doi chieu.
+- `DefaultScoringFormula` trong `core/scoring.py` bay gio la bo chon mode scoring.
+- Compose và Python mặc định dùng mode `1` (`PHUZZ`). Có thể chọn mode `2` (`PHUZZ+hook`) để đối chiếu.
 - Co the doi mode va tham so blend bang file `phuzz-main/code/fuzzer/scoring.env`.
 - Hook energy da duoc noi truc tiep vao `calculate_priority(...)` va `calculate_energy(...)`.
 - `priority` van cong additive theo hook signal, nhung `energy` da chuyen sang weighted blend giua PHUZZ base va hook energy.
 - `calculate_score(...)` van giu cong thuc PHUZZ goc de de so sanh voi score path-based.
-- Doan `DefaultScoringFormula` goc da duoc giu lai duoi dang comment ngay trong `scoring.py` de doi chieu.
+- Doan `DefaultScoringFormula` goc da duoc giu lai duoi dang comment ngay trong `core/scoring.py` de doi chieu.
 
 ## Agent note
 
-- Truoc khi sua tiep `phuzz-main/code/fuzzer/scoring.py`, doc file nay truoc.
+- Truoc khi sua tiep `phuzz-main/code/fuzzer/core/scoring.py`, doc file nay truoc.
 - Khi can doi mode luc chay, uu tien sua `phuzz-main/code/fuzzer/scoring.env`.
-- Neu can doi default trong code, sua `ACTIVE_SCORING_MODE` trong `scoring.py`.
+- Neu can doi default trong code, sua `ACTIVE_SCORING_MODE` trong `core/scoring.py`.
 - Neu sua cong thuc hook feedback hoac selector mode, cap nhat cung luc:
-  - `phuzz-main/code/fuzzer/scoring.py`
+  - `phuzz-main/code/fuzzer/core/scoring.py`
   - `phuzz-main/code/fuzzer/tests/test_scoring_modes.py`
   - `phuzz-main/code/fuzzer/scoring.env`
   - file mini doc nay
@@ -25,11 +27,11 @@
 
 ## Da sua o dau
 
-- Modify: `phuzz-main/code/fuzzer/scoring.py`
+- Modify: `phuzz-main/code/fuzzer/core/scoring.py`
   - Them hang so:
     - `SCORING_MODE_PHUZZ = 1`
     - `SCORING_MODE_PHUZZ_HOOK = 2`
-    - `ACTIVE_SCORING_MODE` doc tu `PHUZZ_SCORING_MODE`, mac dinh `2`
+    - `ACTIVE_SCORING_MODE` doc tu `PHUZZ_SCORING_MODE`, mac dinh `1`
     - `DEFAULT_HOOK_REQUESTS_DIR` doc tu `FUZZER_HOOK_REQUESTS_DIR`
     - `DEFAULT_HOOK_PRIORITY_WEIGHT` doc tu `FUZZER_HOOK_PRIORITY_WEIGHT`
     - `DEFAULT_HOOK_ENERGY_BASE_WEIGHT` doc tu `FUZZER_HOOK_ENERGY_BASE_WEIGHT`
@@ -67,9 +69,11 @@
   - `base = max(1, int(base_energy))`
   - `hook = clamp(hook_energy, 0.0, 1.0)`
   - `W = clamp(weight, 0.0, 1.0)`
-  - `H = max(min_hook_scale, base)`
+  - `H = max(min_hook_scale, base, largest_base_energy_seen_by_tracker)`
   - `final_energy = ceil((base * W) + (hook * (1 - W) * H))`
 - Final energy van duoc floor ve it nhat `1` de scheduler co integer budget hop le
+- `HookEnergyTracker.remember_max_energy_scale()` giữ scale lớn nhất đã thấy
+  trong worker; candidate base nhỏ vẫn dùng scale đã nhớ.
 - `candidate` se duoc cap nhat them:
   - `base_score`
   - `base_priority`
@@ -79,6 +83,13 @@
   - `hook_energy`
   - `hook_energy_avg`
 
+### Lượt ưu tiên khi online-linked chuyển config
+
+- Coordinator tạm dừng worker cũ (pause/ACK), replay theo policy `parameter_replay_v1`, rồi truyền `HOOKPHUZZ_PRIORITY_SEED` cho worker mới: tham chiếu replay config, hash và các `(bucket, name)` mới đã xác minh và còn fuzzable.
+- Worker mới gửi seed đã xác minh trước, rồi chạy một lượt chỉ mutate các field đó (mỗi lượt chọn ngẫu nhiên một field) trước seed khởi tạo và queue chung. Log `[priority]` ghi energy, bonus và số lượt theo field.
+- `HOOKPHUZZ_PRIORITY_ENERGY_MODE`: `seed-plus-bonus` (mặc định, `PHUZZ(seed) + số field`) hoặc `carryover` (`max(1, energy được cấp - lượt đã dùng)` theo ACK). Mode được chốt trong batch checkpoint. Các vòng scheduler sau dùng energy theo mode scoring, không cộng bonus.
+- `PHUZZ(seed)` luôn là công thức PHUZZ gốc (`phuzz_base_energy`), kể cả khi `PHUZZ_SCORING_MODE=2`. Worker mới dùng energy của request mở nhánh mà worker cũ đã đo (`seed_phuzz_energy`) chỉ khi seed gửi y hệt request đó (method, route, query/body, cookie, header trừ `X-Fuzzer-*`/`X-HookPhuzz-*`). Ngoài trường hợp đó, worker chấm lại seed; seed thiếu coverage dùng base 1.
+
 ## Cach doi mode bang env
 
 Sua file `phuzz-main/code/fuzzer/scoring.env`:
@@ -86,12 +97,6 @@ Sua file `phuzz-main/code/fuzzer/scoring.env`:
 ```env
 # 1 = PHUZZ goc
 # 2 = PHUZZ + hook coverage feedback
-PHUZZ_SCORING_MODE=2
-```
-
-Neu muon quay ve PHUZZ goc:
-
-```env
 PHUZZ_SCORING_MODE=1
 ```
 
@@ -104,7 +109,7 @@ PHUZZ_SCORING_MODE=2
 ## Bien moi truong lien quan
 
 - `PHUZZ_SCORING_MODE`
-  - mac dinh: `2`
+  - mac dinh: `1`
   - `1` = PHUZZ goc, `2` = PHUZZ+hook
 - `FUZZER_HOOK_REQUESTS_DIR`
   - mac dinh: `/shared-tmpfs/hook-coverage/requests`
@@ -117,13 +122,17 @@ PHUZZ_SCORING_MODE=2
   - phan trong so giu lai cho PHUZZ base energy trong weighted blend
 - `FUZZER_HOOK_MIN_ENERGY_SCALE`
   - mac dinh: `4`
-  - khi `base_energy` nho, phan hook side van scale toi thieu theo moc nay
+  - floor cho scale; tracker còn giữ base energy lớn nhất đã thấy trong worker
 - `FUZZER_HOOK_ENERGY_WEIGHT`
   - deprecated fallback alias
   - chi duoc doc khi `FUZZER_HOOK_ENERGY_BASE_WEIGHT` khong duoc set
 - `PHUZZ_SCORE_DEBUG`
   - mac dinh: `0`
   - `1` de in log chi tiet khi `calculate_score()` dem path/line
+
+- `PHUZZ_TRACE_REQUESTS`
+  - code mặc định `0`, `scoring.env` hiện đặt `1`
+  - log method, URL, mutated param, status, body length; không đổi scoring
 
 ## Ghi chu quan trong
 

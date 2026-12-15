@@ -1,4 +1,6 @@
 import json
+import copy
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,13 +11,16 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy.entrypoints import seed_template_for_callback
-from hook_energy.seed_generation.config_exporter import (
+from discovery.entrypoints.entrypoints import seed_template_for_callback
+from seed_generation.config.config_exporter import (
     SeedConfigSkip,
     build_generated_param_summary,
     build_config_for_seed_item,
     export_seed_configs,
+    _force_replay_only,
 )
+from seed_generation.convergence.convergence import merge_enriched_seeds
+from zend_discovery.engine import canonical_identity, canonical_identity_id, candidate_from_seed_item
 
 
 def build_seed_item(*, hook_name="wp_ajax_nopriv_example_lookup", auth_mode="unauth-capable"):
@@ -79,6 +84,361 @@ def build_rest_seed_item(*, method="GET", fuzzable_params=None):
 
 
 class SeedToConfigExporterTests(unittest.TestCase):
+    def test_ajax_and_admin_post_body_action_stays_fixed_even_when_marked_fuzzable(self):
+        # admin-ajax/admin-post route on $_REQUEST['action'] and code-web runs
+        # request_order=GP, so the body overrides the query: a mutated value calls
+        # wp_ajax_<mutation> and the target callback never runs (Cookie Notice 0/439).
+        for hook_name, path in (
+            ("wp_ajax_nopriv_example_lookup", "/wp-admin/admin-ajax.php"),
+            ("wp_ajax_example_lookup", "/wp-admin/admin-ajax.php"),
+            ("admin_post_example_lookup", "/wp-admin/admin-post.php"),
+            ("admin_post_nopriv_example_lookup", "/wp-admin/admin-post.php"),
+        ):
+            for query_action in (False, True):
+                with self.subTest(hook_name=hook_name, query_action=query_action):
+                    item = build_seed_item(hook_name=hook_name)
+                    item["seed"]["path"] = path
+                    item["seed"]["fixed_params"] = []
+                    item["seed"]["fuzzable_params"] = ["action", "item_id"]
+                    if query_action:
+                        item["seed"]["query_params"]["action"] = "example_lookup"
+                    original = copy.deepcopy(item)
+                    _, config = build_config_for_seed_item(item)
+                    self.assertEqual(config["body_params"]["fixed"], ["action"])
+                    self.assertEqual(config["body_params"]["fuzz"], ["item_id"])
+                    self.assertIn({"name": "action", "value": "example_lookup"}, config["body_params"]["data"])
+                    self.assertEqual(item, original)
+
+    def test_body_action_is_still_fuzzed_outside_action_routed_entrypoints(self):
+        # Only admin-ajax/admin-post select the callback by action; for a generic
+        # hook such as init the body action is plugin input and stays fuzzable.
+        item = build_seed_item(hook_name="init")
+        item["seed"]["path"] = "/"
+        _, config = build_config_for_seed_item(item)
+        self.assertIn("action", config["body_params"]["fuzz"])
+        self.assertNotIn("action", config["body_params"]["fixed"])
+        self.assertIn({"name": "action", "value": "example_lookup"}, config["body_params"]["data"])
+
+    def test_runtime_nonce_inputs_stay_fixed_to_focus_mutations_on_payload(self):
+        for bucket in ("body", "query_params", "headers", "cookies"):
+            for name in ("nonce", "_wpnonce", "security_nonce", "X-WP-Nonce", "data[nonce]"):
+                with self.subTest(bucket=bucket, name=name):
+                    item = build_seed_item()
+                    item["seed"][bucket][name] = "observed-nonce"
+                    item["seed"]["fuzzable_params"].append(name)
+                    original = copy.deepcopy(item)
+                    _, config = build_config_for_seed_item(item)
+                    section = config["body_params" if bucket == "body" else bucket]
+                    self.assertFalse(any(re.match(selector, name) for selector in section["fuzz"]))
+                    self.assertTrue(any(re.match(selector, name) for selector in section["fixed"]))
+                    self.assertIn({"name": name, "value": "observed-nonce"}, section["data"])
+                    self.assertEqual(config["body_params"]["fuzz"], ["item_id"])
+                    self.assertEqual(item, original)
+
+    def test_nonce_alone_does_not_make_config_fuzzing_ready(self):
+        item = build_seed_item()
+        item["seed"].update(body={"action": "example_lookup", "nonce": "probe"},
+                             query_params={}, fuzzable_params=["nonce"], input_params=[])
+        _, config = build_config_for_seed_item(item)
+        self.assertEqual(config["body_params"]["fixed"], ["action", "nonce"])
+        self.assertEqual(config["body_params"]["fuzz"], [])
+        self.assertEqual(config["config_type"], "replay_only")
+        self.assertFalse(config["metadata"]["fuzzing_ready"])
+
+    def test_zend_bridge_replaces_only_accepted_nonempty_seed_without_mutating_raw_report(self):
+        accepted_raw = build_seed_item()
+        accepted_raw["plugin_slug"] = "demo-plugin"
+        accepted_raw["entrypoint_type"] = "ajax"
+        accepted_raw["seed"]["method"] = "POST"
+        accepted_raw["seed"]["resolved_method"] = "POST"
+        accepted_raw["seed"]["method_status"] = "resolved"
+        accepted_raw["seed"]["body"]["bootstrap"] = "keep"
+        accepted_raw["seed"]["fixed_params"].append("bootstrap")
+        rejected_raw = copy.deepcopy(accepted_raw)
+        rejected_raw["callback_id"] = "cb-without-proof"
+        raw_report = {"plugin_slug": "demo-plugin", "suggested_seeds": [accepted_raw, rejected_raw]}
+        original = copy.deepcopy(raw_report)
+        candidate = {
+            "plugin_slug": "demo-plugin",
+            "entrypoint_type": "ajax",
+            "action": "example_lookup",
+            "callback_id": "cb-public",
+            "method": "POST",
+            "auth_mode": "unauth-capable",
+        }
+        replacement = copy.deepcopy(accepted_raw)
+        replacement["seed"]["fuzzable_params"] = ["term"]
+        replacement["seed"]["body"]["term"] = "FUZZ"
+        identity = canonical_identity(candidate)
+        patch = {
+            "canonical_identity": identity,
+            "canonical_identity_id": canonical_identity_id(candidate),
+            "method": "POST",
+            "auth_variant": "unauthenticated",
+            "entrypoint_type": "ajax",
+            "canonical_callback": "Demo::fetch",
+            "fuzzable_parameters": [{"name": "term", "location": "form"}],
+            "fixed_bootstrap": [],
+            "gates": {"accepted_pass1_proof": True, "final_fuzz_export_allowed": True},
+        }
+        enriched_report = {
+            "legacy_run_id": "legacy-1",
+            "enriched_seeds": [
+                {
+                    "canonical_identity": identity,
+                    "canonical_identity_id": canonical_identity_id(candidate),
+                    "method": "POST",
+                    "auth_variant": "unauthenticated",
+                    "entrypoint_type": "ajax",
+                    "accepted_pass1_proof": True,
+                    "probe_replay_allowed": True,
+                    "final_fuzz_export_allowed": True,
+                    "fuzzable_params": ["term"],
+                    "parameters": [{"name": "term", "location": "form", "fuzzable": True}],
+                    "seed_patch": patch,
+                },
+                {
+                    "canonical_identity_id": "unmatched",
+                    "accepted_pass1_proof": True,
+                    "probe_replay_allowed": True,
+                    "final_fuzz_export_allowed": True,
+                    "fuzzable_params": ["term"],
+                    "seed_patch": patch,
+                },
+            ],
+        }
+
+        merged = merge_enriched_seeds(raw_report, enriched_report)
+
+        self.assertEqual(raw_report, original)
+        self.assertEqual(len(merged["suggested_seeds"]), 1)
+        self.assertEqual(merged["suggested_seeds"][0]["seed"]["body"]["bootstrap"], "keep")
+        self.assertEqual(merged["suggested_seeds"][0]["seed"]["fuzzable_params"], ["term"])
+
+    def test_zend_bridge_drops_zero_fuzz_and_unproven_candidates(self):
+        raw = build_seed_item()
+        raw["plugin_slug"] = "demo-plugin"
+        raw["entrypoint_type"] = "ajax"
+        raw_report = {"plugin_slug": "demo-plugin", "suggested_seeds": [raw]}
+        candidate = {
+            "plugin_slug": "demo-plugin",
+            "entrypoint_type": "ajax",
+            "action": "example_lookup",
+            "callback_id": "cb-public",
+            "method": "POST",
+            "auth_mode": "unauth-capable",
+        }
+
+        merged = merge_enriched_seeds(
+            raw_report,
+            {
+                "enriched_seeds": [
+                    {
+                        "canonical_identity_id": canonical_identity_id(candidate),
+                        "accepted_pass1_proof": False,
+                        "probe_replay_allowed": True,
+                        "final_fuzz_export_allowed": True,
+                        "fuzzable_params": ["term"],
+                        "seed_item": raw,
+                    },
+                    {
+                        "canonical_identity_id": canonical_identity_id(candidate),
+                        "accepted_pass1_proof": True,
+                        "probe_replay_allowed": True,
+                        "final_fuzz_export_allowed": True,
+                        "fuzzable_params": [],
+                        "seed_item": raw,
+                    },
+                ]
+            },
+        )
+
+        self.assertEqual(merged["suggested_seeds"], [])
+
+    def test_zend_bridge_recomputes_identity_and_builds_from_value_free_patch(self):
+        raw = build_seed_item()
+        raw["plugin_slug"] = "demo-plugin"
+        raw["entrypoint_type"] = "ajax_authenticated"
+        raw["seed"].update(
+            {
+                "method": "POST",
+                "resolved_method": "POST",
+                "method_status": "resolved",
+                "body": {"action": "example_lookup", "bootstrap": "keep"},
+                "fixed_params": ["action", "bootstrap"],
+                "auth_mode": "authenticated",
+            }
+        )
+        candidate = candidate_from_seed_item(raw, plugin_slug="demo-plugin")
+        self.assertEqual(candidate["entrypoint_type"], "ajax")
+        identity = canonical_identity(candidate)
+        identity_id = canonical_identity_id(candidate)
+        valid_patch = {
+            "canonical_identity": identity,
+            "canonical_identity_id": identity_id,
+            "method": "POST",
+            "auth_variant": "authenticated",
+            "entrypoint_type": "ajax",
+            "canonical_callback": "Demo::fetch",
+            "fuzzable_parameters": [{"name": "term", "location": "form"}],
+            "fixed_bootstrap": [
+                {"name": "action", "provenance": "legacy_fixed_param"},
+                {"name": "bootstrap", "provenance": "legacy_fixed_param"},
+            ],
+            "gates": {"accepted_pass1_proof": True, "final_fuzz_export_allowed": True},
+        }
+        malicious_seed = copy.deepcopy(raw)
+        malicious_seed["seed"]["body"]["bootstrap"] = "evil-overwrite"
+        merged = merge_enriched_seeds(
+            {"plugin_slug": "demo-plugin", "suggested_seeds": [raw]},
+            {
+                "enriched_seeds": [
+                    {
+                        "canonical_identity": identity,
+                        "canonical_identity_id": identity_id,
+                        "method": "POST",
+                        "auth_variant": "authenticated",
+                        "entrypoint_type": "ajax",
+                        "accepted_pass1_proof": True,
+                        "final_fuzz_export_allowed": True,
+                        "fuzzable_params": ["term"],
+                        "parameters": [{"name": "term", "location": "form", "fuzzable": True}],
+                        "seed_patch": valid_patch,
+                        "seed_item": malicious_seed,
+                    },
+                    {
+                        "canonical_identity_id": identity_id,
+                        "canonical_identity": {**identity, "callback_identity": "wrong"},
+                        "accepted_pass1_proof": True,
+                        "final_fuzz_export_allowed": True,
+                        "fuzzable_params": ["term"],
+                        "seed_patch": valid_patch,
+                    },
+                ]
+            },
+        )
+
+        self.assertEqual(len(merged["suggested_seeds"]), 1)
+        seed = merged["suggested_seeds"][0]["seed"]
+        self.assertEqual(seed["body"]["bootstrap"], "keep")
+        self.assertEqual(seed["body"]["term"], "FUZZ")
+
+    def test_zend_bridge_keeps_static_nested_leaf_when_runtime_proves_parent(self):
+        raw = build_seed_item(hook_name="wp_ajax_vx_form_save_api_settings", auth_mode="authenticated")
+        raw["plugin_slug"] = "crm-perks-forms"
+        raw["entrypoint_type"] = "ajax_authenticated"
+        raw["seed"].update(
+            {
+                "body": {
+                    "action": "vx_form_save_api_settings",
+                    "vx_nonce": "fuzz",
+                    "cfx_settings[alert_emails]": "FUZZ",
+                },
+                "method": "POST",
+                "resolved_method": "POST",
+                "method_status": "resolved",
+                "fixed_params": ["action", "vx_nonce"],
+                "fuzzable_params": ["cfx_settings[alert_emails]"],
+                "input_params": [
+                    {
+                        "name": "vx_nonce",
+                        "source": "POST",
+                        "role": "security_nonce",
+                        "fuzzable": False,
+                    },
+                    {
+                        "name": "cfx_settings[alert_emails]",
+                        "source": "POST",
+                        "confidence": "static_regex",
+                        "fuzzable": True,
+                    },
+                ],
+            }
+        )
+        candidate = candidate_from_seed_item(raw, plugin_slug="crm-perks-forms")
+        identity = canonical_identity(candidate)
+        identity_id = canonical_identity_id(candidate)
+        patch = {
+            "canonical_identity": identity,
+            "canonical_identity_id": identity_id,
+            "method": "POST",
+            "auth_variant": "authenticated",
+            "entrypoint_type": "ajax",
+            "canonical_callback": "cfx_form_admin_pages::save_api_settings",
+            "fuzzable_parameters": [{"name": "cfx_settings", "location": "form"}],
+            "fixed_bootstrap": [{"name": "action", "provenance": "legacy_fixed_param"}],
+            "gates": {"accepted_pass1_proof": True, "final_fuzz_export_allowed": True},
+        }
+
+        merged = merge_enriched_seeds(
+            {"plugin_slug": "crm-perks-forms", "suggested_seeds": [raw]},
+            {
+                "enriched_seeds": [
+                    {
+                        "plugin_slug": "crm-perks-forms",
+                        "canonical_identity": identity,
+                        "canonical_identity_id": identity_id,
+                        "method": "POST",
+                        "auth_variant": "authenticated",
+                        "entrypoint_type": "ajax",
+                        "accepted_pass1_proof": True,
+                        "final_fuzz_export_allowed": True,
+                        "fuzzable_params": ["cfx_settings"],
+                        "parameters": [{"name": "cfx_settings", "location": "form", "fuzzable": True}],
+                        "seed_patch": patch,
+                    }
+                ]
+            },
+        )
+
+        seed = merged["suggested_seeds"][0]["seed"]
+        self.assertEqual(seed["body"]["cfx_settings[alert_emails]"], "FUZZ")
+        self.assertNotIn("cfx_settings", seed["body"])
+        self.assertEqual(seed["fuzzable_params"], ["cfx_settings[alert_emails]"])
+        self.assertEqual(seed["input_params"][0]["name"], "cfx_settings[alert_emails]")
+
+    def test_zend_bridge_matches_live_raw_report_without_top_level_plugin_slug(self):
+        raw = build_seed_item()
+        raw["entrypoint_type"] = "ajax"
+        candidate = candidate_from_seed_item(raw, plugin_slug="demo-plugin")
+        identity = canonical_identity(candidate)
+        identity_id = canonical_identity_id(candidate)
+        patch = {
+            "canonical_identity": identity,
+            "canonical_identity_id": identity_id,
+            "method": "POST",
+            "auth_variant": "unauthenticated",
+            "entrypoint_type": "ajax",
+            "canonical_callback": "Demo::fetch",
+            "fuzzable_parameters": [{"name": "term", "location": "form"}],
+            "fixed_bootstrap": [{"name": "action", "provenance": "legacy_fixed_param"}],
+            "gates": {"accepted_pass1_proof": True, "final_fuzz_export_allowed": True},
+        }
+
+        merged = merge_enriched_seeds(
+            {"suggested_seeds": [raw]},
+            {
+                "enriched_seeds": [
+                    {
+                        "plugin_slug": "demo-plugin",
+                        "canonical_identity": identity,
+                        "canonical_identity_id": identity_id,
+                        "method": "POST",
+                        "auth_variant": "unauthenticated",
+                        "entrypoint_type": "ajax",
+                        "accepted_pass1_proof": True,
+                        "final_fuzz_export_allowed": True,
+                        "fuzzable_params": ["term"],
+                        "parameters": [{"name": "term", "location": "form", "fuzzable": True}],
+                        "seed_patch": patch,
+                    }
+                ]
+            },
+        )
+
+        self.assertEqual(len(merged["suggested_seeds"]), 1)
+        self.assertEqual(merged["suggested_seeds"][0]["seed"]["fuzzable_params"], ["term"])
+
     def test_unauth_seed_becomes_phuzz_config_with_fixed_action_and_fuzzed_params(self):
         slug, config = build_config_for_seed_item(build_seed_item(), target_base="http://web")
 
@@ -123,10 +483,20 @@ class SeedToConfigExporterTests(unittest.TestCase):
                 'callback_source_file': '/var/www/html/wp-content/plugins/demo/includes/ajax.php',
                 'callback_start_line': 42,
                 'auth_mode': 'unauth-capable',
+                'auth_context': 'guest',
                 'generated_reason': 'supported_http_seed',
                 'fuzzing_ready': True,
                 'setup_required': False,
                 'manual_analysis': False,
+                'method_source': 'legacy_artifact',
+                'method_confidence': 'low',
+                'method_evidence': None,
+                'resolved_method': 'POST',
+                'candidate_methods': ['POST'],
+                'method_status': 'resolved',
+                'observed_request_method': None,
+                'route_declared_methods': [],
+                'seed_variant_id': '',
             },
         )
 
@@ -221,26 +591,10 @@ class SeedToConfigExporterTests(unittest.TestCase):
                 item = build_seed_item(hook_name=hook_name, auth_mode=auth_mode)
                 item["seed"] = seed_template_for_callback(hook_name)
 
-                _, config = build_config_for_seed_item(item)
+                with self.assertRaisesRegex(SeedConfigSkip, "ambiguous_http_method"):
+                    build_config_for_seed_item(item)
 
-                self.assertEqual(config["target"], "http://web/wp-admin/admin-ajax.php")
-                self.assertEqual(config["entrypoint_type"], "heartbeat")
-                self.assertEqual(config["config_type"], "replay_only")
-                self.assertEqual(config["metadata"]["auth_mode"], auth_mode)
-                self.assertFalse(config["metadata"]["fuzzing_ready"])
-                self.assertFalse(config["metadata"]["setup_required"])
-                self.assertFalse(config["metadata"]["manual_analysis"])
-                self.assertEqual(config["body_params"]["fixed"], ["action", "_nonce", "screen_id", "data\\[hookphuzz_probe\\]"])
-                self.assertEqual(config["body_params"]["fuzz"], [])
-                self.assertEqual(
-                    config["body_params"]["data"],
-                    [
-                        {"name": "action", "value": "heartbeat"},
-                        {"name": "_nonce", "value": "hookphuzz"},
-                        {"name": "screen_id", "value": "front"},
-                        {"name": "data[hookphuzz_probe]", "value": "1"},
-                    ],
-                )
+                self.assertEqual(item["seed"]["method_confidence"], "ambiguous")
                 self.assertEqual(item["seed"]["body"], heartbeat_body)
 
     def test_bracket_param_data_name_stays_raw_and_fuzz_selector_is_escaped(self):
@@ -306,6 +660,34 @@ class SeedToConfigExporterTests(unittest.TestCase):
         self.assertNotIn("body_params", config)
         self.assertNotIn("action", json.dumps(config))
 
+    def test_rest_route_fallback_materializes_query_rest_route_target_only_when_requested(self):
+        _, default_config = build_config_for_seed_item(build_rest_seed_item(), target_base="http://web")
+        _, fallback_config = build_config_for_seed_item(
+            build_rest_seed_item(),
+            target_base="http://web",
+            rest_route_fallback=True,
+        )
+
+        self.assertEqual(default_config["target"], "http://web/wp-json/demo/v1/items")
+        self.assertEqual(fallback_config["target"], "http://web/?rest_route=/demo/v1/items")
+        self.assertEqual(fallback_config["methods"], ["GET"])
+        self.assertEqual(fallback_config["query_params"]["fuzz"], ["term"])
+        self.assertNotIn("body_params", fallback_config)
+
+    def test_export_seed_configs_accepts_rest_route_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_dir = Path(tmp_dir) / "configs"
+            summary = export_seed_configs(
+                {"suggested_seeds": [build_rest_seed_item()]},
+                output_config_dir=output_dir,
+                rest_route_fallback=True,
+            )
+
+            self.assertEqual(len(summary["generated"]), 1)
+            config_path = output_dir / "rest_route_demo_v1_items-cb-rest.json"
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(config["target"], "http://web/?rest_route=/demo/v1/items")
+
     def test_post_rest_seed_fuzzes_body_params(self):
         _, config = build_config_for_seed_item(build_rest_seed_item(method="POST", fuzzable_params=["title"]))
 
@@ -360,6 +742,94 @@ class SeedToConfigExporterTests(unittest.TestCase):
             self.assertEqual(json.loads(summary_path.read_text(encoding="utf-8")), summary)
             self.assertTrue((root / "generated_param_summary.json").exists())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows MAX_PATH regression")
+    def test_export_bounds_long_windows_paths_without_colliding(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_dir = Path(tmp_dir) / "configs"
+            items = []
+            for suffix in ("a", "b"):
+                item = build_rest_seed_item()
+                item["hook_name"] = "rest_route:" + "demo/" + "x" * 45
+                item["callback_id"] = "callback-" + "y" * 110 + suffix
+                items.append(item)
+
+            summary = export_seed_configs({"suggested_seeds": items}, output_config_dir=output_dir)
+
+            paths = [Path(row["config_path"]) for row in summary["generated"]]
+            self.assertEqual(len(paths), 2)
+            self.assertEqual(len({path.name for path in paths}), 2)
+            for path in paths:
+                self.assertTrue(path.exists())
+                self.assertLessEqual(len(path.stem), 80)
+                self.assertLessEqual(len(str(path.resolve())), 259)
+
+    def test_replay_only_export_for_zend_pass1_clears_fuzz_selectors(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            output_dir = root / "pass1-configs"
+            summary = export_seed_configs(
+                {"suggested_seeds": [build_seed_item()]},
+                output_config_dir=output_dir,
+                replay_only=True,
+            )
+
+            config = json.loads((output_dir / "wp_ajax_nopriv_example_lookup-cb-public.json").read_text(encoding="utf-8"))
+            self.assertEqual(config["config_type"], "replay_only")
+            self.assertEqual(config["body_params"]["fuzz"], [])
+            self.assertEqual(config["query_params"]["fuzz"], [])
+            self.assertEqual(set(config["body_params"]["fixed"]), {"action", "item_id"})
+            self.assertEqual(config["query_params"]["fixed"], ["page"])
+            self.assertEqual(summary["generated"][0]["config_path"], str(output_dir / "wp_ajax_nopriv_example_lookup-cb-public.json"))
+
+    def test_force_replay_only_clears_cookie_fuzz_selector(self):
+        config = {
+            "cookies": {
+                "data": [{"name": "fixture_cookie", "value": "fuzz"}],
+                "fixed": [],
+                "fuzz": ["fixture_cookie"],
+            },
+        }
+
+        _force_replay_only(config)
+
+        self.assertEqual(config["cookies"]["fixed"], ["fixture_cookie"])
+        self.assertEqual(config["cookies"]["fuzz"], [])
+        self.assertEqual(config["config_type"], "replay_only")
+
+    def test_replay_only_export_for_zend_pass1_allows_probe_candidate_without_runtime_params(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            output_dir = root / "pass1-configs"
+            item = build_seed_item(hook_name="wp_ajax_hookphuzz_stage1_direct", auth_mode="authenticated")
+            item["seed"].update(
+                {
+                    "body": {"action": "hookphuzz_stage1_direct"},
+                    "query_params": {},
+                    "fuzzable_params": [],
+                    "input_params": [],
+                    "export_allowed": False,
+                    "replay_allowed": False,
+                    "block_reason": "no_correlated_runtime_or_declared_or_source_exact_method",
+                    "method_status": "resolved",
+                    "method_source": "ambiguous",
+                    "method_confidence": "runtime_probe",
+                }
+            )
+
+            summary = export_seed_configs(
+                {"suggested_seeds": [item]},
+                output_config_dir=output_dir,
+                replay_only=True,
+            )
+
+            config = json.loads((output_dir / "wp_ajax_hookphuzz_stage1_direct-cb-public.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["skipped"], [])
+            self.assertEqual(config["methods"], ["POST"])
+            self.assertEqual(config["config_type"], "replay_only")
+            self.assertEqual(config["body_params"]["data"], [{"name": "action", "value": "hookphuzz_stage1_direct"}])
+            self.assertEqual(config["body_params"]["fixed"], ["action"])
+            self.assertEqual(config["body_params"]["fuzz"], [])
+
     def test_builds_param_summary_for_generated_configs(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -413,7 +883,7 @@ class SeedToConfigExporterTests(unittest.TestCase):
             result = subprocess.run(
                 [
                     sys.executable,
-                    str(FUZZER_DIR / "hook_energy" / "seed_generation" / "seed_to_config_cli.py"),
+                    str(FUZZER_DIR / "cli" / "seed_to_config.py"),
                     "--suggested-seeds",
                     str(suggested),
                     "--output-config-dir",

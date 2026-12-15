@@ -56,6 +56,28 @@ class UopzMultistageMetadataContractTests(unittest.TestCase):
         self.assertIn("__uopz_pop_callback_stack();", body)
         self.assertIn("finally {", body)
 
+    def test_rest_get_param_hook_uses_existing_retry_capable_method_installer(self) -> None:
+        source = UOPZ_HOOK_FILE.read_text(encoding="utf-8")
+
+        self.assertIn(
+            "__uopz_try_hook_method('WP_REST_Request', 'get_param', function (...$args)",
+            source,
+        )
+        self.assertIn("'accessor' => 'WP_REST_Request::get_param'", source)
+        self.assertIn("'rest_parameter_events'", source)
+
+    def test_zend_artifact_declares_complete_target_and_event_buffer_contract(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "zend_discovery"
+            / "extension"
+            / "hookphuzz_opcode.c"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn('add_assoc_zval(document, "target_loading"', source)
+        self.assertIn('add_assoc_long(&document, "event_capacity"', source)
+        self.assertIn('add_assoc_long(&document, "dropped_event_count"', source)
+
 
 if __name__ == "__main__":
     unittest.main()

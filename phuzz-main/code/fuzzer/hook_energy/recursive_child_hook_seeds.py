@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -9,17 +10,21 @@ from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from hook_energy.entry_classifier import _classify_callback, _normalize_callback
-    from hook_energy.entrypoints import rest_seed_template, seed_template_for_callback
-    from hook_energy.seed_generation.config_exporter import export_seed_configs
-    from hook_energy.seed_generation.input_extractor import InputSignatureExtractor
-    from hook_energy.seed_validator import validate_candidate
+    from discovery.entrypoints.classifier import _classify_callback, _normalize_callback
+    from discovery.entrypoints.entrypoints import rest_seed_template, seed_template_for_callback
+    from discovery.entrypoints.method_resolution import resolve_http_methods
+    from seed_generation.config.config_exporter import export_seed_configs
+    from seed_generation.skeleton.common_generator import SeedGeneratorBase
+    from seed_generation.source_assisted.input_extractor import InputSignatureExtractor
+    from seed_generation.verification.seed_validator import validate_candidate
 else:
-    from .entry_classifier import _classify_callback, _normalize_callback
-    from .entrypoints import rest_seed_template, seed_template_for_callback
-    from .seed_generation.config_exporter import export_seed_configs
-    from .seed_generation.input_extractor import InputSignatureExtractor
-    from .seed_validator import validate_candidate
+    from discovery.entrypoints.classifier import _classify_callback, _normalize_callback
+    from discovery.entrypoints.entrypoints import rest_seed_template, seed_template_for_callback
+    from discovery.entrypoints.method_resolution import resolve_http_methods
+    from seed_generation.config.config_exporter import export_seed_configs
+    from seed_generation.skeleton.common_generator import SeedGeneratorBase
+    from seed_generation.source_assisted.input_extractor import InputSignatureExtractor
+    from seed_generation.verification.seed_validator import validate_candidate
 
 
 def build_recursive_seed_report(
@@ -58,11 +63,14 @@ def build_recursive_seed_report(
             seen.add(identity)
 
             provenance = _provenance(callback, level)
-            seed, reason = _seed_for_callback(callback, extractor)
-            if seed is None:
+            seeds, reason = _seeds_for_callback(callback, extractor)
+            if not seeds:
                 manual.append({**provenance, "generation_status": "manual_analysis_required", "reason": reason})
             else:
-                generated.append({**provenance, "generation_status": "supported_http_seed", "seed": seed})
+                generated.extend(
+                    {**provenance, "generation_status": "supported_http_seed", "seed": seed}
+                    for seed in seeds
+                )
 
     generated.sort(key=lambda item: (item["hook_level"], item["child_hook_name"], item["callback_id"]))
     manual.sort(key=lambda item: (item["hook_level"], item["child_hook_name"], item["callback_id"]))
@@ -140,7 +148,8 @@ def run_recursive_child_hook_seeds(
             artifact_path = Path(hook_coverage_dir) / str(relative_path)
             if not artifact_path.is_file():
                 continue
-            payload = json.loads(artifact_path.read_text(encoding="utf-8-sig"))
+            from artifacts.request_artifacts import load_request_artifact_file
+            payload = load_request_artifact_file(artifact_path)
             if not isinstance(payload, Mapping):
                 continue
             discovered = build_recursive_seed_report([payload], max_hook_depth=max_hook_depth)
@@ -231,7 +240,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.skip_validation and (not args.base_url or not args.hook_coverage_dir):
         raise SystemExit("--base-url and --hook-coverage-dir are required unless --skip-validation is used")
 
-    payloads = [json.loads(Path(path).read_text(encoding="utf-8-sig")) for path in args.input_file]
+    from artifacts.request_artifacts import load_request_artifact_file
+    payloads = [load_request_artifact_file(Path(path)) for path in args.input_file]
     if args.skip_validation:
         report = build_recursive_seed_report(payloads, max_hook_depth=args.max_hook_depth)
         validation = {"schema_version": 1, "summary": {"total": 0, "callback_reached": 0}, "validations": []}
@@ -273,9 +283,10 @@ def _identity(callback: Mapping[str, Any]) -> str:
 
 def _item_identity(item: Mapping[str, Any]) -> str:
     stable_id = str(item.get("stable_id") or "").strip()
+    method = str((item.get("seed") or {}).get("method") or "")
     if stable_id:
-        return f"stable:{stable_id}"
-    return f"callback:{item.get('child_hook_name', '')}:{item.get('callback_id', '')}"
+        return f"stable:{stable_id}:{method}"
+    return f"callback:{item.get('child_hook_name', '')}:{item.get('callback_id', '')}:{method}"
 
 
 def _provenance(callback: Mapping[str, Any], hook_level: int) -> dict[str, Any]:
@@ -297,45 +308,44 @@ def _provenance(callback: Mapping[str, Any], hook_level: int) -> dict[str, Any]:
     }
 
 
-def _seed_for_callback(
+def _seeds_for_callback(
     callback: Mapping[str, Any],
     extractor: InputSignatureExtractor,
-) -> tuple[dict[str, Any] | None, str]:
+) -> tuple[list[dict[str, Any]], str]:
     classified = _classify_callback(_normalize_callback(dict(callback)), 1)
     seed = seed_template_for_callback(str(callback.get("hook_name") or ""), callback)
     if seed is None and str(callback.get("hook_name") or "") == "rest_api_init":
         seed = rest_seed_template(callback)
     if seed is None:
-        return None, str(classified.get("reason") or "Unsupported child hook")
+        return [], str(classified.get("reason") or "Unsupported child hook")
 
-    method = str(seed.get("method") or "GET").upper()
-    seed.setdefault("headers", {})
-    seed.setdefault("query_params", {})
-    seed.setdefault("cookies", {})
-    seed.setdefault("fuzzable_params", [])
-    seed.setdefault("discovered_file_params", [])
-    if "action" in seed["body"]:
-        seed["query_params"]["action"] = seed["body"].pop("action")
     input_params = extractor.extract(dict(callback)).get("input_params", [])
-    seed["input_params"] = input_params
-    for item in input_params:
-        name = str(item.get("name") or "").strip()
-        source = str(item.get("source") or "REQUEST").upper()
-        if not name or name in seed["fixed_params"]:
-            continue
-        if source == "FILES":
-            seed["discovered_file_params"].append(item)
-            continue
-        target = (
-            seed["query_params"]
-            if source == "GET" or (source == "REQUEST" and method == "GET")
-            else seed["cookies"]
-            if source == "COOKIE"
-            else seed["body"]
-        )
-        target.setdefault(name, "FUZZ")
-        seed["fuzzable_params"].append(name)
-    return seed, "supported_http_seed"
+    decisions = resolve_http_methods(
+        input_params=input_params,
+        route_declared_methods=(
+            callback.get("methods", callback.get("method"))
+            if str(seed.get("entrypoint_type")) == "rest_route"
+            else None
+        ),
+        runtime_observation=(
+            callback.get("_executed_callback")
+            if isinstance(callback.get("_executed_callback"), Mapping)
+            else None
+        ),
+        expected_callback=callback,
+    )
+    if decisions[0]["method_status"] != "resolved":
+        return [], "HTTP method is ambiguous without source, route, or correlated runtime evidence"
+    generator = SeedGeneratorBase()
+    variants = []
+    for decision in decisions:
+        variant = copy.deepcopy(seed)
+        variant.pop("methods", None)
+        variant.update(decision)
+        variant.setdefault("headers", {})
+        generator._place_action_for_method(variant)
+        variants.append(generator._attach_fuzzable_params(variant, input_params))
+    return variants, "supported_http_seed"
 
 
 def _candidate_from_seed(item: Mapping[str, Any]) -> dict[str, Any]:

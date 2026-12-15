@@ -10,7 +10,7 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy.seed_generation.generator import LiveHookSeedGenerator
+from seed_generation.source_assisted.static_generator import StaticSeedGenerator as LiveHookSeedGenerator
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "hook_input_callbacks.php"
@@ -59,7 +59,9 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
         seed_item = seed_report["suggested_seeds"][0]
         self.assertEqual(row["source_resolution"]["status"], "zip_mapped")
         self.assertEqual(seed_item["source_resolution"]["status"], "zip_mapped")
-        self.assertEqual(seed_item["seed"]["body"]["item_id"], "FUZZ")
+        self.assertEqual(seed_item["seed"]["method"], "GET")
+        self.assertEqual(seed_item["seed"]["method_confidence"], "default_get")
+        self.assertEqual(seed_item["seed"]["query_params"]["item_id"], "FUZZ")
 
     def test_wp_ajax_seed_keeps_action_fixed_and_adds_extracted_fuzzable_params(self) -> None:
         payload = {
@@ -95,14 +97,18 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
         gap_report, seed_report = LiveHookSeedGenerator().build_reports(payload)
 
         public = next(
-            item for item in seed_report["suggested_seeds"] if item["hook_name"] == "wp_ajax_nopriv_example_lookup"
+            item for item in seed_report["suggested_seeds"]
+            if item["hook_name"] == "wp_ajax_nopriv_example_lookup" and item["seed"]["method"] == "POST"
         )
-        auth = next(item for item in seed_report["suggested_seeds"] if item["hook_name"] == "wp_ajax_example_lookup")
+        auth = next(
+            item for item in seed_report["suggested_seeds"]
+            if item["hook_name"] == "wp_ajax_example_lookup" and item["seed"]["method"] == "POST"
+        )
 
         self.assertEqual(public["seed_priority"], "highest")
         self.assertEqual(auth["seed_priority"], "high")
         self.assertEqual(public["seed"]["body"]["action"], "example_lookup")
-        self.assertEqual(public["seed"]["body"]["orderby"], "FUZZ")
+        self.assertEqual(public["seed"]["query_params"]["orderby"], "FUZZ")
         self.assertEqual(public["seed"]["body"]["sid"], "FUZZ")
         self.assertEqual(public["seed"]["query_params"]["cnt"], "FUZZ")
         self.assertEqual(public["seed"]["fixed_params"], ["action"])
@@ -141,7 +147,7 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
         self.assertNotIn("avatar", seed["body"])
         self.assertNotIn("avatar", seed["fuzzable_params"])
 
-    def test_request_params_follow_request_method_default(self) -> None:
+    def test_request_params_use_query_for_get_and_post(self) -> None:
         generator = LiveHookSeedGenerator()
 
         post_seed = generator._attach_fuzzable_params(
@@ -163,8 +169,8 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
             [{"name": "token", "source": "REQUEST"}],
         )
 
-        self.assertEqual(post_seed["body"]["token"], "FUZZ")
-        self.assertNotIn("token", post_seed["query_params"])
+        self.assertEqual(post_seed["query_params"]["token"], "FUZZ")
+        self.assertNotIn("token", post_seed["body"])
         self.assertEqual(get_seed["query_params"]["token"], "FUZZ")
         self.assertNotIn("token", get_seed["body"])
 
@@ -199,7 +205,8 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
         seed = item["seed"]
         self.assertEqual(item["entrypoint_type"], "rest_route")
         self.assertEqual(seed["path"], "/wp-json/demo/v1/items")
-        self.assertEqual(seed["methods"], ["GET"])
+        self.assertEqual(seed["method"], "GET")
+        self.assertEqual(seed["method_source"], "route_declared")
         self.assertEqual(seed["query_params"]["term"], "FUZZ")
         self.assertNotIn("term", seed["body"])
         self.assertNotIn("action", seed["body"])
@@ -258,7 +265,7 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
 
         _, seed_report = LiveHookSeedGenerator().build_reports(payload)
 
-        item = seed_report['suggested_seeds'][0]
+        item = next(item for item in seed_report['suggested_seeds'] if item['seed']['method'] == 'POST')
         seed = item['seed']
         self.assertEqual(item['entrypoint_type'], 'login_form')
         self.assertEqual(seed['path'], '/wp-login.php')
@@ -384,7 +391,7 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
         self.assertEqual(seed_report["suggested_seeds"][0]["source_resolution"]["reason"], "source_copy_failed")
 
     def test_export_cli_imports_as_package_module(self) -> None:
-        from hook_energy.seed_generation.export_cli import build_argument_parser
+        from cli.export_seeds import build_argument_parser
 
         parser = build_argument_parser()
         args = parser.parse_args(
@@ -408,7 +415,7 @@ class SeedGenerationWithInputParamsTests(unittest.TestCase):
         self.assertEqual(args.source_root, "src/example-plugin")
 
     def test_export_cli_can_run_as_direct_script(self) -> None:
-        script = FUZZER_DIR / "hook_energy" / "seed_generation" / "export_cli.py"
+        script = FUZZER_DIR / "cli" / "export_seeds.py"
         result = subprocess.run(
             [sys.executable, str(script), "--help"],
             cwd=FUZZER_DIR,

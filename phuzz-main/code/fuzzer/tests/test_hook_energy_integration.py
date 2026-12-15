@@ -11,15 +11,12 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy import HookEnergyDemoState
-from hook_energy.integration import (
+from hook_guidance.coverage.state import HookEnergyDemoState
+from hook_guidance.integration.integration import (
     HookEnergyTracker,
     apply_hook_energy_bonus,
-    apply_candidate_hook_feedback,
     apply_hook_priority_bonus,
 )
-from hook_energy.models import RequestEnergyReport
-from candidate import Candidate
 
 
 def build_request_payload(
@@ -111,40 +108,6 @@ class HookEnergyIntegrationTests(unittest.TestCase):
         self.assertEqual(apply_hook_energy_bonus(3, 1.7, 0.8, 4), 4)
         self.assertEqual(apply_hook_energy_bonus(0, 1.0, 0.8, 4), 2)
         self.assertEqual(apply_hook_energy_bonus(-5, 1.0, 0.8, 4), 2)
-
-    def test_candidate_feedback_keeps_base_values_and_uses_weighted_energy_blend(self) -> None:
-        candidate = Candidate()
-        candidate.coverage_id = "cov-xyz"
-        report = RequestEnergyReport(
-            request_id="req-for-cov-xyz",
-            scenario_name="ADMIN_AJAX:sac_post_type_call",
-            endpoint="ADMIN_AJAX:sac_post_type_call",
-            request_file=None,
-            hook_energy=1.0,
-            hook_energy_avg=1.0,
-            executed_callbacks=[],
-        )
-
-        final_priority, final_energy = apply_candidate_hook_feedback(
-            candidate,
-            report,
-            base_priority=3,
-            base_energy=3,
-            priority_weight=1.5,
-            energy_weight=0.8,
-            min_hook_scale=4,
-        )
-
-        self.assertEqual(candidate.hook_request_id, "req-for-cov-xyz")
-        self.assertEqual(candidate.hook_energy, 1.0)
-        self.assertEqual(candidate.hook_energy_avg, 1.0)
-        self.assertEqual(candidate.base_priority, 3)
-        self.assertEqual(candidate.base_energy, 3)
-        self.assertEqual(final_priority, 4.5)
-        self.assertEqual(final_energy, 4)
-        self.assertEqual(candidate.priority, 4.5)
-        self.assertEqual(candidate.final_energy, 4)
-
 
 if __name__ == "__main__":
     unittest.main()

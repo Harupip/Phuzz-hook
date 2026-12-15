@@ -11,7 +11,7 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy.seed_validator import (
+from seed_generation.verification.seed_validator import (
     build_validation_request,
     evaluate_artifact_payloads,
     load_candidate,
@@ -158,6 +158,7 @@ class SeedValidatorTests(unittest.TestCase):
             )
 
         self.assertTrue(result["result"]["expected_hook_fired"])
+        self.assertFalse(http_client.calls[0]["allow_redirects"])
         self.assertTrue(result["result"]["expected_callback_reached"])
         self.assertEqual(result["result"]["confidence"], "high")
         self.assertEqual(result["observed"]["executed_callback_ids"], ["cb-public"])
@@ -237,7 +238,7 @@ class SeedValidatorTests(unittest.TestCase):
             result = subprocess.run(
                 [
                     sys.executable,
-                    str(FUZZER_DIR / "hook_energy" / "seed_validator.py"),
+                    str(FUZZER_DIR / "seed_generation" / "verification" / "seed_validator.py"),
                     "--base-url",
                     "http://web",
                     "--candidate-file",

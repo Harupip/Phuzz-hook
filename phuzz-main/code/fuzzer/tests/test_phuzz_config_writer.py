@@ -10,7 +10,7 @@ FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
-from hook_energy.phuzz_config_writer import build_config_for_candidate, write_candidate_configs
+from seed_generation.config.phuzz_config_writer import build_config_for_candidate, write_candidate_configs
 
 
 def build_candidate(**overrides):
@@ -35,6 +35,33 @@ def build_candidate(**overrides):
 
 
 class PhuzzConfigWriterTests(unittest.TestCase):
+    def test_ajax_and_admin_post_body_action_stays_fixed_routing_selector(self) -> None:
+        # admin-ajax/admin-post route on $_REQUEST['action'] and code-web runs
+        # request_order=GP, so the body overrides the query: a mutated value calls
+        # wp_ajax_<mutation> and the target callback never runs (Cookie Notice 0/439).
+        for hook_name, path in (
+            ("wp_ajax_nopriv_abc", "/wp-admin/admin-ajax.php"),
+            ("wp_ajax_abc", "/wp-admin/admin-ajax.php"),
+            ("admin_post_abc", "/wp-admin/admin-post.php"),
+            ("admin_post_nopriv_abc", "/wp-admin/admin-post.php"),
+        ):
+            with self.subTest(hook_name=hook_name):
+                candidate = build_candidate(hook_name=hook_name)
+                candidate["http_template"]["path"] = path
+                _, config = build_config_for_candidate(candidate, target_base="http://web")
+                self.assertIn("action", config["body_params"]["fixed"])
+                self.assertNotIn("action", config["body_params"]["fuzz"])
+                self.assertIn({"name": "action", "value": "abc"}, config["body_params"]["data"])
+
+    def test_body_action_is_still_fuzzed_outside_action_routed_entrypoints(self) -> None:
+        # Only admin-ajax/admin-post select the callback by action; for a generic
+        # hook such as init the body action is plugin input and stays fuzzable.
+        candidate = build_candidate(hook_name="init")
+        candidate["http_template"]["path"] = "/"
+        _, config = build_config_for_candidate(candidate, target_base="http://web")
+        self.assertIn("action", config["body_params"]["fuzz"])
+        self.assertNotIn("action", config["body_params"]["fixed"])
+
     def test_wp_ajax_nopriv_candidate_becomes_admin_ajax_config_with_fixed_action_and_metadata(self) -> None:
         slug, config = build_config_for_candidate(build_candidate(), target_base="http://web")
 
@@ -59,6 +86,14 @@ class PhuzzConfigWriterTests(unittest.TestCase):
                 "callback_repr": "abc_handler",
                 "entry_type": "ajax_unauthenticated",
                 "generated_by": "hookphuzz_bootstrap_entry_discovery",
+                "method_source": "legacy_artifact",
+                "method_confidence": "low",
+                "method_evidence": None,
+                "resolved_method": "POST",
+                "candidate_methods": ["POST"],
+                "method_status": "resolved",
+                "observed_request_method": None,
+                "route_declared_methods": [],
             },
         )
 
@@ -118,6 +153,32 @@ class PhuzzConfigWriterTests(unittest.TestCase):
             self.assertEqual(written[0]["candidate_id"], "cb-public")
             self.assertTrue((output_dir / "cb-public.json").exists())
             self.assertFalse((output_dir / "setup.json").exists())
+
+    def test_ambiguous_candidate_is_not_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            direct_file = Path(tmp_dir) / "direct_http_candidates.json"
+            output_dir = Path(tmp_dir) / "generated_phuzz_configs"
+            direct_file.write_text(
+                json.dumps(
+                    {
+                        "candidates": [
+                            build_candidate(
+                                method_status="ambiguous",
+                                http_template={
+                                    "method": None,
+                                    "path": "/wp-admin/admin-ajax.php",
+                                    "body_params": {"action": "abc"},
+                                },
+                            )
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            written = write_candidate_configs(direct_file, output_dir=output_dir, target_base="http://web")
+
+        self.assertEqual(written, [])
 
 
 if __name__ == "__main__":
