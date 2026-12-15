@@ -1,6 +1,8 @@
 .gitnexus
 .claude
 .worktrees/
+# Local PHUZZ old reference configs; never push.
+/experiment/
 
 AGENTS.md
 !/AGENTS.md
