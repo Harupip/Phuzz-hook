@@ -41,10 +41,6 @@ def parallel_node_name(base: str, node_index: int) -> str:
     return base if node_index == 1 else f"{base}-n{node_index}"
 
 
-def container_running(container_name: str, *, timeout: float, run_command: CommandRunner) -> bool:
-    return container_state(container_name, timeout=timeout, run_command=run_command)[0] is True
-
-
 def container_state(
     container_name: str, *, timeout: float, run_command: CommandRunner,
 ) -> tuple[bool | None, str]:

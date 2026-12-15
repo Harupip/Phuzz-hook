@@ -11,7 +11,6 @@ from online_linked.coordination.parallel_start import (
     settle_parallel_start,
 )
 from online_linked.coordination.worker import (
-    container_running,
     container_state,
     matching_pause_ack,
     remove_container,
@@ -236,19 +235,6 @@ class WorkerHelpersTests(unittest.TestCase):
                 self.assertEqual(stopped, expected)
                 if not stopped:
                     self.assertTrue(error)
-
-    def test_container_running_true_only_for_running(self):
-        """The parallel clock may start only when Docker positively reports the node running."""
-        def runner(stdout=None, error=None):
-            def run(command, **kwargs):
-                if error is not None:
-                    raise error
-                return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
-            return run
-        self.assertTrue(container_running("c", timeout=5, run_command=runner("true\n")))
-        self.assertFalse(container_running("c", timeout=5, run_command=runner("false")))
-        self.assertFalse(container_running(
-            "c", timeout=5, run_command=runner(error=subprocess.TimeoutExpired("docker", 5))))
 
     def test_container_state_separates_stopped_from_unverifiable(self):
         """Only Docker saying "false" or "no such container" proves a node is not running."""

@@ -6,7 +6,7 @@ from typing import Iterable
 
 from .comparator import _compare_normalized, _error_differences, _sort_differences, _with_side
 from .identity import request_identity
-from .models import CompareResult, ConfigError, Difference, DifferenceKind, PreparedReferences, Status
+from .models import CompareResult, ConfigError, DifferenceKind, PreparedReferences, Status
 from .normalizer import normalize_config
 from .policy import ComparisonPolicy
 

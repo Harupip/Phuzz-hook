@@ -165,7 +165,7 @@ Một `add_action()` mới có thể chỉ là hook nội bộ, không có URL g
 
 ### Runtime COOKIE opt-in
 
-Online-linked có thể bật khám phá COOKIE bằng `--runtime-cookie-probes`. Mặc định tùy chọn này tắt, nên generated/static discovery và các lệnh online-linked không truyền cờ vẫn giữ policy cũ; `parameter_seeds.py` vẫn block COOKIE tĩnh trên diện rộng.
+Online-linked có thể bật khám phá COOKIE bằng `--runtime-cookie-probes`. Mặc định tùy chọn này tắt, nên generated/static discovery và các lệnh online-linked không truyền cờ vẫn giữ policy cũ.
 
 Khi bật, chỉ COOKIE có runtime access được gán đúng callback và request artifact cùng `run_id`/`request_id` mới được nhận. Artifact chỉ lưu danh sách tên cookie, không lưu giá trị. `isset`/`empty` không có key tương ứng vẫn là candidate pending; khi probe đã materialize đúng key và giữ exact correlation, guard có thể được admission. Guard không bị đổi tên thành `read`; probe marker synthetic vẫn không phải observed value. COOKIE được giữ ở mapping `COOKIE` → `cookie` → seed/config `cookies`, nên không nhập với POST trùng tên.
 

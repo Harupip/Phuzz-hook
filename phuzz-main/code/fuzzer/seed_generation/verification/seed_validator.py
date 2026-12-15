@@ -412,11 +412,6 @@ def _normalize_http_template(candidate: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collect_observed(hook_coverage_dir: str | Path, artifact_paths: list[str]) -> dict[str, set[str]]:
-    payloads = [_load_json(Path(hook_coverage_dir) / relative_path) for relative_path in artifact_paths]
-    return _collect_observed_payloads(payloads)
-
-
 def evaluate_artifact_payloads(candidate: dict[str, Any], payloads: list[Any]) -> dict[str, Any]:
     observed = _collect_observed_payloads(payloads)
     return _build_result(candidate, observed, artifact_count=len(payloads))

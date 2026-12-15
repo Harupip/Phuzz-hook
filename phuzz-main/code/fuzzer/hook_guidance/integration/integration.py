@@ -38,43 +38,6 @@ def apply_hook_energy_bonus(
     return max(1, int(math.ceil(final_energy)))
 
 
-def apply_candidate_hook_feedback(
-    candidate,
-    report: Optional[RequestEnergyReport],
-    *,
-    base_priority: float,
-    base_energy: Optional[int],
-    priority_weight: float,
-    energy_weight: float,
-    min_hook_scale: Optional[int] = None,
-) -> tuple[float, Optional[int]]:
-    if report is None:
-        candidate.hook_request_id = ""
-        candidate.hook_energy = 0.0
-        candidate.hook_energy_avg = 0.0
-    else:
-        candidate.hook_request_id = report.request_id
-        candidate.hook_energy = float(report.hook_energy)
-        candidate.hook_energy_avg = float(report.hook_energy_avg)
-
-    candidate.base_priority = base_priority
-    final_priority = apply_hook_priority_bonus(base_priority, candidate.hook_energy, priority_weight)
-    candidate.priority = final_priority
-
-    final_energy: Optional[int] = None
-    if base_energy is not None:
-        candidate.base_energy = max(1, int(base_energy))
-        final_energy = apply_hook_energy_bonus(
-            candidate.base_energy,
-            candidate.hook_energy,
-            energy_weight,
-            4 if min_hook_scale is None else min_hook_scale,
-        )
-        candidate.final_energy = final_energy
-
-    return final_priority, final_energy
-
-
 class HookEnergyTracker:
     def __init__(self, requests_dir: str, state: Optional[HookEnergyDemoState] = None) -> None:
         self.requests_dir = Path(requests_dir)

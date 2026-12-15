@@ -86,9 +86,6 @@ from seed_generation.config.config_exporter import (
     export_seed_configs,
 )
 from seed_generation.convergence.convergence import materialize_convergence_seeds
-from zend_discovery.engine import (
-    resolve_request_transport,
-)
 ArtifactLister = Callable[[], set[str]]
 ArtifactLoader = Callable[[str], Any]
 ConvergeRunner = Callable[..., dict[str, Any]]
@@ -766,11 +763,6 @@ class OnlineLinkedCoordinator:
 
     def read_new_runtime_evidence(self, *, deadline: float | None = None) -> list[dict[str, Any]]:
         return self._evidence_runner.read_new_runtime_evidence(deadline=deadline)
-
-    def _reject_runtime_batch(
-        self, version: Mapping[str, Any], reason: str, *, detail: str = "",
-    ) -> None:
-        self._evidence_runner.reject_runtime_batch(version, reason, detail=detail)
 
     def _consume_gate_evidence(self, version: Mapping[str, Any], *, deadline: float) -> None:
         self._evidence_runner.consume_gate_evidence(version, deadline=deadline)

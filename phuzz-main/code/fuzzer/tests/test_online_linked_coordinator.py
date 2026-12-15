@@ -1955,7 +1955,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [])
             def reject(version, *, deadline):
-                coordinator._reject_runtime_batch(version, "PARENT_CHECK_TIMEOUT")
+                coordinator._evidence_runner.reject_runtime_batch(version, "PARENT_CHECK_TIMEOUT")
             coordinator._consume_gate_evidence = reject
             self.assertEqual(coordinator.run(), 1)
             self.assertFalse(coordinator._active_container)

@@ -18,21 +18,16 @@ if str(FUZZER_DIR) not in sys.path:
     sys.path.insert(0, str(FUZZER_DIR))
 
 from zend_discovery.engine import (
-    BLOCKED_NEEDS_RECIPE,
-    BLOCKED_UNSAFE_AUTO_PROBE,
-    build_catalog,
     canonical_identity,
     canonical_identity_id,
     candidate_from_seed_item,
     correlate_pass1_artifact,
-    enrich_current_run,
     normalize_runtime_evidence,
     prepare_callback_registry,
     read_plugin_metadata,
     rest_runtime_block_reason,
     run_enrichment,
     runtime_parameter_is_accepted,
-    select_auto_probes,
 )
 from seed_generation.convergence.convergence import (
     advance_convergence_state,
@@ -49,19 +44,8 @@ from hook_energy.seed_generation.zend_runtime.bridge_cli import (
     _runtime_candidate_diagnostics,
 )
 from seed_generation.pipeline.pipeline import _rest_parameter_policy
-from seed_generation.source_assisted.source_materializer import materialize_plugin_source
-from seed_generation.parameters.parameter_seeds import build_parameter_seed
 from seed_generation.config.config_exporter import export_seed_configs
 from instrumentation.zend.rest.runtime import canonical_rest_parameter_name
-from seed_generation.source_assisted.input_extractor import InputSignatureExtractor
-
-
-class StaticExtractor:
-    def __init__(self, input_params: list[dict]) -> None:
-        self.input_params = input_params
-
-    def extract(self, callback: dict) -> dict:
-        return {"input_params": self.input_params}
 
 
 class ZendDiscoveryTests(unittest.TestCase):
@@ -2278,174 +2262,6 @@ class ZendDiscoveryTests(unittest.TestCase):
         candidate["auth_mode"] = "unauth-capable"
         self.assertEqual(canonical_identity(candidate)["auth_variant"], "unauthenticated")
 
-    def test_enrichment_ignores_runtime_fields_from_rejected_artifact(self) -> None:
-        candidate = self.pass1_candidate()
-        artifact = self.pass1_artifact(
-            candidate,
-            target_plugin="other-plugin",
-            request_params={"query_params": {"untrusted_runtime_field": "must-not-import"}},
-        )
-
-        seed = enrich_current_run(candidate, {"callback_id": "ajax-public"}, artifact, StaticExtractor([]))
-
-        self.assertFalse(seed["probe_replay_allowed"])
-        self.assertFalse(seed["final_fuzz_export_allowed"])
-        self.assertNotIn("untrusted_runtime_field", {row["name"] for row in seed["parameters"]})
-
-    def test_enrichment_requires_callback_identity_before_extraction(self) -> None:
-        candidate = self.pass1_candidate()
-
-        seed = enrich_current_run(
-            candidate,
-            {"callback_id": "wrong-callback"},
-            self.pass1_artifact(candidate),
-            StaticExtractor([{"name": "term", "source": "POST"}]),
-        )
-
-        self.assertFalse(seed["probe_replay_allowed"])
-        self.assertFalse(seed["final_fuzz_export_allowed"])
-        self.assertEqual(seed["parameters"], [])
-
-    def test_enrichment_blocks_body_params_without_explicit_transport_type(self) -> None:
-        candidate = self.pass1_candidate()
-        absent_type = self.pass1_artifact(
-            candidate,
-            request_params={"body_params": {"unknown_body": "value"}},
-        )
-        unsupported_type = self.pass1_artifact(
-            candidate,
-            request_content_type="text/plain",
-            request_params={"body_params": {"plain_body": "value"}},
-        )
-
-        absent_seed = enrich_current_run(candidate, {"callback_id": "ajax-public"}, absent_type, StaticExtractor([]))
-        unsupported_seed = enrich_current_run(candidate, {"callback_id": "ajax-public"}, unsupported_type, StaticExtractor([]))
-
-        for seed in (absent_seed, unsupported_seed):
-            self.assertFalse(seed["final_fuzz_export_allowed"])
-            self.assertEqual(seed["parameters"][0]["location"], "unknown")
-            self.assertTrue(seed["parameters"][0]["blocked"])
-            self.assertEqual(seed["parameters"][0]["blocked_reason"], "unresolved_location")
-
-    def test_enrichment_rejects_body_content_type_substring_matches(self) -> None:
-        candidate = self.pass1_candidate()
-        json_like = self.pass1_artifact(
-            candidate,
-            request_content_type="text/plain; profile=json",
-            request_params={"body_params": {"json_like": "value"}},
-        )
-        form_like = self.pass1_artifact(
-            candidate,
-            request_content_type="text/plain; note=multipart/form-data",
-            request_params={"body_params": {"form_like": "value"}},
-        )
-
-        for artifact in (json_like, form_like):
-            seed = enrich_current_run(candidate, {"callback_id": "ajax-public"}, artifact, StaticExtractor([]))
-            self.assertFalse(seed["final_fuzz_export_allowed"])
-            self.assertEqual(seed["parameters"][0]["location"], "unknown")
-            self.assertTrue(seed["parameters"][0]["blocked"])
-            self.assertEqual(seed["parameters"][0]["blocked_reason"], "unresolved_location")
-
-    def test_enrichment_resolves_direct_current_run_get_and_post_only(self) -> None:
-        get_candidate = self.pass1_candidate()
-        get_candidate["method"] = "GET"
-        get_artifact = self.pass1_artifact(get_candidate)
-        callback = {"callback_id": "ajax-public"}
-        extractor = StaticExtractor([{"name": "search", "source": "GET"}, {"name": "term", "source": "POST"}])
-
-        get_seed = enrich_current_run(get_candidate, callback, get_artifact, extractor)
-
-        self.assertTrue(get_seed["probe_replay_allowed"])
-        self.assertTrue(get_seed["final_fuzz_export_allowed"])
-        self.assertEqual(get_seed["parameters"][0]["location"], "query")
-        post = next(row for row in get_seed["parameters"] if row["name"] == "term")
-        self.assertEqual(post["location"], "unknown")
-        self.assertTrue(post["blocked"])
-        self.assertEqual(post["blocked_reason"], "unresolved_location")
-
-        post_candidate = self.pass1_candidate()
-        post_seed = enrich_current_run(
-            post_candidate,
-            callback,
-            self.pass1_artifact(post_candidate),
-            StaticExtractor([{"name": "term", "source": "POST"}]),
-        )
-        self.assertEqual(post_seed["parameters"][0]["location"], "form")
-        self.assertFalse(post_seed["parameters"][0]["blocked"])
-
-    def test_enrichment_uses_runtime_query_form_and_json_without_values(self) -> None:
-        candidate = self.pass1_candidate()
-        artifact = self.pass1_artifact(
-            candidate,
-            request_params={
-                "query_params": {"page": "this-value-must-not-persist"},
-                "form_params": {"term": "also-secret-submitted-value"},
-                "json_params": {"payload": {"nested": "private"}},
-            },
-        )
-
-        seed = enrich_current_run(candidate, {"callback_id": "ajax-public"}, artifact, StaticExtractor([]))
-
-        by_name = {row["name"]: row for row in seed["parameters"]}
-        self.assertEqual(by_name["page"]["location"], "query")
-        self.assertEqual(by_name["term"]["location"], "form")
-        self.assertEqual(by_name["payload"]["location"], "json")
-        self.assertEqual(by_name["payload"]["safe_observed_type"], "object")
-        self.assertTrue(by_name["term"]["redacted_value_metadata"]["redacted"])
-        encoded = json.dumps(seed, sort_keys=True)
-        self.assertNotIn("this-value-must-not-persist", encoded)
-        self.assertNotIn("also-secret-submitted-value", encoded)
-        self.assertNotIn("private", encoded)
-
-    def test_enrichment_blocks_schema_get_param_request_and_method_only_evidence(self) -> None:
-        candidate = self.pass1_candidate()
-        callback = {
-            "callback_id": "ajax-public",
-            "argument_definitions": {"schema_only": {"required": False}},
-        }
-        extractor = StaticExtractor(
-            [
-                {"name": "via_get_param", "source": "REST_GET_PARAM"},
-                {"name": "via_request", "source": "REQUEST"},
-                {"name": "method_only", "source": "METHOD"},
-            ]
-        )
-
-        seed = enrich_current_run(candidate, callback, self.pass1_artifact(candidate), extractor)
-
-        self.assertFalse(seed["final_fuzz_export_allowed"])
-        self.assertEqual({row["location"] for row in seed["parameters"]}, {"unknown"})
-        self.assertTrue(all(row["blocked"] for row in seed["parameters"]))
-        evidence_kinds = {
-            evidence["kind"]
-            for row in seed["parameters"]
-            for evidence in row["evidence"]
-        }
-        self.assertEqual(
-            evidence_kinds,
-            {"rest_schema_declared", "rest_get_param_name_only", "static_candidate", "zend_superglobal_read"},
-        )
-
-    def test_enrichment_blocks_sensitive_names_and_invalid_pass1_proof(self) -> None:
-        candidate = self.pass1_candidate()
-        artifact = self.pass1_artifact(candidate)
-        artifact["hook_coverage"] = {"executed_callbacks": {}}
-
-        seed = enrich_current_run(
-            candidate,
-            {"callback_id": "ajax-public"},
-            artifact,
-            StaticExtractor([{"name": "session_token", "source": "POST"}]),
-        )
-
-        self.assertFalse(seed["probe_replay_allowed"])
-        self.assertFalse(seed["final_fuzz_export_allowed"])
-        parameter = seed["parameters"][0]
-        self.assertTrue(parameter["blocked"])
-        self.assertEqual(parameter["blocked_reason"], "security_field")
-        self.assertEqual(seed["blocked_parameters"], [parameter])
-
     def make_plugin_zip(self, root: Path) -> Path:
         plugin = root / "demo-plugin.zip"
         with zipfile.ZipFile(plugin, "w") as archive:
@@ -2534,88 +2350,6 @@ class ZendDiscoveryTests(unittest.TestCase):
             self.assertEqual(metadata["version"], "")
             self.assertEqual(metadata["sha256"], hashlib.sha256(plugin.read_bytes()).hexdigest())
 
-    def test_materialize_plugin_source_rejects_zip_traversal(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            plugin = root / "demo-plugin.zip"
-            with zipfile.ZipFile(plugin, "w") as archive:
-                archive.writestr("demo-plugin/../../escape.php", "<?php")
-
-            with self.assertRaisesRegex(ValueError, "PLUGIN_ZIP_UNSAFE_MEMBER"):
-                materialize_plugin_source(plugin, "demo-plugin", root / "source")
-
-    def test_materialize_plugin_source_maps_container_callback_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
-            plugin = root / "demo-plugin.zip"
-            with zipfile.ZipFile(plugin, "w") as archive:
-                archive.writestr("demo-plugin/ajax.php", "<?php\n")
-
-            source_root = materialize_plugin_source(plugin, "demo-plugin", root / "source")
-
-            self.assertEqual(source_root / "ajax.php", root / "source" / "demo-plugin" / "ajax.php")
-            self.assertTrue((source_root / "ajax.php").is_file())
-
-    def test_ajax_seed_merges_literal_post_read_into_body_fuzz_parameter(self) -> None:
-        endpoint = {"callback_id": "ajax-public", "kind": "ajax", "method": "POST"}
-        callback = {
-            "callback_id": "ajax-public",
-            "source_file": "unused.php",
-        }
-        artifact = {"request_params": {}}
-        extractor = StaticExtractor([{"name": "term", "source": "POST", "location": "body"}])
-
-        seed = build_parameter_seed(endpoint, callback, artifact, extractor)
-
-        self.assertEqual(
-            seed["parameters"],
-            [{"name": "term", "location": "body", "fuzzable": True, "evidence": ["static:POST"]}],
-        )
-
-    def test_rest_get_seed_uses_declared_route_method_and_query_location(self) -> None:
-        endpoint = {"callback_id": "rest-get", "kind": "rest", "methods": ["GET", "POST"]}
-        callback = {
-            "callback_id": "rest-get",
-            "argument_definitions": {"page": {"required": False}},
-        }
-        artifact = {"request_params": {"query_params": {"page": "redacted"}}}
-
-        seed = build_parameter_seed(endpoint, callback, artifact, StaticExtractor([]))
-
-        self.assertEqual(seed["method"], "GET")
-        self.assertEqual(seed["parameters"][0]["name"], "page")
-        self.assertEqual(seed["parameters"][0]["location"], "query")
-
-    def test_nonce_cookie_and_secret_names_are_blocked_not_fuzzed(self) -> None:
-        endpoint = {"callback_id": "ajax-public", "kind": "ajax", "method": "POST"}
-        callback = {"callback_id": "ajax-public"}
-        extractor = StaticExtractor(
-            [
-                {"name": "nonce", "source": "POST", "location": "body", "role": "security_nonce"},
-                {"name": "session_token", "source": "COOKIE", "location": "cookie"},
-            ]
-        )
-
-        seed = build_parameter_seed(endpoint, callback, {"request_params": {}}, extractor)
-
-        self.assertEqual(seed["parameters"], [])
-        self.assertEqual({row["name"] for row in seed["blocked_parameters"]}, {"nonce", "session_token"})
-
-    def test_rest_array_access_static_seed_retains_name_but_blocks_without_transport(self) -> None:
-        endpoint = {"callback_id": "rest-items", "kind": "rest", "methods": ["POST"]}
-        callback = {"callback_id": "rest-items"}
-        extractor = StaticExtractor(
-            [{"name": "id", "source": "REST_ARRAY_ACCESS", "location": "unknown"}]
-        )
-
-        seed = build_parameter_seed(endpoint, callback, {"request_params": {}}, extractor)
-
-        self.assertEqual(seed["parameters"], [])
-        self.assertEqual(
-            seed["blocked_parameters"],
-            [{"name": "id", "reason": "unresolved_location", "evidence": ["rest_array_access_name_only"]}],
-        )
-
     def test_rest_parameter_policy_retains_array_access_name_only_but_blocks_export(self) -> None:
         policy = _rest_parameter_policy(
             {"id": {"type": "integer", "required": False}},
@@ -2658,24 +2392,6 @@ class ZendDiscoveryTests(unittest.TestCase):
                 },
             ],
         )
-
-    def test_catalog_keeps_only_selected_plugin_and_normalizes_ajax_rest(self) -> None:
-        catalog = build_catalog(self.registry(), "demo-plugin")
-
-        self.assertEqual([item["callback_id"] for item in catalog], ["ajax-public", "rest-get", "ajax-write"])
-        self.assertEqual(catalog[0]["kind"], "ajax")
-        self.assertEqual(catalog[0]["action"], "demo_fetch_items")
-        self.assertEqual(catalog[1]["route"], "/wp-json/demo/v1/items")
-        self.assertEqual(catalog[1]["methods"], ["GET", "POST"])
-        self.assertEqual(catalog[2]["ownership"], "target")
-
-    def test_auto_probe_selects_safe_read_operations_and_blocks_others(self) -> None:
-        catalog = build_catalog(self.registry(), "demo-plugin")
-        selected = select_auto_probes(catalog)
-
-        self.assertEqual([(item["callback_id"], item["method"]) for item in selected], [("ajax-public", "POST"), ("rest-get", "GET")])
-        blocked = next(item for item in catalog if item["callback_id"] == "ajax-write")
-        self.assertEqual(blocked["status"], BLOCKED_UNSAFE_AUTO_PROBE)
 
     def raw_seed_item(self, *, callback_id: str = "ajax-public", action: str = "demo_fetch_items") -> dict:
         return {

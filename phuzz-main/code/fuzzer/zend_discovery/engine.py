@@ -4,21 +4,12 @@ import hashlib
 import json
 import re
 import zipfile
-from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
 
-from seed_generation.parameters.parameter_seeds import build_enriched_parameters
 from instrumentation.zend.rest.runtime import normalize_rest_parameter_events
 
 
-PASS = "PASS"
-BLOCKED = "BLOCKED"
-FAILED = "FAILED"
-SKIPPED = "SKIPPED"
-BLOCKED_UNSAFE_AUTO_PROBE = "BLOCKED_UNSAFE_AUTO_PROBE"
-BLOCKED_NEEDS_RECIPE = "BLOCKED_NEEDS_RECIPE"
-READ_ACTION = re.compile(r"(?:get|list|fetch|search|load|view)", re.IGNORECASE)
 PERSISTENCE_FORBIDDEN_KEY = re.compile(r"(?:authorization|cookie|password|secret|token|pass2)", re.IGNORECASE)
 _DIRECT_RUNTIME_SOURCES = {"GET", "POST", "REQUEST", "COOKIE"}
 _VALUE_OR_GUARD_OPERATIONS = {"empty", "isset", "read"}
@@ -599,59 +590,6 @@ def _callback_map(registry: Mapping[str, Any]) -> dict[str, str]:
     return mapped
 
 
-def enrich_current_run(
-    candidate: Mapping[str, Any],
-    callback: Mapping[str, Any],
-    artifact: Mapping[str, Any],
-    extractor: Any,
-) -> dict[str, Any]:
-    identity = canonical_identity(candidate)
-    legacy_run_id = str(candidate.get("legacy_run_id") or "")
-    pass1_request_id = str(candidate.get("pass1_request_id") or "")
-    proof = (
-        correlate_pass1_artifact(
-            candidate,
-            artifact,
-            legacy_run_id=legacy_run_id,
-            pass1_request_id=pass1_request_id,
-            plugin_slug=identity["plugin_slug"],
-        )
-        if legacy_run_id and pass1_request_id
-        else None
-    )
-    if str(callback.get("callback_id") or "") != identity["callback_identity"]:
-        return {
-            **identity,
-            "canonical_identity_id": canonical_identity_id(candidate),
-            "legacy_run_id": legacy_run_id,
-            "pass1_request_id": pass1_request_id,
-            "parameters": [],
-            "blocked_parameters": [],
-            "probe_replay_allowed": False,
-            "final_fuzz_export_allowed": False,
-            "source_resolution_status": "unresolved",
-        }
-    parameters, blocked = build_enriched_parameters(
-        candidate,
-        callback,
-        proof or {},
-        extractor,
-        valid_pass1_proof=proof is not None,
-    )
-    result = {
-        **identity,
-        "canonical_identity_id": canonical_identity_id(candidate),
-        "legacy_run_id": legacy_run_id,
-        "pass1_request_id": pass1_request_id,
-        "parameters": parameters,
-        "blocked_parameters": blocked,
-        "probe_replay_allowed": proof is not None,
-        "final_fuzz_export_allowed": any(item["fuzzable"] for item in parameters),
-        "source_resolution_status": "resolved" if any(item["fuzzable"] for item in parameters) else "unresolved",
-    }
-    return result
-
-
 def _candidate_method(candidate: Mapping[str, Any]) -> str:
     method = candidate.get("resolved_method") or candidate.get("method")
     if not method:
@@ -711,46 +649,6 @@ def _ajax_action(hook_name: str) -> str | None:
         if hook_name.startswith(prefix):
             return hook_name[len(prefix) :]
     return None
-
-
-def build_catalog(registry: dict[str, Any], plugin_slug: str) -> list[dict[str, Any]]:
-    catalog: list[dict[str, Any]] = []
-    for callback_id, raw in _registered(registry).items():
-        if not _target_owned(raw, plugin_slug):
-            continue
-        item = {"callback_id": raw.get("callback_id", callback_id), "callback": raw.get("callback_repr"), "source_file": raw.get("source_file"), "ownership": "target", "parameters": raw.get("input_params", [])}
-        hook_name = str(raw.get("hook_name") or "")
-        action = _ajax_action(hook_name)
-        if raw.get("entrypoint_type") == "rest_route":
-            namespace = str(raw.get("namespace") or "").strip("/")
-            route = str(raw.get("route") or "").strip("/")
-            item.update({"kind": "rest", "route": f"/wp-json/{namespace}/{route}".rstrip("/"), "methods": [str(method).upper() for method in raw.get("methods", [])], "hook_name": hook_name, "status": SKIPPED})
-        elif action:
-            item.update({"kind": "ajax", "action": action, "route": "/wp-admin/admin-ajax.php", "method": "POST", "hook_name": hook_name, "status": SKIPPED})
-        else:
-            continue
-        catalog.append(item)
-    return catalog
-
-
-def select_auto_probes(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    selected: list[dict[str, Any]] = []
-    for item in catalog:
-        if item["kind"] == "rest":
-            safe_methods = [method for method in item["methods"] if method in {"GET", "HEAD"}]
-            if safe_methods:
-                probe = dict(item)
-                probe["method"] = safe_methods[0]
-                probe["status"] = SKIPPED
-                selected.append(probe)
-            else:
-                item["status"] = BLOCKED_UNSAFE_AUTO_PROBE
-        elif item["hook_name"].startswith("wp_ajax_nopriv_") and READ_ACTION.search(item["action"]):
-            item["status"] = SKIPPED
-            selected.append(item)
-        else:
-            item["status"] = BLOCKED_UNSAFE_AUTO_PROBE
-    return selected
 
 
 def _callback_executed(artifact: dict[str, Any], callback_id: str) -> bool:
