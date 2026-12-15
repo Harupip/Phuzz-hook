@@ -822,6 +822,14 @@ try {
     Write-Host "Plugin ZIP: $requiredPlugin"
     Assert-PathExists -Path $requiredWpCli -Hint "The WordPress bootstrap artifact is missing from this checkout."
 
+    . (Join-Path $scriptDir "invoke-online-linked.ps1")
+    $comparePrompt = [bool]$runtimeSettings["OnlineComparePrompt"] -and -not $NoComparePrompt
+    $phuzzOldConfigsDir = ""
+    if ($comparePrompt) {
+        $phuzzOldConfigsDir = Join-Path $scriptRoot ("fuzzer\output\phuzz-old-configs\{0}" -f $legacyRunId)
+        New-PhuzzOldConfigs -ScriptRoot $scriptRoot -PluginZip $requiredPlugin -OutputDir $phuzzOldConfigsDir
+    }
+
     Write-Host "Starting db and web containers"
     Invoke-Compose -ComposeArgs $composeArgs -AdditionalArgs @("up", "-d", "db", "web", "--build")
 
@@ -865,7 +873,6 @@ try {
         -SeedOutputDir $onlineSeedOutputDir `
         -LegacyRunId $legacyRunId `
         -ComposeArgs $composeArgs
-    . (Join-Path $scriptDir "invoke-online-linked.ps1")
     Invoke-OnlineLinked `
         -ScriptRoot $scriptRoot `
         -PluginSlug $PluginSlug `
@@ -882,8 +889,9 @@ try {
         -OnlineParallelNodes $OnlineParallelNodes `
         -OnlineParallelSeconds $OnlineParallelSeconds `
         -OnlineKeepRuntimeArtifacts $OnlineKeepRuntimeArtifacts `
-        -OnlineComparePrompt ([bool]$runtimeSettings["OnlineComparePrompt"] -and -not $NoComparePrompt) `
+        -OnlineComparePrompt $comparePrompt `
         -OnlineCompareReferencesDir $runtimeSettings["OnlineCompareReferencesDir"] `
+        -PhuzzOldConfigsDir $phuzzOldConfigsDir `
         -OverridePath $overridePath `
         -ComposeArgs $composeArgs
 } finally {

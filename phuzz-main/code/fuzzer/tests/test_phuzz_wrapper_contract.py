@@ -95,6 +95,98 @@ class PhuzzWrapperContractTests(unittest.TestCase):
                         self.assertEqual(call[4], "--references-root")
                         self.assertEqual(Path(call[5]).resolve(), expected)
 
+    def test_generated_phuzz_old_configs_reach_the_prompt(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = root / "fuzzer" / "online_linked" / "__main__.py"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.touch()
+            for name in ("seeds.json", "registry.json"):
+                (root / name).write_text("{}")
+            (root / "phuzz.env").write_text("ONLINE_COMPARE_PROMPT=1\n")
+            probe = root / "probe.ps1"
+            generated = root / "phuzz old"
+            probe.write_text(PROBE.replace(
+                "-OnlineComparePrompt (", f"-PhuzzOldConfigsDir '{generated}' -OnlineComparePrompt ("), encoding="utf-8")
+            result = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe), str(CODE_DIR), str(root), "0", "0"],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call = json.loads(result.stdout.strip().splitlines()[-1])["calls"][1]
+            self.assertEqual(call[call.index("--generated-configs") + 1], str(generated))
+
+    def test_phuzz_old_generation_failure_does_not_stop_the_run(self):
+        """The diff is an extra: a plugin PHUZZ's script cannot read must still be fuzzed."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broken = root / "broken.zip"
+            broken.write_text("not a zip")
+            probe = root / "probe.ps1"
+            probe.write_text(r'''
+param($CodeDir, $Zip, $Output, $Case)
+$ErrorActionPreference = "Stop"
+# A PowerShell 7 profile can turn a non-zero native exit code into an exception.
+if ($Case -eq "native errors throw") { $PSNativeCommandUseErrorActionPreference = $true }
+if ($Case -eq "no python") { $env:PATH = "" }
+. (Join-Path $CodeDir "scripts/wordpress/invoke-online-linked.ps1")
+New-PhuzzOldConfigs -ScriptRoot $CodeDir -PluginZip $Zip -OutputDir $Output
+Write-Host "run continues, exit $LASTEXITCODE"
+''', encoding="utf-8")
+            for shell, case in ((shell, case) for shell in ("powershell", "pwsh")
+                                for case in ("default", "native errors throw", "no python")):
+                with self.subTest(shell=shell, case=case):
+                    result = subprocess.run(
+                        [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe),
+                         str(CODE_DIR), str(broken), str(root / "out"), case],
+                        cwd=root, capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("Continuing without PHUZZ old configs", result.stdout)
+                    self.assertIn("run continues, exit 0", result.stdout)
+                    self.assertFalse((root / "out").exists())
+
+    def test_comparison_failure_never_fails_a_finished_run(self):
+        """Uses a real python process: PowerShell 7 can throw on its exit code, which a function stub never shows."""
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = root / "fuzzer" / "online_linked" / "__main__.py"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.touch()
+            for name in ("seeds.json", "registry.json"):
+                (root / name).write_text("{}")
+            (root / "phuzz.env").write_text("ONLINE_COMPARE_PROMPT=1\n")
+            (root / "bin").mkdir()
+            (root / "bin" / "python.cmd").write_text(
+                '@echo off\necho %* | findstr /C:"--prompt-batch" >nul && exit /b %COMPARE_EXIT%\nexit /b %RUN_EXIT%\n')
+            stub = PROBE[PROBE.index("function python {"):PROBE.index("$failed = $false")]
+            probe = root / "probe.ps1"
+            probe.write_text(PROBE.replace(stub, '''
+$PSNativeCommandUseErrorActionPreference = $true
+$env:PATH = (Join-Path $Root "bin") + [IO.Path]::PathSeparator + $env:PATH
+$env:RUN_EXIT = $DiscoveryExit
+$env:COMPARE_EXIT = $ComparisonExit
+'''), encoding="utf-8")
+            for shell in ("powershell", "pwsh"):
+                for discovery_exit, comparison_exit in ((0, 2), (0, 0), (7, 0)):
+                    with self.subTest(shell=shell, discovery_exit=discovery_exit, comparison_exit=comparison_exit):
+                        result = subprocess.run(
+                            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe),
+                             str(CODE_DIR), str(root), str(discovery_exit), str(comparison_exit)],
+                            capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        state = json.loads(result.stdout.strip().splitlines()[-1])
+                        # A failed discovery must still fail the run; only the comparison is optional.
+                        self.assertEqual(state["failed"], discovery_exit != 0)
+                        self.assertEqual(state["exit_code"], discovery_exit)
+                        self.assertEqual("Online-linked discovery status is unchanged" in result.stdout,
+                                         comparison_exit != 0)
+
     def test_runtime_reset_sends_unix_line_endings_from_windows_checkout(self):
         source = (CODE_DIR / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1").read_text(encoding="utf-8-sig")
         function = source.split("function Reset-ZendRuntimeArtifacts", 1)[1].split("function New-PluginOverrideFile", 1)[0]

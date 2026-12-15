@@ -161,6 +161,60 @@ class ParamDiffPromptTests(unittest.TestCase):
                                 "--references-root", str(self.refs)])
         self.assertEqual(raised.exception.code, 2)
 
+    def _generated(self) -> Path:
+        """Configs PHUZZ's script made from this run's ZIP; `zip_only` tells them apart from the experiment's."""
+        generated = self.root / "phuzz-old-configs" / self.run_dir.name
+        source = self.refs / "1000-alpha.1.0.zip" / "a" / "fuzzer-config.do-a.json"
+        write_json(generated / source.name, json.loads(source.read_text(encoding="utf-8").replace("old_only", "zip_only")))
+        return generated
+
+    def test_generated_configs_are_offered_first_and_enter_compares(self) -> None:
+        generated = self._generated()
+        self.assertEqual(self._prompt([""], ["--generated-configs", str(generated)]), 0)
+
+        markdown = (self.run_dir / "config-param-diff.md").read_text(encoding="utf-8")
+        self.assertIn("| `body_params:zip_only` (fuzz) | — |", markdown)
+        self.assertNotIn("old_only", markdown)
+        self.assertEqual((self.run_dir / "batch-state.json").read_bytes(), self.state_before)
+
+    def test_declining_generated_configs_still_reaches_the_experiment_comparison(self) -> None:
+        self.assertEqual(self._prompt(["n", "y", "2"], ["--generated-configs", str(self._generated())]), 0)
+        self.assertIn("old_only", (self.run_dir / "config-param-diff.md").read_text(encoding="utf-8"))
+
+    def test_unclear_answer_does_not_write_a_report(self) -> None:
+        self.assertEqual(self._prompt(["what", ""], ["--generated-configs", str(self._generated())]), 0)
+        self._assert_nothing_written()
+
+    def test_no_generated_configs_falls_back_to_the_old_question(self) -> None:
+        # Missing folder = PHUZZ's script failed, empty folder = it found nothing. Neither may end the prompt.
+        empty = self.root / "empty"
+        empty.mkdir()
+        for folder in (self.root / "missing", empty):
+            with self.subTest(folder=folder.name):
+                self.assertEqual(self._prompt(["y", "2"], ["--generated-configs", str(folder)]), 0)
+                report = self.run_dir / "config-param-diff.md"
+                self.assertIn("old_only", report.read_text(encoding="utf-8"))
+                report.unlink()
+
+    def test_partial_run_is_compared_with_generated_configs_but_a_running_one_is_not(self) -> None:
+        # Real runs often end PARTIAL (one candidate ran out of budget) with usable final configs. Offering the
+        # comparison and then refusing it would be a dead end; a run still writing its configs stays refused.
+        generated = self._generated()
+        state = json.loads(self.state_before)
+        for status, code in (("running", 2), ("PARTIAL", 0)):
+            with self.subTest(status=status):
+                write_json(self.run_dir / "batch-state.json", {**state, "campaign_status": status})
+                self.assertEqual(self._prompt([""], ["--generated-configs", str(generated)]), code)
+                self.assertEqual((self.run_dir / "config-param-diff.md").exists(), code == 0)
+
+    def test_generated_configs_needs_prompt_batch(self) -> None:
+        from config_comparison import online_linked
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            online_linked.main(["--compare-final-config", "a.json", "--compare-with", "b.json",
+                                "--generated-configs", str(self.refs)])
+        self.assertEqual(raised.exception.code, 2)
+
     def test_unfinished_run_is_not_scored(self) -> None:
         state = json.loads(self.state_before)
         write_json(self.run_dir / "batch-state.json", {**state, "campaign_status": "running"})

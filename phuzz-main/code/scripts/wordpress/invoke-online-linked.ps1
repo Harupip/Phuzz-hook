@@ -1,3 +1,27 @@
+# PHUZZ old configs of the ZIP being run, for the comparison prompt at the end. A failure never stops the run.
+function New-PhuzzOldConfigs {
+    param(
+        [Parameter(Mandatory)][string]$ScriptRoot,
+        [Parameter(Mandatory)][string]$PluginZip,
+        [Parameter(Mandatory)][string]$OutputDir
+    )
+
+    Write-Host "Generating PHUZZ old configs from $PluginZip"
+    Push-Location $ScriptRoot
+    try {
+        python -m fuzzer.config_comparison.phuzz_generate --zip $PluginZip --output $OutputDir
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Continuing without PHUZZ old configs for this ZIP."
+        }
+    } catch {
+        # No python, or PowerShell 7 with $PSNativeCommandUseErrorActionPreference turning exit code 1 into an exception.
+        Write-Host "Continuing without PHUZZ old configs for this ZIP: $($_.Exception.Message)"
+    } finally {
+        Pop-Location
+        $global:LASTEXITCODE = 0
+    }
+}
+
 function Invoke-OnlineLinked {
     param(
         [Parameter(Mandatory)][string]$ScriptRoot,
@@ -17,6 +41,7 @@ function Invoke-OnlineLinked {
         [int]$OnlineKeepRuntimeArtifacts = 0,
         [bool]$OnlineComparePrompt = $false,
         [string]$OnlineCompareReferencesDir = "",
+        [string]$PhuzzOldConfigsDir = "",
         [Parameter(Mandatory)][string]$OverridePath,
         [Parameter(Mandatory)][string[]]$ComposeArgs
     )
@@ -95,10 +120,16 @@ function Invoke-OnlineLinked {
             if (-not [string]::IsNullOrWhiteSpace($OnlineCompareReferencesDir)) {
                 $compareArgs += @("--references-root", $OnlineCompareReferencesDir)
             }
+            if ($PhuzzOldConfigsDir) {
+                $compareArgs += @("--generated-configs", $PhuzzOldConfigsDir)
+            }
             python @compareArgs
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "Config comparison returned exit code $LASTEXITCODE. Online-linked discovery status is unchanged."
             }
+        } catch {
+            # PowerShell 7 with $PSNativeCommandUseErrorActionPreference turns that exit code into an exception.
+            Write-Host "Config comparison failed: $($_.Exception.Message) Online-linked discovery status is unchanged."
         } finally {
             Pop-Location
             $global:LASTEXITCODE = $onlineLinkedExitCode

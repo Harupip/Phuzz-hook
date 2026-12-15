@@ -91,8 +91,33 @@ archived under `final-configs/superseded/`. See [export contract](../online_link
 
 `phuzz.env` controls the optional prompt at the end of a successful online-linked
 run: `ONLINE_COMPARE_PROMPT=1` enables it, `0` disables it (missing key defaults
-to disabled). The checked-in env enables it. In an interactive terminal with
-exported final configs, answer `y`, then pick a mode:
+to disabled). The checked-in env enables it.
+
+With the prompt enabled, a single-plugin run first generates PHUZZ old configs from
+its own ZIP (before Docker starts) into
+`fuzzer/output/phuzz-old-configs/<run-id>/`. `phuzz_generate.py` runs PHUZZ's
+`01-analyze-plugin.py`, kept in `vendor/` with one change: characters Windows
+forbids in file names become `_`, and names that then collide get a number. In an interactive terminal with exported final
+configs, the run then ends with:
+
+```text
+PHUZZ old configs generated from this zip: 5 configs (...)
+Compare this run with them now? [Y/n]:
+```
+
+Enter or `y` writes the same param diff as mode 2 below, against those configs. It
+also accepts a `PARTIAL` run, where an unfinished hook shows as only PHUZZ old;
+mode 1 and mode 2 still need a completed run.
+`n`, a failed generation or 0 configs goes on to the older question. A failed
+generation never stops the run. The script only finds `wp_ajax_*` hooks with
+parameters, so REST and admin-post hooks always show as only HookPhuzz. To
+generate by hand, from `phuzz-main/code`:
+
+```text
+python -m fuzzer.config_comparison.phuzz_generate --zip PLUGIN.zip --output NEW_DIR
+```
+
+For the older question, answer `y`, then pick a mode:
 
 - `1`: select a numbered final config from that run, then enter the experiment
   reference JSON path. Relative paths are resolved from `phuzz-main/code`;
