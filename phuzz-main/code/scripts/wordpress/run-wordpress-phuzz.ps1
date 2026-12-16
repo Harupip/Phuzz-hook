@@ -2,6 +2,11 @@
 param(
     [ValidatePattern('^[a-zA-Z0-9_.-]+$')]
     [string]$PluginSlug = "show-all-comments-in-one-page",
+    [ValidatePattern('^[a-zA-Z0-9_.() -]*$')]
+    [string]$Theme = "",
+    [ValidatePattern('^[a-zA-Z0-9_., -]*$')]
+    [string]$DependsOn = "",
+    [switch]$NoDependencyPrompt,
     [switch]$ForcePlugins,
     [switch]$NoFollowLogs,
     [switch]$NoComparePrompt,
@@ -41,6 +46,8 @@ if (-not (Test-Path -LiteralPath $settingsReaderPath -PathType Leaf)) {
     throw "Missing PHUZZ settings reader: $settingsReaderPath"
 }
 . $settingsReaderPath
+. (Join-Path $scriptDir "wordpress-theme.ps1")
+. (Join-Path $scriptDir "wordpress-required-plugins.ps1")
 $runtimeSettings = Resolve-PhuzzRuntimeSettings -Path (Join-Path $scriptRoot "phuzz.env") -BoundParameters $PSBoundParameters
 $pluginZipDir = $runtimeSettings["PluginZipDirectory"]
 $OnlineTimeoutSeconds = $runtimeSettings["OnlineTimeoutSeconds"]
@@ -100,7 +107,9 @@ function New-PluginOverrideFile {
         [string]$BootstrapConfigSlug,
         [string]$LegacyRunId = "",
         [switch]$UseZendDiscovery,
-        [int]$StopOnVulnCount = 0
+        [int]$StopOnVulnCount = 0,
+        $Theme = $null,
+        [object[]]$RequiredPlugins = @()
     )
 
     $path = Join-Path $env:TEMP ("phuzz-{0}.override.yml" -f $PluginSlug)
@@ -111,6 +120,15 @@ function New-PluginOverrideFile {
         "      FUZZER_COVERAGE_PATH: /var/www/html/wp-content/plugins/$PluginSlug/"
         "      WP_TARGET_PLUGIN: $PluginSlug"
     )
+    if ($Theme) {
+        $content += "      WP_THEME: $($Theme.Slug)"
+        if ($Theme.Zip) {
+            $content += "      WP_THEME_ZIP: $(ConvertTo-Json -InputObject $Theme.Zip -Compress)"
+        }
+    }
+    if ($RequiredPlugins.Count -gt 0) {
+        $content += "      WP_REQUIRED_PLUGIN_ZIPS: $(ConvertTo-Json -InputObject (@($RequiredPlugins.Path) -join '|') -Compress)"
+    }
     if ($UseZendDiscovery -and $PluginSlug -eq "learnpress") {
         $content += "      HOOKPHUZZ_STRICT_NONCE_PROOF: 1"
     }
@@ -163,6 +181,79 @@ function Assert-PathExists {
 
     if (-not (Test-Path $Path)) {
         throw "Missing required file: $Path`n$Hint"
+    }
+}
+
+function Start-WordPressWithTheme {
+    # Starts db and web, then checks the plugin. A missing theme gets one restart with that theme.
+    param(
+        [string]$ScriptRoot,
+        [string]$PluginSlug,
+        [string]$Theme,
+        [switch]$NoPrompt,
+        [string[]]$ComposeArgs,
+        [hashtable]$OverrideParameters,
+        [int]$TimeoutSeconds
+    )
+
+    $selected = if ($Theme) {
+        Resolve-PhuzzTheme -ScriptRoot $ScriptRoot -Slug $Theme -Reason "-Theme $Theme" -NoPrompt:$NoPrompt
+    } else {
+        Get-PhuzzPluginTheme -ScriptRoot $ScriptRoot -PluginSlug $PluginSlug
+    }
+
+    foreach ($attempt in 1, 2) {
+        $null = New-PluginOverrideFile @OverrideParameters -Theme $selected
+        Write-Host "Starting db and web containers (theme: $(if ($selected) { $selected.Slug } else { 'WordPress default' }))"
+        Invoke-Compose -ComposeArgs $ComposeArgs -AdditionalArgs @("up", "-d", "db")
+        # init.sh sets the theme and plugins only when the container starts, and Docker may keep an unchanged one running.
+        Invoke-Compose -ComposeArgs $ComposeArgs -AdditionalArgs @("up", "-d", "web", "--build", "--force-recreate")
+
+        Write-Host "Waiting for WordPress to answer with HTTP 200"
+        $webError = $null
+        try {
+            Wait-ForWebReady -Url $webUrl -TimeoutSeconds $TimeoutSeconds
+        } catch {
+            $webError = $_.Exception.Message
+        }
+
+        try {
+            $state = Get-PhuzzPluginStartState -ComposeArgs $ComposeArgs -PluginSlug $PluginSlug -RequiredPlugins @($OverrideParameters["RequiredPlugins"] | ForEach-Object { $_.Slug })
+        } catch {
+            if ($webError) { throw $webError }
+            throw
+        }
+        if ($selected -and $state.Theme -and $state.Theme -ne $selected.Slug) {
+            throw (New-PhuzzThemeError -Slug $selected.Slug -Message "Theme '$($selected.Slug)' could not be activated; WordPress still uses '$($state.Theme)'. See: docker compose logs web")
+        }
+        if (-not $webError -and $state.InactiveRequired) {
+            throw "Required plugin '$($state.InactiveRequired -join "', '")' could not be activated; $PluginSlug would miss hooks. See: docker compose logs web"
+        }
+        if (-not $webError -and $state.Active) {
+            $mentioned = Find-PhuzzMentionedTheme -Text $state.Mentions
+            if ($mentioned -and (-not $selected -or $selected.Slug -ne $mentioned)) {
+                Write-Host "Warning: $PluginSlug refers to theme '$mentioned'. If hooks are missing from the results, run again with -Theme $mentioned" -ForegroundColor Yellow
+            }
+            if ($selected) {
+                Save-PhuzzPluginTheme -ScriptRoot $ScriptRoot -PluginSlug $PluginSlug -Theme $selected
+            }
+            return
+        }
+
+        $required = Find-PhuzzRequiredTheme -Text $state.Message
+        if (-not $required.Needed) {
+            if ($webError) { throw $webError }
+            Write-Host "Warning: plugin $PluginSlug is not active. If it needs another plugin, run again with -DependsOn <slug>. Original message: $($state.Message)" -ForegroundColor Yellow
+            return
+        }
+
+        Write-Host "Plugin $PluginSlug cannot run without theme: $(if ($required.Slug) { $required.Slug } else { 'name not recognised' })" -ForegroundColor Yellow
+        Write-Host "Original message: $($state.Message)"
+        if ($attempt -eq 2) {
+            throw (New-PhuzzThemeError -Slug $required.Slug -Message "Plugin $PluginSlug still does not run with theme '$($selected.Slug)'. Original message: $($state.Message)")
+        }
+        $selected = Resolve-PhuzzTheme -ScriptRoot $ScriptRoot -Slug $required.Slug -Reason $state.Message -NoPrompt:$NoPrompt
+        Write-Host "Running again with theme $($selected.Slug)"
     }
 }
 
@@ -793,7 +884,14 @@ if ($UseZendDiscovery) {
 }
 try {
     Write-Host "Using WordPress plugin: $PluginSlug"
-    $overridePath = New-PluginOverrideFile -PluginSlug $PluginSlug -BootstrapConfigSlug $BootstrapConfigSlug -LegacyRunId $legacyRunId -UseZendDiscovery:$UseZendDiscovery -StopOnVulnCount $StopOnVulnCount
+    $overrideParameters = @{
+        PluginSlug = $PluginSlug
+        BootstrapConfigSlug = $BootstrapConfigSlug
+        LegacyRunId = $legacyRunId
+        UseZendDiscovery = $UseZendDiscovery
+        StopOnVulnCount = $StopOnVulnCount
+    }
+    $overridePath = New-PluginOverrideFile @overrideParameters
     $composeArgs = Get-ComposeArgs -OverridePath $overridePath
 
     Write-Host "Checking Docker availability"
@@ -822,6 +920,13 @@ try {
     Write-Host "Plugin ZIP: $requiredPlugin"
     Assert-PathExists -Path $requiredWpCli -Hint "The WordPress bootstrap artifact is missing from this checkout."
 
+    $overrideParameters["RequiredPlugins"] = @(Resolve-PhuzzRequiredPlugins `
+        -ScriptRoot $scriptRoot `
+        -PluginZipDirectory $pluginZipDir `
+        -PluginZip $requiredPlugin `
+        -DependsOn $DependsOn `
+        -NoPrompt:$NoDependencyPrompt)
+
     . (Join-Path $scriptDir "invoke-online-linked.ps1")
     $comparePrompt = [bool]$runtimeSettings["OnlineComparePrompt"] -and -not $NoComparePrompt
     $phuzzOldConfigsDir = ""
@@ -830,11 +935,14 @@ try {
         New-PhuzzOldConfigs -ScriptRoot $scriptRoot -PluginZip $requiredPlugin -OutputDir $phuzzOldConfigsDir
     }
 
-    Write-Host "Starting db and web containers"
-    Invoke-Compose -ComposeArgs $composeArgs -AdditionalArgs @("up", "-d", "db", "web", "--build")
-
-    Write-Host "Waiting for WordPress to answer with HTTP 200"
-    Wait-ForWebReady -Url $webUrl -TimeoutSeconds $WebTimeoutSeconds
+    Start-WordPressWithTheme `
+        -ScriptRoot $scriptRoot `
+        -PluginSlug $PluginSlug `
+        -Theme $Theme `
+        -NoPrompt:$NoDependencyPrompt `
+        -ComposeArgs $composeArgs `
+        -OverrideParameters $overrideParameters `
+        -TimeoutSeconds $WebTimeoutSeconds
 
     if ($UseZendDiscovery) {
         Reset-ZendRuntimeArtifacts -ComposeArgs $composeArgs

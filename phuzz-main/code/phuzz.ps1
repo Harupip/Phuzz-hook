@@ -4,6 +4,10 @@ param(
     [string]$Mode = "online-linked",
     [ValidatePattern('^[a-zA-Z0-9_.-]+$')]
     [string]$PluginSlug,
+    [ValidatePattern('^[a-zA-Z0-9_.() -]*$')]
+    [string]$Theme,
+    [ValidatePattern('^[a-zA-Z0-9_., -]*$')]
+    [string[]]$DependsOn,
     [switch]$AllPlugins,
     [switch]$ForcePlugins,
     [switch]$NoFollowLogs,
@@ -57,6 +61,8 @@ Online-linked is the only workflow. Zend runtime discovery is always enabled.
 Options:
   -PluginSlug <slug>               Local plugin ZIP slug; no matching manual config required.
   -AllPlugins                      Run each ZIP in PLUGIN_ZIP_DIR sequentially; continue after errors.
+  -Theme <slug or ZIP name>        Theme from web/applications/wordpress/_themes or bundled with WordPress; remembered per plugin.
+  -DependsOn <slug[,slug]>         Plugins to install first, e.g. elementor or elementor.3.12.2; none skips the automatic check.
   -ForcePlugins                    Re-download the default plugin ZIP.
   -WebTimeoutSeconds <seconds>     WordPress readiness wait. Default: 240.
   -SeedWaitSeconds <seconds>       Live coverage snapshot wait. Default: 45.
@@ -162,6 +168,12 @@ $StopOnVulnCount = $runtimeSettings["StopOnVulnCount"]
 if ($AllPlugins -and $PSBoundParameters.ContainsKey("PluginSlug")) {
     throw "Use either -AllPlugins or -PluginSlug, not both."
 }
+if ($AllPlugins -and $Theme) {
+    throw "Use -Theme with one plugin, not with -AllPlugins."
+}
+if ($AllPlugins -and $DependsOn) {
+    throw "Use -DependsOn with one plugin, not with -AllPlugins."
+}
 
 $UseZendDiscovery = $true
 $interactive = -not ($PSBoundParameters.ContainsKey("Mode") -or $PSBoundParameters.ContainsKey("PluginSlug") -or $DryRun)
@@ -183,6 +195,12 @@ $runnerParams = [ordered]@{
     WebTimeoutSeconds = $WebTimeoutSeconds
     SeedWaitSeconds = $SeedWaitSeconds
     StopOnVulnCount = $StopOnVulnCount
+}
+if ($Theme) {
+    $runnerParams["Theme"] = $Theme
+}
+if ($DependsOn) {
+    $runnerParams["DependsOn"] = $DependsOn -join ","
 }
 if ($ForcePlugins) {
     $runnerParams["ForcePlugins"] = $true
@@ -212,6 +230,9 @@ if ($AllPlugins) {
     }
 
     $runnerParams["NoComparePrompt"] = $true
+    $runnerParams["NoDependencyPrompt"] = $true
+    $needTheme = @()
+    $needPlugin = @()
     $failed = 0
     $completed = 0
     Write-Host "Plugin batch folder: $batchDirectory"
@@ -232,11 +253,26 @@ if ($AllPlugins) {
             Write-Host "Run completed: $($runnerParams['PluginSlug'])"
         } catch {
             $failed++
+            if ($_.Exception.Data.Contains("PhuzzTheme")) {
+                $themeSlug = $_.Exception.Data["PhuzzTheme"]
+                $needTheme += "  .\phuzz.ps1 -PluginSlug $($runnerParams['PluginSlug']) -Theme $(if ($themeSlug) { $themeSlug } else { '<theme>' })"
+            }
+            if ($_.Exception.Data.Contains("PhuzzRequiredPlugin")) {
+                $needPlugin += "  $($runnerParams['PluginSlug']) needs $($_.Exception.Data['PhuzzRequiredPlugin'])"
+            }
             Write-Host "Run failed: $($runnerParams['PluginSlug']): $($_.Exception.Message)" -ForegroundColor Red
         }
     }
     if (-not $DryRun) {
         Write-Host "Batch finished: $completed completed, $failed failed. Completed runs are not a fuzzing PASS."
+        if ($needTheme.Count -gt 0) {
+            Write-Host "Plugins that need a theme (put the ZIP in web/applications/wordpress/_themes, or run the command and choose download):" -ForegroundColor Yellow
+            $needTheme | ForEach-Object { Write-Host $_ }
+        }
+        if ($needPlugin.Count -gt 0) {
+            Write-Host "Plugins that need another plugin (put its ZIP in web/applications/wordpress/_plugins/required, or run .\phuzz.ps1 -PluginSlug <slug> and choose download):" -ForegroundColor Yellow
+            $needPlugin | ForEach-Object { Write-Host $_ }
+        }
     }
     if ($failed -gt 0) { exit 1 }
     exit 0

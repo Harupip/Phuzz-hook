@@ -24,6 +24,16 @@ resolve_plugin_zip() {
 target_plugin_zip=$(resolve_plugin_zip "${WP_TARGET_PLUGIN}")
 woocommerce_zip=$(resolve_plugin_zip woocommerce)
 contact_form_zip=$(resolve_plugin_zip contact-form-7)
+if [[ -n "${WP_THEME_ZIP}" ]]; then
+    theme_command="theme install \"./_themes/${WP_THEME_ZIP}\" --force --activate"
+else
+    theme_command="theme activate ${WP_THEME:-twentytwentythree}"
+fi
+required_plugin_commands=""
+IFS='|' read -ra required_plugin_zips <<< "${WP_REQUIRED_PLUGIN_ZIPS}"
+for required_plugin_zip in "${required_plugin_zips[@]}"; do
+    required_plugin_commands+="./wp-cli.phar plugin install \"${required_plugin_zip}\" --activate"$'\n'
+done
 
 cat > ./install.sh <<EOF
 export FUZZER_SETUP=1;
@@ -35,6 +45,8 @@ export HOME=/tmp
 ./wp-cli.phar config create --dbname=db --dbuser=user --dbpass=password --dbhost=db
 ./wp-cli.phar core install --url="http://web/" --title="Fuzzer target" --admin_user=admin --admin_email=root@localhost.local --admin_password=admin
 ./wp-cli.phar plugin auto-updates disable --all
+# The database outlives this container, so reset the theme a previous plugin or run left behind.
+./wp-cli.phar ${theme_command} --skip-plugins
 
 # Download plugins via:  wget https://downloads.wordpress.org/plugin/<plugins-slug>.<version>.zip 
 
@@ -44,7 +56,7 @@ fi
 if [[ ${WP_TARGET_PLUGIN} == 'country-state-city-auto-dropdown' ]]; then
 ./wp-cli.phar plugin install "${contact_form_zip}" --activate
 fi
-./wp-cli.phar plugin install "${target_plugin_zip}" --activate
+${required_plugin_commands}./wp-cli.phar plugin install "${target_plugin_zip}" --activate
 
 # SQLi (5/5)
 #./wp-cli.phar plugin install ./_plugins/kivicare-clinic-management-system.2.3.8.zip --activate # --version=2.3.8 # SQLi https://wpscan.com//vulnerability/53f493e9-273b-4349-8a59-f2207e8f8f30

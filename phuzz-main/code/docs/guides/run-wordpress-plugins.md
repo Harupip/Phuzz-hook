@@ -28,6 +28,39 @@ pwsh -NoProfile -NonInteractive -File ./phuzz.ps1 -PluginSlug imsanity -OnlinePa
 
 Không tham số: wrapper có menu local plugin từ cả thư mục ưu tiên và `_plugins`, dedupe theo slug. Có `-PluginSlug` hoặc `-DryRun`: không hỏi chọn plugin; `-DryRun` không có slug dùng plugin mặc định. Dry-run chưa kiểm tra archive/config/Docker readiness.
 
+## Plugin cần theme riêng
+
+Bỏ ZIP theme vào `web/applications/wordpress/_themes/` (tên file tùy ý, runner đọc tên thư mục theme bên trong). Mỗi run tạo lại container web (giữ nguyên container db) nên theme luôn được đặt lại: `-Theme` > theme đã nhớ cho plugin > `twentytwentythree`.
+
+```powershell
+# Chọn theme theo slug, hoặc theo tên ZIP không có .zip khi có nhiều bản
+pwsh -NoProfile -File ./phuzz.ps1 -PluginSlug astra-sites -Theme astra
+pwsh -NoProfile -File ./phuzz.ps1 -PluginSlug astra-sites -Theme astra.4.1.0
+```
+
+- Plugin không chạy được và thông báo lỗi nói thiếu theme: có đúng 1 ZIP khớp thì runner tự dùng và chạy lại một lần; có nhiều ZIP thì hỏi chọn; không có thì hỏi tải từ wordpress.org hoặc dừng. Theme trả phí phải tự bỏ ZIP vào.
+- Plugin vẫn chạy nhưng code có `switch_theme('<slug>')`: chỉ in cảnh báo kèm `-Theme <slug>`.
+- Plugin không active vì lý do khác (ví dụ thiếu plugin khác mà runner không nhận ra): in cảnh báo kèm thông báo gốc, run vẫn tiếp tục.
+- Theme chạy được sẽ được nhớ trong `_themes/plugin-themes.json` (không commit). Bỏ nhớ: xóa dòng đó, hoặc chạy với `-Theme twentytwentythree`.
+- `-NonInteractive`, `-AllPlugins` và stdin chuyển hướng (pipe) không hỏi; batch in danh sách plugin cần theme và lệnh chạy lại ở cuối.
+- Theme có `Requires at least` cao hơn WordPress 6.1.1 bị từ chối; dùng bản theme cũ hơn.
+
+## Plugin cần plugin khác
+
+Add-on của Elementor vẫn bật được khi thiếu Elementor nhưng có thể không đăng ký hết hook. Theo code, Happy Addons và ElementsKit dừng khởi tạo khi thiếu Elementor. Essential Addons 5.7.1 thì vẫn đủ 35 hook `wp_ajax_*` (so run 2026-12-07 không có Elementor với run 2026-12-16 có Elementor 3.12.1), chỉ thiếu các hook như `elementor/widgets/register`. Trước khi bật Docker, runner đọc file chính trong ZIP của plugin đích (`Requires Plugins`, `Elementor tested up to`, link `install-plugin`) rồi cài plugin phụ thuộc trước plugin đích.
+
+```powershell
+# Tự chỉ định plugin cần cài trước, có thể kèm phiên bản; none = bỏ qua phần tự nhận diện
+pwsh -NoProfile -File ./phuzz.ps1 -PluginSlug elementskit-lite -DependsOn elementor.3.12.2
+pwsh -NoProfile -File ./phuzz.ps1 -PluginSlug essential-addons-for-elementor-lite -DependsOn none
+```
+
+- ZIP được tìm trong `PLUGIN_ZIP_DIR`, `_plugins/`, `_plugins/required/` theo tên `<slug>.zip` hoặc `<slug>.<bản>.zip`. Nên để ở `_plugins/required/`: `-AllPlugins` và menu không coi ZIP trong đó là plugin đích.
+- Chọn bản: đúng bản plugin đích đã thử với Elementor > `<slug>.zip` > ZIP duy nhất > hỏi. Bản cần WordPress mới hơn 6.1.1 bị bỏ qua.
+- Không có ZIP: hỏi tải từ wordpress.org, chạy thiếu, hoặc dừng. `-NonInteractive`, `-AllPlugins` và stdin chuyển hướng (pipe) không hỏi mà dừng plugin đó; batch in danh sách ở cuối.
+- Plugin phụ thuộc không active sau khi web lên thì run dừng.
+- Không tự xét phụ thuộc của phụ thuộc; khi đó liệt kê hết bằng `-DependsOn a,b`.
+
 ## Batch ZIP tuần tự
 
 ```powershell
