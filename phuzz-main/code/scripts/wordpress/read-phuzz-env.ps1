@@ -88,6 +88,12 @@ function Resolve-PhuzzRuntimeSettings {
         }
         $compareReferencesDirectory = [System.IO.Path]::GetFullPath($compareReferencesDirectory)
     }
+    $staticPrimary = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineStaticPrimary" -Key "ONLINE_STATIC_PRIMARY" -Default 0 -Minimum 0 -Maximum 1
+    $staticParams = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineStaticParams" -Key "ONLINE_STATIC_PARAMS" -Default 0 -Minimum 0 -Maximum 1
+    # The schema-2 report of static primary builds on the static-params scan.
+    if ($staticPrimary -eq 1) {
+        $staticParams = 1
+    }
     return [ordered]@{
         PluginZipDirectory = $pluginZipDirectory
         OnlineCompareReferencesDir = $compareReferencesDirectory
@@ -100,7 +106,10 @@ function Resolve-PhuzzRuntimeSettings {
         OnlineParallelNodes = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineParallelNodes" -Key "ONLINE_PARALLEL_NODES" -Default 10 -Minimum 2 -Maximum 50
         OnlineParallelSeconds = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineParallelSeconds" -Key "ONLINE_PARALLEL_SECONDS" -Default 240 -Minimum 1 -Maximum 86400
         OnlineKeepRuntimeArtifacts = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineKeepRuntimeArtifacts" -Key "ONLINE_KEEP_RUNTIME_ARTIFACTS" -Default 0 -Minimum 0 -Maximum 1
-        OnlineStaticParams = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineStaticParams" -Key "ONLINE_STATIC_PARAMS" -Default 0 -Minimum 0 -Maximum 1
+        OnlineStaticParams = $staticParams
+        OnlineAgtAllGateways = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineAgtAllGateways" -Key "ONLINE_AGT_ALL_GATEWAYS" -Default 0 -Minimum 0 -Maximum 1
+        OnlineStaticPrimary = $staticPrimary
+        OnlineExperiment = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineExperiment" -Key "ONLINE_EXPERIMENT" -Default 0 -Minimum 0 -Maximum 1
         StopOnVulnCount = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "StopOnVulnCount" -Key "HOOKPHUZZ_STOP_ON_VULN" -Default 0 -Minimum 0 -Maximum 100000
     }
 }

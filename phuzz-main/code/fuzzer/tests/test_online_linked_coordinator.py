@@ -3206,6 +3206,27 @@ function fixture_callback() {
             kept = [path for path in coordinator.run_dir.rglob("*.json") if "observation" in path.parts]
             self.assertEqual(kept, [])
 
+    def test_static_param_zend_never_reported_survives_child_version(self):
+        # Phase 1 anti-goal: a static param disappearing from any version. Zend's report of v0 only names
+        # new_param, so the rebuilt child config lacks never_read until it is restored from the parent.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = self.make_coordinator(Path(tmp), [], static_body=("never_read",))
+            self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
+            parent, child = coordinator.state["versions"][:2]
+            self.assertEqual(parent["static_params"], [["body", "never_read"]])
+            self.assertEqual(child["static_params"], [["body", "never_read"]])
+            config = json.loads(Path(child["config_path"]).read_text(encoding="utf-8"))
+            rows = {row["name"]: row["value"] for row in config["body_params"]["data"]}
+            self.assertEqual(rows.get("never_read"), "fuzz")
+            self.assertIn("new_param", rows)
+            self.assertIn("never_read", config["body_params"]["fuzz"])
+
+    def test_without_static_params_versions_have_no_static_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = self.make_coordinator(Path(tmp), [])
+            self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
+            self.assertTrue(all("static_params" not in version for version in coordinator.state["versions"]))
+
     def test_failed_child_replay_does_not_confirm_parent_parameters(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [], replay_passes=False)
@@ -5424,8 +5445,12 @@ function fixture_callback() {
         parallel_nodes: int = 3,
         parallel_seconds: int = 5,
         finding_run_token: str | None = None,
+        static_body: tuple[str, ...] = (),
     ) -> OnlineLinkedCoordinator:
         item = seed_item()
+        if static_body:
+            # Phase 1: params of the PHUZZ static config that v0 carries and Zend may never report.
+            item["static_params"] = [["body", name] for name in static_body]
         control_root = root / "handoff-control"
         if pause_ack is None:
             # A worker that stops at attempt 10 of a 20-attempt round and scored the request at 31.
@@ -5443,7 +5468,11 @@ function fixture_callback() {
 
         def build_config(*args, **kwargs):
             log.append("build_config")
-            return "fixture", config_for(item)
+            config = config_for(item)
+            for name in static_body:
+                config["body_params"]["data"].append({"name": name, "value": "fuzz"})
+                config["body_params"]["fuzz"].append(name)
+            return "fixture", config
 
         def list_targets(*args, **kwargs):
             log.append("list_targets")

@@ -181,6 +181,30 @@ Bật bằng `ONLINE_STATIC_PARAMS=1`, `-OnlineStaticParams 1` hoặc `--static-
 - Kết quả ghi ở `static-params.json` cạnh `batch-state.json`: từng callback, ba nhóm param, dòng code, giá trị đã thử và trạng thái (`accepted`, `rejected`, `not_sent`), `NO_ALLOWLIST_VALUE` hoặc `SOURCE_NOT_FOUND` (callback của core, theme hoặc plugin khác).
 - Giới hạn: quét bằng regex, không đi vào hàm con; bỏ qua chuỗi version từ `worker_poll`; resume chỉ được khi bật/tắt và nội dung ZIP giống lần chạy đầu.
 
+### Static primary và đo lường thí nghiệm (Phase 1, opt-in, 2026-12-18)
+
+Thiết kế: [2026-12-18-phase1-static-primary-design.md](../../../../docs/superpowers/specs/2026-12-18-phase1-static-primary-design.md); plan: [2026-12-18-phase1-static-primary.md](../../../../docs/superpowers/plans/2026-12-18-phase1-static-primary.md). Khi cả ba tuỳ chọn tắt, đối số truyền cho campaign và kết quả y như trước (`static-params.json` vẫn schema 1, không có key `reach`, không có `evaluation.json`).
+
+**Trạng thái nối dây (2026-12-18):**
+
+| Tuỳ chọn | Qua wrapper | Ghi chú |
+| --- | --- | --- |
+| `ONLINE_STATIC_PRIMARY=1` | Có | Truyền `--static-primary-configs`; tự bật `ONLINE_STATIC_PARAMS`. |
+| `ONLINE_AGT_ALL_GATEWAYS=1` | Chưa | Wrapper đọc giá trị nhưng chưa dùng; module AGT 10 gateway chưa có (Task 13). |
+| `ONLINE_EXPERIMENT=1` | Chưa | Wrapper chưa truyền `--experiment`, nên run vẫn là run thường. Chưa có reset DB/tmpfs và `FUZZER_SEED` (`--experiment-seed` được nhận nhưng chưa có tác dụng). |
+
+- **Static primary:** config PHUZZ cũ của chính ZIP plugin (sinh trước run, trạng thái ở `<configs>.status.json`) là nguồn candidate chính; AGT+DHRM bổ sung. `online_linked/static_primary.py` gộp hai nguồn theo endpoint và handler: mỗi candidate có `discovery_source` là `static+runtime`, `runtime` hoặc `static`. `action` không bao giờ là param tĩnh (ở query hay body), vì nó định tuyến admin-ajax. Candidate chỉ có từ static xếp cuối hàng đợi và bị cắt trước khi vượt `hard_max_candidates` (ghi ở `batch_state["candidate_cap"]`).
+- **Hook chỉ có từ static:** `coordination/static_only.py` chạy một worker để chờ hook được đăng ký. Nếu hook đăng ký giữa run mà một candidate runtime của cùng handler đã có trong hàng đợi (kể cả khác method, vì method AJAX của runtime chỉ là mặc định), candidate static không chạy lại và có event `STATIC_HOOK_ALREADY_QUEUED`.
+- **Static primary không dùng được:** nếu config PHUZZ cũ có trạng thái `failed` hoặc `no_input`, run vẫn chạy bằng AGT+DHRM, stderr in `STATIC_PRIMARY_UNAVAILABLE`, và `batch_state["static_primary"]["status"]` ghi trạng thái đó. Trạng thái `empty` (không có endpoint) vẫn là run hợp lệ.
+- **`static-params.json` schema 2:** chỉ ghi khi bật static primary và có ZIP. Mỗi candidate có nguồn, nguồn gốc của từng param (`param_origin`) và các chỗ đọc tìm bằng regex (giá trị đã qua che giấu dữ liệu).
+- **Chạy thí nghiệm (hiện chỉ gọi campaign trực tiếp):** `--experiment --plugin-zip <plugin.zip>`, thêm `--run-conditions <run_conditions.json>` và `--agt-report <report.json>` nếu có. `--plugin-zip` bắt buộc và phải tồn tại, nếu không campaign dừng ngay trước khi tạo `batch-state.json`. Khi chạy:
+  - mỗi trace Zend đọc input được gộp vào `batch_state["reach"]`, theo phase `replay`, `probe`, `contribution` hoặc `fuzz`. Trace có set param được chép, đã che, vào thư mục `evidence/` của candidate. Lỗi khi ghi reach chỉ in `REACH_RECORD_FAILED` và không đổi kết quả của candidate;
+  - cuối mỗi candidate có tối đa 20 lượt kiểm tra đóng góp cho cả run (replay fuzz → baseline → fuzz, mỗi lượt tối đa 30 giây). Config replay của từng bước bị xoá ngay sau khi gửi, vì nó chứa giá trị fuzz thật;
+  - cuối run ghi `batch_state["experiment"]` (run validity + run_conditions) và `evaluation.json` cạnh `batch-state.json`.
+- **Run không hợp lệ** khi có một trong các lý do: `STATIC_PRIMARY_UNAVAILABLE`, `CANDIDATE_CAP_EXCEEDED`, `DISK_FULL` (tmpfs > 95%), `REPLAY_INFRA_FAILURE` (> 20% replay lỗi hạ tầng), `WORKER_START_FAILURE`, `AGT_GATEWAY_FAILURE` (kể cả khi thiếu report AGT), `ENVIRONMENT_NOT_RESET`. Hiện chưa có reset môi trường, nên mọi run thí nghiệm đều có `ENVIRONMENT_NOT_RESET` cho tới khi Task 13 xong.
+- **So sánh các run:** `python -m online_linked.evaluation compare <a/evaluation.json> <b/evaluation.json> ... --output evaluation-compare.json` (chạy trong `fuzzer/`). Lệnh in bảng; nếu có cặp run không so được thì không so và thoát với mã 2. Hai run so được khi cả hai là run thí nghiệm hợp lệ, cùng `zip_sha256`, cùng `code_commit` và cùng các trường budget trong `run_conditions`. Vì chưa có reset môi trường, hiện mọi run thí nghiệm đều không hợp lệ nên lệnh này luôn từ chối.
+- **Che giấu dữ liệu:** `online_linked/redaction.py`. Cookie và header `Cookie`/`Authorization` thành đúng `"<redacted>"`; giá trị của param có tên chứa `pass`, `pwd`, `nonce`, `token`, `secret`, `key`, `auth`, `cookie`, `session`, `email`, `card` bị che; giá trị khác chỉ được ghi nếu là literal có trong code plugin. Đường dẫn REST trong URL chưa được che.
+
 ### Queue probe và provenance của evidence
 
 Khi một probe chưa đủ điều kiện admission nhưng đã có artifact correlate được, coordinator giữ outcome `pending` gồm `candidate`, convergence report và evidence nguồn. Mỗi queue item có bản sao riêng; không dùng report hoặc request/Zend evidence của probe cuối cho các candidate trước đó.

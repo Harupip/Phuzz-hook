@@ -32,10 +32,13 @@ from online_linked.coordination.parallel_runner import (
     checkpoint_parallel_cleanup_pending,
 )
 from core.finding_artifact import is_finding_run_token
+from online_linked.coordination.static_only import run_static_only_candidate
 from online_linked.coordination.timeline import append_timeline_row, render_timeline_markdown
 from online_linked.evidence import collect_finding_artifacts, purge_runtime_artifacts
 from online_linked.export import export_online_linked_batch
 from online_linked.static_params import write_static_params_report
+from online_linked.evaluation import read_run_environment, run_validity, write_evaluation
+from online_linked.static_primary import load_static_result, merge_sources, static_configs_hash
 
 
 def _sync_callback_registry_to_web(registry_path: Path) -> None:
@@ -62,7 +65,37 @@ def _sync_callback_registry_to_web(registry_path: Path) -> None:
         raise RuntimeError(f"CALLBACK_REGISTRY_REFRESH_FAILED: {detail or 'docker cp failed'}")
 
 
+def write_experiment_results(args: argparse.Namespace, batch_state: dict[str, Any], batch_state_path: Path,
+                             *, started_utc: str, checkpoint: Callable[[], None]) -> Path:
+    """--experiment: batch_state["experiment"] (run validity + run_conditions), then evaluation.json."""
+    conditions_path = Path(args.run_conditions) if getattr(args, "run_conditions", "") else None
+    conditions = (json.loads(filesystem_path(conditions_path).read_text(encoding="utf-8-sig"))
+                  if conditions_path is not None else {})
+    # The campaign's own arguments are the budget it ran with.
+    conditions.setdefault("budget", {
+        "max_seconds": args.max_seconds, "max_versions": args.max_versions,
+        "campaign_seconds": getattr(args, "campaign_seconds", None),
+        "parallel": bool(getattr(args, "parallel", False)), "parallel_nodes": getattr(args, "parallel_nodes", None),
+    })
+    agt_path = Path(args.agt_report) if getattr(args, "agt_report", "") else None
+    agt_report = None
+    if agt_path is not None:
+        # A gateway run whose report is missing cannot show its gateways answered.
+        agt_report = (json.loads(filesystem_path(agt_path).read_text(encoding="utf-8-sig"))
+                      if filesystem_path(agt_path).is_file()
+                      else {"probes": [{"probe_id": "agt_report", "status_code": None, "error": "report missing (timeout?)"}]})
+    php_log, tmpfs_end = read_run_environment(since=started_utc)
+    batch_state["experiment"] = {
+        **run_validity(batch_state, php_log_text=php_log, tmpfs_percent=(conditions.get("tmpfs_percent_start"), tmpfs_end),
+                       agt_report=agt_report, environment_reset=bool(conditions.get("environment_reset"))),
+        "run_conditions": conditions,
+    }
+    checkpoint()
+    return write_evaluation(batch_state_path, run_conditions=conditions, agt_report=agt_path)
+
+
 def run_online_linked(args: argparse.Namespace) -> int:
+    started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for name in ("max_seconds", "max_versions", "max_candidates", "campaign_seconds"):
         value = getattr(args, name, 1)
         if type(value) is not int or value < 1:
@@ -87,13 +120,36 @@ def run_online_linked(args: argparse.Namespace) -> int:
     static_params_zip = Path(args.static_params_zip) if getattr(args, "static_params_zip", "") else None
     if static_params_zip is not None and not filesystem_path(static_params_zip).is_file():
         raise ValueError(f"--static-params-zip not found: {static_params_zip}")
+    if getattr(args, "experiment", False):
+        # Evidence redaction keeps only the ZIP's literals; without it the run cannot be evaluated as planned.
+        plugin_zip = str(getattr(args, "plugin_zip", "") or "")
+        if not plugin_zip:
+            raise ValueError("--plugin-zip is required with --experiment")
+        if not filesystem_path(Path(plugin_zip)).is_file():
+            raise ValueError(f"--plugin-zip not found: {plugin_zip}")
+
+    registry_source = Path(args.callback_registry)
+    static_primary_dir = Path(args.static_primary_configs) if getattr(args, "static_primary_configs", "") else None
+    static_primary: dict[str, Any] | None = None
+    runtime_items = items
+    if static_primary_dir is not None:
+        static_result = load_static_result(static_primary_dir)
+        static_primary = {"status": static_result.status, "reason": static_result.reason,
+                          "static_endpoints": len(static_result.endpoints), "lost_runtime_candidates": []}
+        if static_result.status in ("failed", "no_input"):
+            # The run goes on with AGT+DHRM only; without a finished static step no endpoint can be called runtime.
+            print(f"STATIC_PRIMARY_UNAVAILABLE: {static_result.status}: {static_result.reason}".rstrip(": "),
+                  file=sys.stderr)
+        else:
+            registry_payload = json.loads(filesystem_path(registry_source).read_text(encoding="utf-8-sig"))
+            items = merge_sources(static_result.endpoints, items, registry_payload,
+                                  plugin_slug=args.plugin_slug).items
 
     batch_dir = Path(args.output_root) / "online-linked" / args.legacy_run_id
     check_directory_io(batch_dir)
     check_directory_io(Path(args.config_root) / "online-linked")
     candidate_input_dir = batch_dir / "candidates"
     filesystem_path(candidate_input_dir).mkdir(parents=True, exist_ok=True)
-    registry_source = Path(args.callback_registry)
     batch_registry = batch_dir / "callback-registry.json"
     context = {
         "budget_policy": "progress_idle_v1",
@@ -110,6 +166,8 @@ def run_online_linked(args: argparse.Namespace) -> int:
     if static_params_zip is not None:
         # Only when on, so checkpoints from before the option still resume with it off.
         context["static_params_zip_hash"] = hashlib.sha256(filesystem_path(static_params_zip).read_bytes()).hexdigest()
+    if static_primary_dir is not None:
+        context["static_primary_configs_hash"] = static_configs_hash(static_primary_dir)
     resume = bool(getattr(args, "resume", False))
     include_tokened_flat = False  # set on resume, from the saved checkpoint
     purge_only = bool(getattr(args, "purge_only", False))
@@ -147,32 +205,66 @@ def run_online_linked(args: argparse.Namespace) -> int:
         "priority_energy_mode": DEFAULT_PRIORITY_ENERGY_MODE if resume else _priority_energy_mode(
             os.environ.get("HOOKPHUZZ_PRIORITY_ENERGY_MODE")),
     }
+    if static_primary is not None:
+        batch_state["static_primary"] = static_primary
     skipped = False
-    queue: list[tuple[int, Mapping[str, Any], str]] = []
-    queued_ids: set[str] = set()
-    queued_context_keys: set[str] = set()
     # Debug aid: HOOKPHUZZ_ONLY_HOOK=hook_a,hook_b runs only those hooks.
     only_hooks = {h.strip() for h in os.environ.get("HOOKPHUZZ_ONLY_HOOK", "").split(",") if h.strip()}
-    for index, raw_item in enumerate(items, start=1):
-        if not isinstance(raw_item, Mapping):
-            continue
-        if only_hooks and str(raw_item.get("hook_name") or "") not in only_hooks:
-            continue
-        if not isinstance(raw_item.get("seed"), Mapping):
-            # No HTTP seed: build_config_for_seed_item raises missing_seed and
-            # bootstrap matching needs a seed, so v0 can never start.
-            batch_state["non_http_skipped"].append({
-                "index": index, "hook_name": str(raw_item.get("hook_name") or ""),
-                "callback_id": str(raw_item.get("callback_id") or ""), "reason": "missing_seed",
-            })
-            continue
-        identity = _batch_candidate_identity(raw_item, args.plugin_slug)
-        context_key = _candidate_context_key(raw_item, args.plugin_slug)
-        if context_key in queued_context_keys:
-            continue
-        queued_ids.add(identity)
-        queued_context_keys.add(context_key)
-        queue.append((index, dict(raw_item), "initial"))
+
+    def build_queue(source_items: Sequence[Any], non_http_skipped: list[dict[str, Any]]):
+        built: list[tuple[int, Mapping[str, Any], str]] = []
+        ids: set[str] = set()
+        context_keys: set[str] = set()
+        for index, raw_item in enumerate(source_items, start=1):
+            if not isinstance(raw_item, Mapping):
+                continue
+            if only_hooks and str(raw_item.get("hook_name") or "") not in only_hooks:
+                continue
+            if not isinstance(raw_item.get("seed"), Mapping):
+                # No HTTP seed: build_config_for_seed_item raises missing_seed and
+                # bootstrap matching needs a seed, so v0 can never start.
+                non_http_skipped.append({
+                    "index": index, "hook_name": str(raw_item.get("hook_name") or ""),
+                    "callback_id": str(raw_item.get("callback_id") or ""), "reason": "missing_seed",
+                })
+                continue
+            identity = _batch_candidate_identity(raw_item, args.plugin_slug)
+            context_key = _candidate_context_key(raw_item, args.plugin_slug)
+            if context_key in context_keys:
+                continue
+            ids.add(identity)
+            context_keys.add(context_key)
+            built.append((index, dict(raw_item), "initial"))
+        return built, ids, context_keys
+
+    queue, queued_ids, queued_context_keys = build_queue(items, batch_state["non_http_skipped"])
+    def queue_order(entry: tuple[int, Mapping[str, Any], str]) -> tuple[bool, bool, bool]:
+        return (entry[0] not in cleanup_blockers, entry[1].get("discovery_source") == "static",
+                not str(entry[1].get("hook_name") or "").startswith("wp_ajax_"))
+
+    cleanup_blockers: set[int] = set()
+    if not resume and static_primary is not None and static_primary["status"] in ("ok", "empty"):
+        # Every candidate the baseline would queue must still be here after the merge (spec section 4).
+        baseline_ids = build_queue(runtime_items, [])[1]
+        kept = {str(entry[1].get("runtime_identity") or "") for entry in queue}
+        static_primary["lost_runtime_candidates"] = sorted(baseline_ids - kept)
+    if not resume and (static_primary is not None or getattr(args, "experiment", False)):
+        queue.sort(key=queue_order)
+        dropped = queue[hard_max_candidates:]
+        del queue[hard_max_candidates:]
+        for _, item, _ in dropped:
+            queued_ids.discard(_batch_candidate_identity(item, args.plugin_slug))
+            queued_context_keys.discard(_candidate_context_key(item, args.plugin_slug))
+        batch_state["candidate_cap"] = {
+            "cap": hard_max_candidates, "queued": len(queue),
+            "dropped": [_batch_candidate_identity(item, args.plugin_slug) for _, item, _ in dropped],
+        }
+        if static_primary is not None and dropped:
+            kept = {str(entry[1].get("runtime_identity") or "") for entry in queue}
+            static_primary["lost_runtime_candidates"] = sorted(
+                set(static_primary["lost_runtime_candidates"])
+                | {str(item.get("runtime_identity")) for _, item, _ in dropped
+                   if item.get("runtime_identity") and str(item.get("runtime_identity")) not in kept})
     # Known input needs slots, not progress credit or extra campaign time.
     max_candidates = min(hard_max_candidates, max(initial_candidates, len(queue)))
     started_at = time.monotonic()
@@ -277,7 +369,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
         return campaign_deadline
 
     next_index = max([entry[0] for entry in queue] + [row["index"] for row in batch_state["candidates"]] + [0]) + 1
-    cleanup_blockers = {
+    cleanup_blockers |= {
         row["index"] for row in batch_state["candidates"]
         if row.get("terminal_status") == "PARTIAL" and row.get("terminal_reason") == "PARALLEL_CLEANUP_PENDING"
     }
@@ -397,10 +489,11 @@ def run_online_linked(args: argparse.Namespace) -> int:
                    for row in batch_state["candidates"])
         print(f"Online-linked purge-only: {left} candidate purge(s) still pending or failed")
         return 1 if left else 0
+    record_reach = bool(getattr(args, "experiment", False) or getattr(args, "static_primary_configs", ""))
+    # Phase 1: one counter for the whole run (and its resumes) caps the contribution checks.
+    contribution_budget = [int(batch_state.get("contribution_checks_used") or 0)] if record_reach else None
     while queue:
-        queue.sort(key=lambda entry: (
-            entry[0] not in cleanup_blockers, not str(entry[1].get("hook_name") or "").startswith("wp_ajax_"),
-        ))
+        queue.sort(key=queue_order)
         previous = next((row for row in batch_state["candidates"] if row["index"] == queue[0][0]), None)
         if previous is None and len(batch_state["candidates"]) >= max_candidates:
             reason = "HARD_CANDIDATE_COUNT_CAP" if max_candidates >= hard_max_candidates else "CANDIDATE_BUDGET_EXPIRED"
@@ -416,6 +509,64 @@ def run_online_linked(args: argparse.Namespace) -> int:
         previous = next((row for row in batch_state["candidates"] if row["index"] == index), None)
         if previous and previous.get("terminal_status") != "PARTIAL":
             continue
+        if raw_item.get("discovery_source") == "static" and not raw_item.get("callback_id"):
+            # Spec section 5: fuzz the static v0 on one version's budget until DHRM sees the hook registered.
+            static_slug = _candidate_slug(raw_item, index)
+            registry = json.loads(filesystem_path(batch_registry).read_text(encoding="utf-8-sig"))
+            outcome = run_static_only_candidate(
+                raw_item, run_id=f"{args.legacy_run_id}-candidate-{static_slug}",
+                config_root=Path(args.config_root), output_root=Path(args.output_root),
+                plugin_slug=args.plugin_slug, service=args.service, registry=registry,
+                max_seconds=max(1, min(args.max_seconds, int(campaign_deadline - time.monotonic()))),
+            )
+            if outcome.get("registration") == "registered_during_run":
+                callback = outcome["callback"]
+                raw_item = {
+                    **raw_item, "callback_id": str(callback["callback_id"]),
+                    "callback_repr": str(callback.get("callback_repr") or raw_item.get("callback_repr") or ""),
+                    "registration": "registered_during_run",
+                    "registration_detail": {key: outcome.get(key) for key in ("version", "request_id", "phase")},
+                }
+                checkpoint(registry)
+                if bool(getattr(args, "sync_registry", False)):
+                    try:
+                        _sync_callback_registry_to_web(batch_registry)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        skipped = True
+                        batch_state["expansion_events"].append({
+                            "reason": "CALLBACK_REGISTRY_REFRESH_FAILED", "hook_name": raw_item.get("hook_name"),
+                            "callback_id": raw_item["callback_id"], "detail": str(exc)})
+                identity = _batch_candidate_identity(raw_item, args.plugin_slug)
+                # Review Focus 4: one candidate per endpoint and handler. A runtime candidate of this handler was
+                # queued first (static items sort last), so it keeps the slot. Its AJAX method is only a default,
+                # which matches any method, so the method and variant parts of the identity are not compared.
+                handler_key = identity.rsplit("|", 2)[0]
+                if identity in queued_ids or any(
+                        queued.rsplit("|", 2)[0] == handler_key for queued in queued_ids):
+                    batch_state["expansion_events"].append({
+                        "reason": "STATIC_HOOK_ALREADY_QUEUED", "identity": identity,
+                        "hook_name": str(raw_item.get("hook_name") or ""), "callback_id": raw_item["callback_id"],
+                        "registration_detail": raw_item["registration_detail"]})
+                    checkpoint()
+                    continue
+                queued_ids.add(identity)
+                queued_context_keys.add(_candidate_context_key(raw_item, args.plugin_slug))
+            else:
+                skipped = skipped or outcome.get("registration") == "not_checked"
+                record = {
+                    "index": index, "hook_name": str(raw_item.get("hook_name") or ""), "callback_id": "",
+                    "run_id": f"{args.legacy_run_id}-candidate-{static_slug}",
+                    "identity": _batch_candidate_identity(raw_item, args.plugin_slug), "source": source,
+                    "discovery_source": "static", "registration": outcome.get("registration"),
+                    "terminal_status": outcome.get("terminal_status"),
+                    "terminal_reason": outcome.get("terminal_reason"),
+                    "exit_code": 0, "versions": 0, "item": dict(raw_item)}
+                if previous is None:
+                    batch_state["candidates"].append(record)
+                else:
+                    batch_state["candidates"][batch_state["candidates"].index(previous)] = record
+                checkpoint()
+                continue
         slug = _candidate_slug(raw_item, index)
         candidate_run_id = f"{args.legacy_run_id}-candidate-{slug}"
         candidate_input = candidate_input_dir / f"{slug}.json"
@@ -432,6 +583,11 @@ def run_online_linked(args: argparse.Namespace) -> int:
         }
         if isinstance(raw_item.get("lineage"), Mapping):
             candidate_record["lineage"] = dict(raw_item["lineage"])
+        # Only a finished static step may call an endpoint runtime; failed/no_input items never carry the key.
+        if raw_item.get("discovery_source"):
+            candidate_record["discovery_source"] = str(raw_item["discovery_source"])
+        if raw_item.get("registration"):
+            candidate_record["registration"] = str(raw_item["registration"])
         coordinator = None
         try:
             filesystem_path(candidate_input).write_text(
@@ -481,10 +637,15 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 finding_run_token=batch_state["finding_run_token"],
                 include_tokened_flat=include_tokened_flat,
                 static_params_zip=static_params_zip,
+                record_reach=record_reach,
+                plugin_zip=Path(args.plugin_zip) if getattr(args, "plugin_zip", "") else None,
+                contribution_budget=contribution_budget,
             )
             candidate_record["state_path"] = str(coordinator.state_path)
             checkpoint()
             result = coordinator.run()
+            if contribution_budget is not None:
+                batch_state["contribution_checks_used"] = contribution_budget[0]
             skipped = skipped or result != 0 or coordinator.state.get("terminal_status") in {"NOT_VERIFIED", "PARTIAL"}
             candidate_record.update({
                 "exit_code": result,
@@ -637,9 +798,18 @@ def run_online_linked(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"EXPORT_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    if getattr(args, "experiment", False):
+        try:
+            write_experiment_results(args, batch_state, batch_state_path, started_utc=started_utc,
+                                     checkpoint=checkpoint)
+        except Exception as exc:
+            print(f"EVALUATION_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
     if static_params_zip is not None:
         try:
-            write_static_params_report(batch_state_path, static_params_zip)
+            if static_primary_dir is not None:
+                write_static_params_report(batch_state_path, static_params_zip, schema=2)
+            else:
+                write_static_params_report(batch_state_path, static_params_zip)
         except Exception as exc:
             print(f"STATIC_PARAMS_REPORT_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
     print(f"Online-linked batch state: {batch_state_path}")
@@ -702,6 +872,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runtime-cookie-probes", action="store_true")
     parser.add_argument("--static-params-zip", default="",
                         help="Plugin ZIP whose AJAX callback source proposes branch values Zend then verifies (default: off)")
+    parser.add_argument("--static-primary-configs", default="",
+                        help="PHUZZ static config dir (with <dir>.status.json) used as the primary candidate source (default: off)")
+    parser.add_argument("--experiment", action="store_true",
+                        help="Experiment run: record reach evidence, run validity and evaluation.json (default off)")
+    parser.add_argument("--run-conditions", default="",
+                        help="run_conditions.json written by the wrapper for an --experiment run")
+    parser.add_argument("--experiment-seed", type=int, default=None, help="Base FUZZER_SEED of an experiment run")
+    parser.add_argument("--plugin-zip", default="", help="Plugin ZIP of the run; required with --experiment")
+    parser.add_argument("--agt-report", default="", help="agt-report.json written by the AGT gateway step")
     parser.add_argument("--service", default="fuzzer-wordpress-plugin")
     return parser
 

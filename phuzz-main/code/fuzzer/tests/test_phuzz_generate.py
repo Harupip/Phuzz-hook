@@ -37,7 +37,11 @@ class PhuzzGenerateTests(unittest.TestCase):
         return path
 
     def _configs(self) -> dict[str, dict]:
-        return {path.name: json.loads(path.read_text(encoding="utf-8")) for path in self.output.iterdir()}
+        return {path.name: json.loads(path.read_text(encoding="utf-8"))
+                for path in self.output.glob("fuzzer-config.*.json")}
+
+    def _handlers(self) -> dict[str, str]:
+        return json.loads((self.output / "handlers.json").read_text(encoding="utf-8"))
 
     def test_priv_and_nopriv_hooks_of_a_plugin_with_non_ansi_source(self) -> None:
         # U+200B is what broke cookie-notice: the script's analysis dump is written with the locale encoding.
@@ -74,6 +78,24 @@ class PhuzzGenerateTests(unittest.TestCase):
         configs = self._configs()
         self.assertEqual(set(configs), {"fuzzer-config.save.json", "fuzzer-config.save.2.json"})
         self.assertEqual({config["body_params"]["fuzz"][0] for config in configs.values()}, {"one", "two"})
+
+    def test_handlers_json_keeps_function_of_each_config(self) -> None:
+        """Static primary (spec 2026-12-18 section 2) needs the function PHUZZ took as each config's handler.
+
+        vendor/01-analyze-plugin.py:330 writes configs/<zip>/<safe_filename(hook_func)>/fuzzer-config.<hook>.json:
+        the hook_func folder is the config's direct parent, and its name is the function with Windows-forbidden
+        characters turned into "_" ("Demo::b" -> "Demo__b").
+        """
+        count = phuzz_generate.generate(self._zip(
+            "<?php add_action('wp_ajax_x', 'first_cb'); add_action('wp_ajax_x', 'Demo::b');\n"
+            "function first_cb() { echo $_POST['one']; }\n"
+            "class Demo { static function b() { echo $_POST['two']; } }"), self.output)
+
+        self.assertEqual(count, 2)
+        handlers = self._handlers()
+        self.assertEqual(set(handlers), set(self._configs()))
+        by_param = {self._configs()[name]["body_params"]["fuzz"][0]: func for name, func in handlers.items()}
+        self.assertEqual(by_param, {"one": "first_cb", "two": "Demo__b"})
 
     def test_names_that_become_one_file_name_keep_every_config(self) -> None:
         # Distinct names can share a file name: "A::cb" and "A__cb" once cleaned, and hooks differing only by
@@ -125,7 +147,7 @@ class PhuzzGenerateTests(unittest.TestCase):
         (self.output / "marker").touch()
         with self.assertRaises(phuzz_generate.GenerationError):
             phuzz_generate.generate(archive, self.output)
-        self.assertEqual({path.name for path in self.output.iterdir()}, {"fuzzer-config.a.json", "marker"})
+        self.assertEqual({path.name for path in self.output.iterdir()}, {"fuzzer-config.a.json", "handlers.json", "marker"})
         self.assertEqual({path.name for path in self.root.iterdir()}, {"demo.zip", "generated", "generated.partial"})
 
     def test_staging_folder_that_already_exists_is_kept(self) -> None:
@@ -153,7 +175,8 @@ class PhuzzGenerateTests(unittest.TestCase):
 
     def test_plugin_without_ajax_params_is_empty_not_an_error(self) -> None:
         self.assertEqual(phuzz_generate.generate(self._zip("<?php echo 1;"), self.output), 0)
-        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(list(self.output.glob("fuzzer-config.*.json")), [])
+        self.assertEqual(self._handlers(), {})
 
     def test_broken_zip_and_timeout_leave_no_folder(self) -> None:
         broken = self.root / "broken.zip"

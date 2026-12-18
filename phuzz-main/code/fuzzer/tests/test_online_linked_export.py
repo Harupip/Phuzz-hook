@@ -461,6 +461,29 @@ class OnlineLinkedExportTests(unittest.TestCase):
                     self.assertEqual(row["exported_configs"][0]["superseded_versions"], ["v1"])
                     self.assertEqual(len(list(destination.glob("*.json"))), 1)
 
+    def test_static_param_never_read_stays_in_final_config(self):
+        # Phase 1: a static param Zend never saw read is carried by every child; the newer version that
+        # supersedes the older one must still hold it in the exported final config.
+        versions = []
+        for name, fields in (("v1", ["a"]), ("v2", ["a", "b"])):
+            config = self.config()
+            config["body_params"] = {
+                "data": [{"name": "mode", "value": "search"}, {"name": "never_read", "value": "fuzz"}]
+                        + [{"name": field, "value": "fuzz"} for field in fields],
+                "fixed": ["mode"], "fuzz": ["never_read", *fields], "weight": 1,
+            }
+            version = self.version(name, config=config)
+            version["known_parameters"] = [{"name": field, "source": "POST", "location": "form"} for field in fields]
+            version["static_params"] = [["body", "never_read"]]
+            versions.append(version)
+        candidate, _ = self.write_state(versions=versions)
+        destination = self.root / "final"
+        self.assertEqual(export_online_linked_batch(self.batch([candidate]), destination), 1)
+        [exported] = list(destination.glob("*.json"))
+        names = {row["name"] for row in json.loads(exported.read_text(encoding="utf-8"))["body_params"]["data"]}
+        self.assertIn("never_read", names)
+        self.assertIn("b", names)
+
     def test_numeric_retry_value_still_supersedes_older_version(self):
         # A version opened by a numeric retry publishes form_id="1" where its parent published "fuzz".
         # That value is the input that reaches the new fields, not a new request context, so the older

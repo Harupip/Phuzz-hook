@@ -35,6 +35,12 @@ param(
     [int]$OnlineKeepRuntimeArtifacts,
     [ValidateRange(0, 1)]
     [int]$OnlineStaticParams,
+    [ValidateRange(0, 1)]
+    [int]$OnlineAgtAllGateways,
+    [ValidateRange(0, 1)]
+    [int]$OnlineStaticPrimary,
+    [ValidateRange(0, 1)]
+    [int]$OnlineExperiment,
     [ValidateRange(0, 100000)]
     [int]$StopOnVulnCount
 )
@@ -61,6 +67,9 @@ $OnlineParallelNodes = $runtimeSettings["OnlineParallelNodes"]
 $OnlineParallelSeconds = $runtimeSettings["OnlineParallelSeconds"]
 $OnlineKeepRuntimeArtifacts = $runtimeSettings["OnlineKeepRuntimeArtifacts"]
 $OnlineStaticParams = $runtimeSettings["OnlineStaticParams"]
+$OnlineAgtAllGateways = $runtimeSettings["OnlineAgtAllGateways"]
+$OnlineStaticPrimary = $runtimeSettings["OnlineStaticPrimary"]
+$OnlineExperiment = $runtimeSettings["OnlineExperiment"]
 $StopOnVulnCount = $runtimeSettings["StopOnVulnCount"]
 $pluginScript = Join-Path $scriptRoot "web\applications\wordpress\_plugins\download-plugins.ps1"
 $fuzzerService = "fuzzer-wordpress-plugin"
@@ -946,7 +955,8 @@ try {
     . (Join-Path $scriptDir "invoke-online-linked.ps1")
     $comparePrompt = [bool]$runtimeSettings["OnlineComparePrompt"] -and -not $NoComparePrompt
     $phuzzOldConfigsDir = ""
-    if ($comparePrompt) {
+    # Static primary needs the static configs whether or not the comparison prompt is on.
+    if ($comparePrompt -or $OnlineStaticPrimary -eq 1) {
         $phuzzOldConfigsDir = Join-Path $scriptRoot ("fuzzer\output\phuzz-old-configs\{0}" -f $legacyRunId)
         New-PhuzzOldConfigs -ScriptRoot $scriptRoot -PluginZip $requiredPlugin -OutputDir $phuzzOldConfigsDir
     }
@@ -1017,6 +1027,7 @@ try {
         -OnlineComparePrompt $comparePrompt `
         -OnlineCompareReferencesDir $runtimeSettings["OnlineCompareReferencesDir"] `
         -PhuzzOldConfigsDir $phuzzOldConfigsDir `
+        -StaticPrimaryConfigsDir $(if ($OnlineStaticPrimary -eq 1) { $phuzzOldConfigsDir } else { "" }) `
         -OverridePath $overridePath `
         -ComposeArgs $composeArgs
 } finally {

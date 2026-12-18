@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -23,7 +24,11 @@ def _staging_dir(output_dir: Path) -> Path:
 
 
 def generate(zip_path: Path, output_dir: Path, timeout: int = TIMEOUT_SECONDS) -> int:
-    """Write fuzzer-config.<hook>.json files to output_dir and return how many; create it only on success."""
+    """Write fuzzer-config.<hook>.json files to output_dir and return how many; create it only on success.
+
+    handlers.json maps each copied config's file name to its hook_func folder: the function PHUZZ took as the
+    handler, with Windows-forbidden characters turned into "_" by the script.
+    """
     zip_path, output_dir = Path(zip_path), Path(output_dir)
     # The script only works on plugins/<zip> in the current directory. Its nested output can pass Windows' 260
     # character path limit inside this repo, so it runs in the temp folder and the configs are copied flat.
@@ -56,12 +61,15 @@ def generate(zip_path: Path, output_dir: Path, timeout: int = TIMEOUT_SECONDS) -
         except OSError as exc:  # not created here, so not ours to remove
             raise GenerationError(str(exc)) from exc
         try:
+            handlers: dict[str, str] = {}
             for path in configs:
                 target, copy = partial / path.name, 2
                 while target.exists():  # same hook registered by another callback
                     target = partial / f"{path.stem}.{copy}.json"
                     copy += 1
                 shutil.copyfile(path, target)
+                handlers[target.name] = path.parent.name
+            (partial / "handlers.json").write_text(json.dumps(handlers, indent=2, sort_keys=True), encoding="utf-8")
             partial.rename(output_dir)
         except OSError as exc:
             shutil.rmtree(partial, ignore_errors=True)

@@ -24,6 +24,7 @@ def row(step, seconds, result, reason="", run_id="run-a"):
 def bare_coordinator(root: Path, now: float = 100.0) -> OnlineLinkedCoordinator:
     # Coordinator tests build instances without __init__; the timeline must work the same way.
     coordinator = object.__new__(OnlineLinkedCoordinator)
+    coordinator.record_reach = False
     coordinator.state = {"events": [], "versions": [], "terminal_status": None, "terminal_reason": None}
     coordinator.events_path = root / "events.jsonl"
     coordinator.timeline_path = root / "timeline.jsonl"

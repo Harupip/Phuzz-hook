@@ -48,6 +48,8 @@ class EvidenceHost(Protocol):
 
     def _record_event(self, event: Mapping[str, Any], *, checkpoint: bool = True) -> dict[str, Any]: ...
     def _write_state(self) -> None: ...
+    def _record_reach(self, request: Mapping[str, Any], zend: Mapping[str, Any], version: Mapping[str, Any],
+                      *, phase: str, fallback_timestamp: str = "") -> None: ...
     def _version(self, name: str) -> dict[str, Any] | None: ...
     def _extend_progress_budget(self, kind: str, key: str) -> float: ...
     def _handle_convergence_result(
@@ -198,6 +200,7 @@ class EvidenceRunner:
                 self._host._seen_pairs.add(pair_key)
                 continue
             self._host._seen_pairs.add(pair_key)
+            self._host._record_reach(runtime_evidence["request"], runtime_evidence["zend"], version, phase="fuzz")
             evidence.append(runtime_evidence)
         self._host._write_state()
         return evidence

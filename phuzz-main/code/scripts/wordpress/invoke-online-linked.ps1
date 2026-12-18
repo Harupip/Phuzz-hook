@@ -1,4 +1,6 @@
-# PHUZZ old configs of the ZIP being run, for the comparison prompt at the end. A failure never stops the run.
+# PHUZZ old configs of the ZIP being run: the comparison prompt at the end and, with ONLINE_STATIC_PRIMARY=1, the
+# primary candidate source. A failure never stops the run; <OutputDir>.status.json says how generation ended
+# (ok / failed / no_input) so the campaign never reads a failed step as "no hooks".
 function New-PhuzzOldConfigs {
     param(
         [Parameter(Mandatory)][string]$ScriptRoot,
@@ -6,20 +8,39 @@ function New-PhuzzOldConfigs {
         [Parameter(Mandatory)][string]$OutputDir
     )
 
-    Write-Host "Generating PHUZZ old configs from $PluginZip"
-    Push-Location $ScriptRoot
-    try {
-        python -m fuzzer.config_comparison.phuzz_generate --zip $PluginZip --output $OutputDir
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Continuing without PHUZZ old configs for this ZIP."
+    $statusPath = "$OutputDir.status.json"
+    $status = "ok"
+    $reason = ""
+    if (-not (Test-Path -LiteralPath $PluginZip -PathType Leaf)) {
+        Write-Host "Continuing without PHUZZ old configs: plugin ZIP not found: $PluginZip"
+        $status = "no_input"
+        $reason = "plugin ZIP not found"
+    } else {
+        Write-Host "Generating PHUZZ old configs from $PluginZip"
+        Push-Location $ScriptRoot
+        try {
+            $output = @(python -m fuzzer.config_comparison.phuzz_generate --zip $PluginZip --output $OutputDir)
+            $output | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Continuing without PHUZZ old configs for this ZIP."
+                $status = "failed"
+                $reason = if ($output.Count -gt 0) { [string]$output[-1] } else { "exit code $LASTEXITCODE" }
+            }
+        } catch {
+            # No python, or PowerShell 7 with $PSNativeCommandUseErrorActionPreference turning exit code 1 into an exception.
+            Write-Host "Continuing without PHUZZ old configs for this ZIP: $($_.Exception.Message)"
+            $status = "failed"
+            $reason = [string]$_.Exception.Message
+        } finally {
+            Pop-Location
+            $global:LASTEXITCODE = 0
         }
-    } catch {
-        # No python, or PowerShell 7 with $PSNativeCommandUseErrorActionPreference turning exit code 1 into an exception.
-        Write-Host "Continuing without PHUZZ old configs for this ZIP: $($_.Exception.Message)"
-    } finally {
-        Pop-Location
-        $global:LASTEXITCODE = 0
     }
+    $parent = Split-Path -Parent $statusPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    [IO.File]::WriteAllText($statusPath, (@{ status = $status; reason = $reason } | ConvertTo-Json -Compress))
 }
 
 function Invoke-OnlineLinked {
@@ -43,6 +64,11 @@ function Invoke-OnlineLinked {
         [bool]$OnlineComparePrompt = $false,
         [string]$OnlineCompareReferencesDir = "",
         [string]$PhuzzOldConfigsDir = "",
+        [string]$StaticPrimaryConfigsDir = "",
+        [bool]$Experiment = $false,
+        [int]$ExperimentSeed = 0,
+        [string]$PluginZip = "",
+        [string]$AgtReportPath = "",
         [Parameter(Mandatory)][string]$OverridePath,
         [Parameter(Mandatory)][string[]]$ComposeArgs
     )
@@ -79,6 +105,22 @@ function Invoke-OnlineLinked {
     }
     if ($OnlineStaticParamsZip) {
         $onlineLinkedArgs += @("--static-params-zip", $OnlineStaticParamsZip)
+    }
+    # Phase-1 flags are added only when set, so a run with every option off keeps today's arguments.
+    if ($StaticPrimaryConfigsDir) {
+        $onlineLinkedArgs += @("--static-primary-configs", $StaticPrimaryConfigsDir)
+    }
+    if ($Experiment) {
+        $onlineLinkedArgs += "--experiment"
+    }
+    if ($ExperimentSeed -ne 0) {
+        $onlineLinkedArgs += @("--experiment-seed", "$ExperimentSeed")
+    }
+    if ($PluginZip) {
+        $onlineLinkedArgs += @("--plugin-zip", $PluginZip)
+    }
+    if ($AgtReportPath) {
+        $onlineLinkedArgs += @("--agt-report", $AgtReportPath)
     }
 
     $previousComposeFile = $env:COMPOSE_FILE

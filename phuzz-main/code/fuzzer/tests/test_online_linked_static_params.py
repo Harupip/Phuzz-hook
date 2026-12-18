@@ -250,6 +250,272 @@ class StaticParamsReportTests(unittest.TestCase):
         self.assertEqual((row["confirmed"], row["touched"], row["untouched"]), ([], [], []))
 
 
+AJAX = "/wp-admin/admin-ajax.php"
+
+
+def ajax_item(hook, callback_id="", callback_repr="", *, source=None, registration=None, static_params=(),
+              method="POST", route=""):
+    item = {"hook_name": hook, "callback_id": callback_id, "callback_repr": callback_repr,
+            "seed": {"path": "/wp-json/" if route else AJAX, "method": method, "resolved_method": method,
+                     "query_params": {}}}
+    if route:
+        item["route"] = route
+    if source:
+        item["discovery_source"] = source
+        item["method_origin"] = "inferred" if source != "runtime" else "default"
+    if registration:
+        item["registration"] = registration
+    if static_params:
+        item["static_params"] = [list(row) for row in static_params]
+    return item
+
+
+def reached(phase, *, timestamp="2026-12-18 10:00:00", check=None):
+    entry = {"phase": phase, "version": "v1", "request_id": f"{phase}-1", "trace_file": f"evidence/{phase}-1.json",
+             "line": 4, "timestamp": timestamp}
+    if check is not None:
+        entry["contribution_check"] = check
+    return entry
+
+
+class StaticParamsSchema2Tests(unittest.TestCase):
+    """Schema 2 measures what the static params became; it must not mix them with other kinds of param."""
+
+    CHECK = {"result": "contribution_evidence", "changed_params": ["page"]}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.zip = write_demo_zip(self.root)
+        self.batch = self.root / "batch"
+        self.batch.mkdir()
+        self.candidates, self.summaries = [], []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def config(self, path: Path, body=(), query=(), cookies=()) -> Path:
+        path.write_text(json.dumps({
+            "metadata": {**META, "callback_repr": "Demo::run"},
+            "body_params": {"data": [{"name": n, "value": "v"} for n in body], "fuzz": [], "fixed": []},
+            "query_params": {"data": [{"name": n, "value": "v"} for n in query], "fuzz": [], "fixed": []},
+            "cookies": {"data": [{"name": n, "value": "v"} for n in cookies], "fuzz": [], "fixed": []},
+        }), encoding="utf-8")
+        return path
+
+    def add(self, item, *, reach=None, versions=None, final=None):
+        index = len(self.candidates)
+        identity = f"id-{index}"
+        record = {"index": index, "hook_name": item["hook_name"], "callback_id": item["callback_id"],
+                  "identity": identity, "run_id": f"run-{index}", "item": item}
+        for key in ("discovery_source", "registration"):
+            if key in item:
+                record[key] = item[key]
+        if versions is not None:
+            run = self.batch / f"c{index}"
+            run.mkdir()
+            state = {"versions": versions, "terminal_reason": "BUDGET_EXPIRED", "probe_attempts": []}
+            if reach is not None:
+                state["reach"] = {"executed": True, "params": reach}
+            (run / "state.json").write_text(json.dumps(state), encoding="utf-8")
+            record["state_path"] = str(run / "state.json")
+            summary = {"identity": identity, "hook_name": item["hook_name"], "selected_version": None,
+                       "latest_version": versions[-1]["version"]}
+            if final is not None:
+                summary.update(selected_version=final[0], config_path=str(final[1]))
+            self.summaries.append(summary)
+        self.candidates.append(record)
+
+    def demo(self):
+        """static+runtime Demo::run: static mode/plan (body) and page (query); v1 adds Zend's terms and a ghost."""
+        run = self.batch / "cfg"
+        run.mkdir()
+        v0 = self.config(run / "v0.json", body=["action", "mode", "plan", "demo_nonce"], query=["page"])
+        v1 = self.config(run / "v1.json", body=["action", "mode", "plan", "demo_nonce", "terms", "ghost"],
+                         query=["page"])
+        versions = [{"version": "v0", "config_path": str(v0), "known_parameters": []},
+                    {"version": "v1", "config_path": str(v1), "known_parameters": [
+                        {"name": "terms", "path": ["terms"], "source": "POST", "location": "form"},
+                        {"name": "demo_nonce", "path": ["demo_nonce"], "source": "POST", "location": "form"}]}]
+        item = ajax_item("wp_ajax_demo", "cb-demo", "Demo::run", source="static+runtime",
+                         registration="registered_at_start",
+                         static_params=[("body", "mode"), ("body", "plan"), ("query", "page")])
+        reach = {"POST:mode": reached("fuzz", timestamp="2026-12-18 10:00:09"),
+                 "REQUEST:mode": reached("replay", timestamp="2026-12-18 10:00:01"),
+                 "GET:page": reached("fuzz", check=self.CHECK),
+                 "POST:terms": reached("probe"), "POST:early": reached("fuzz")}
+        self.add(item, reach=reach, versions=versions, final=("v1", v1))
+        trace = Path(self.candidates[-1]["state_path"]).parent / "versions" / "v1" / "replay" / "zend"
+        trace.mkdir(parents=True)
+        (trace / "r.json").write_text(json.dumps({"events": [], "comparison_events": [guard_event()]}),
+                                      encoding="utf-8")
+
+    def report(self, *, status="ok"):
+        batch_state = self.batch / "batch-state.json"
+        batch_state.write_text(json.dumps({"plugin_slug": "demo", "candidates": self.candidates,
+                                           "static_primary": {"status": status, "reason": ""}}), encoding="utf-8")
+        (self.batch / "final-config-summary.json").write_text(json.dumps({"candidates": self.summaries}),
+                                                              encoding="utf-8")
+        path = write_static_params_report(batch_state, self.zip, schema=2)
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def row(self, report, hook):
+        return next(row for row in report["candidates"] if row["hook_name"] == hook)
+
+    def test_schema2_only_for_static_sources(self):
+        self.demo()
+        self.add(ajax_item("wp_ajax_ghost", source="static", registration="never_registered",
+                           static_params=[("body", "g")]))
+        self.add(ajax_item("wp_ajax_b", "cb-b", "B::run", source="runtime"))
+        report = self.report()
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(report["static_primary"], {"status": "ok", "reason": ""})
+        self.assertEqual([row["hook_name"] for row in report["candidates"]], ["wp_ajax_demo", "wp_ajax_ghost"])
+        demo = self.row(report, "wp_ajax_demo")
+        self.assertEqual((demo["discovery_source"], demo["registration"], demo["handler"]),
+                         ("static+runtime", "registered_at_start", "Demo::run"))
+
+    def test_static_params_are_the_denominator(self):
+        self.demo()
+        demo = self.row(self.report(), "wp_ajax_demo")
+        self.assertEqual([(p["location"], p["name"]) for p in demo["static_params"]],
+                         [("body", "mode"), ("body", "plan"), ("query", "page")])
+        regex_names = {site["name"] for state in ("confirmed", "touched", "untouched")
+                       for site in demo["regex_reads"][state]}
+        self.assertIn("early", regex_names)
+        self.assertNotIn("early", [p["name"] for p in demo["static_params"]])
+        early = next(site for state in ("confirmed", "touched", "untouched")
+                     for site in demo["regex_reads"][state] if site["name"] == "early")
+        self.assertEqual(early["reach"], "reached")
+
+    def test_not_observed_when_no_read(self):
+        self.demo()
+        params = {p["name"]: p for p in self.row(self.report(), "wp_ajax_demo")["static_params"]}
+        self.assertEqual(params["plan"]["reach"], "not_observed")
+        self.assertIsNone(params["plan"]["first_reached"])
+        self.assertIsNone(params["plan"]["contribution_check"])
+        self.assertTrue(params["plan"]["in_final_config"])
+        # The earliest of POST:mode and REQUEST:mode is the replay read.
+        self.assertEqual((params["mode"]["reach"], params["mode"]["first_reached"]["phase"]), ("reached", "replay"))
+        self.assertEqual(params["page"]["contribution_check"], self.CHECK)
+        self.assertNotIn("contribution_check", params["page"]["first_reached"])
+
+    def test_never_registered_static_hook(self):
+        self.add(ajax_item("wp_ajax_ghost", source="static", registration="never_registered",
+                           static_params=[("body", "g")]))
+        row = self.row(self.report(), "wp_ajax_ghost")
+        self.assertEqual(row["registration"], "never_registered")
+        self.assertEqual(row["static_params"], [{"location": "body", "name": "g", "reach": "not_observed",
+                                                 "first_reached": None, "contribution_check": None,
+                                                 "in_final_config": False}])
+        self.assertEqual(row["other_params"], [])
+        self.assertIsNone(row["regex_reads"])
+
+    def test_registered_during_run_keeps_its_detail(self):
+        item = ajax_item("wp_ajax_late", "cb-late", "Late::run", source="static",
+                         registration="registered_during_run", static_params=[("body", "g")])
+        item["registration_detail"] = {"version": "v0", "request_id": "r9", "phase": "fuzz"}
+        self.add(item)
+        row = self.row(self.report(), "wp_ajax_late")
+        self.assertEqual(row["registration_detail"], {"version": "v0", "request_id": "r9", "phase": "fuzz"})
+
+    def test_runtime_endpoints_list_the_difference(self):
+        self.demo()
+        self.add(ajax_item("wp_ajax_b", "cb-b", "B::run", source="runtime"))
+        report = self.report()
+        self.assertEqual(report["runtime_endpoints"], [{
+            "endpoint_key": ["POST", AJAX, "wp_ajax_b"], "hook_name": "wp_ajax_b", "target": AJAX,
+            "method": "POST", "method_origin": "default", "scope": "not_in_static_output", "handlers": ["B::run"]}])
+        self.assertNotIn("wp_ajax_b", [row["hook_name"] for row in report["candidates"]])
+
+    def test_runtime_endpoints_null_when_static_failed(self):
+        self.add(ajax_item("wp_ajax_b", "cb-b", "B::run"))
+        report = self.report(status="failed")
+        self.assertIsNone(report["runtime_endpoints"])
+        self.assertEqual(report["runtime_endpoints_note"], "static analysis did not complete; difference unknown")
+        self.assertIsNone(report["summary"]["added_by_runtime"])
+
+    def test_runtime_endpoints_count_endpoints_not_candidates(self):
+        for handler in ("H1", "H2", "H3"):
+            self.add(ajax_item("wp_ajax_e1", f"cb-{handler}", handler, source="runtime"))
+        self.add(ajax_item("wp_ajax_e2", "cb-H4", "H4", source="runtime"))
+        report = self.report()
+        self.assertEqual(len(report["runtime_endpoints"]), 2)
+        self.assertEqual(report["runtime_endpoints"][0]["handlers"], ["H1", "H2", "H3"])
+        self.assertEqual(report["summary"]["added_by_runtime"], {"endpoints": 2, "candidates": 4})
+        self.assertEqual(report["summary"]["by_discovery_source"]["runtime"], {"endpoints": 2, "candidates": 4})
+
+    def test_rest_is_beyond_scope_ajax_is_not_in_static_output(self):
+        self.add(ajax_item("rest_route:/a", "cb-a", "A::get", source="runtime", method="GET", route="/a"))
+        self.add(ajax_item("wp_ajax_b", "cb-b", "B::run", source="runtime"))
+        summary = self.report()["summary"]
+        self.assertEqual(summary["not_in_static_output"], {"endpoints": 1, "candidates": 1})
+        self.assertEqual(summary["beyond_static_scope"], {"endpoints": 1, "candidates": 1})
+        self.assertEqual(summary["added_by_runtime"], {"endpoints": 2, "candidates": 2})
+
+    def test_not_in_static_output_carries_detection_note(self):
+        self.add(ajax_item("wp_ajax_b", "cb-b", "B::run", source="runtime"))
+        report = self.report()
+        self.assertEqual(report["not_in_static_output_note"],
+                         "absent from PHUZZ static config output; hook detection not checked")
+        self.assertNotIn("miss", json.dumps(report).lower())
+
+    def test_unselected_version_does_not_change_reported_origin(self):
+        self.demo()
+        path = Path(self.candidates[0]["state_path"])
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["versions"].append({"version": "v2", "known_parameters": [{"name": "ghost", "source": "POST"}]})
+        path.write_text(json.dumps(state), encoding="utf-8")
+        row = self.row(self.report(), "wp_ajax_demo")
+        self.assertEqual({p["name"]: p["param_origin"] for p in row["other_params"]}["ghost"], "unattributed")
+
+    def test_param_origin(self):
+        self.demo()
+        report = self.report()
+        self.assertEqual(report["summary"]["param_count_key"], ["candidate", "location", "name"])
+        others = {p["name"]: p for p in self.row(report, "wp_ajax_demo")["other_params"]}
+        # action routes the request: it is not a param (spec, "Param tĩnh").
+        self.assertEqual(set(others), {"demo_nonce", "terms", "ghost"})
+        self.assertEqual(others["terms"]["param_origin"], "zend_discovered")
+        # A minted nonce already in v0 is the seed's, even when a child's known_parameters list it again.
+        self.assertEqual(others["demo_nonce"]["param_origin"], "seed")
+        self.assertEqual(others["ghost"]["param_origin"], "unattributed")
+        self.assertEqual(report["summary"]["param_origin"],
+                         {"unit": "params", "zend_discovered": 1, "seed": 1, "unattributed": 1})
+
+    def test_runtime_is_not_not_observed(self):
+        self.demo()
+        report = self.report()
+        demo = self.row(report, "wp_ajax_demo")
+        self.assertTrue(all("reach" not in p for p in demo["other_params"]))
+        self.assertTrue(all("discovery_source" not in p for p in demo["static_params"]))
+        self.assertEqual(report["summary"]["static_params"], {"unit": "params", "reached": 2, "not_observed": 1})
+
+    def test_summary_counts_registration_by_endpoint_and_candidate(self):
+        self.demo()
+        self.add(ajax_item("wp_ajax_ghost", source="static", registration="never_registered",
+                           static_params=[("body", "g")]))
+        summary = self.report()["summary"]
+        self.assertEqual(summary["by_registration"], {"registered_at_start": {"endpoints": 1, "candidates": 1},
+                                                      "never_registered": {"endpoints": 1, "candidates": 1}})
+        self.assertEqual(summary["by_discovery_source"]["static"], {"endpoints": 1, "candidates": 1})
+
+    def test_branch_values_are_redacted_unless_plugin_literals(self):
+        self.demo()
+
+        def values(report):
+            demo = self.row(report, "wp_ajax_demo")
+            return [value["value"] for state in ("touched", "untouched") for site in demo["regex_reads"][state]
+                    for value in site.get("values") or []]
+
+        kept = values(self.report())
+        self.assertTrue(kept)
+        self.assertTrue(set(kept) <= set(ALLOWED))
+        # A value the plugin source does not hold is never written as is.
+        with patch("online_linked.static_params.plugin_literals", return_value=frozenset()):
+            self.assertEqual(set(values(self.report())), {"<redacted>"})
+
+
 class StaticParamsCampaignTests(unittest.TestCase):
     """The option is opt-in: off keeps old runs and checkpoints exactly as they were."""
 
@@ -314,6 +580,17 @@ class StaticParamsCampaignTests(unittest.TestCase):
         self.assertEqual(len(self.batch_state()["resume_context"]["static_params_zip_hash"]), 64)
         self.assertEqual(Path(self.calls[0]["static_params_zip"]), self.zip)
         self.assertEqual([Path(a[1]) for a in reports], [self.zip])
+
+    def test_static_primary_asks_for_schema_2(self):
+        reports = []
+        configs = self.root / "phuzz-old"
+        configs.mkdir()
+        (self.root / "phuzz-old.status.json").write_text(json.dumps({"status": "ok", "reason": ""}), encoding="utf-8")
+        code, _, _ = self.run_campaign(
+            self.args(static_params_zip=str(self.zip), static_primary_configs=str(configs)),
+            report=lambda *a, **k: reports.append(k))
+        self.assertEqual(code, 0)
+        self.assertEqual(reports, [{"schema": 2}])
 
     def test_resume_refuses_turning_the_option_on_or_changing_the_zip(self):
         self.run_campaign(self.args())

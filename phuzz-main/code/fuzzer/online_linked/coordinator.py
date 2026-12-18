@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -21,6 +22,17 @@ from hook_energy.seed_generation.generated_config_runner import (
     load_request_artifact,
     run_generated_configs,
 )
+from online_linked.static_primary import restore_static_params
+from online_linked.evaluation import (
+    CONTRIBUTION_LIMIT,
+    changed_param_names,
+    classify_contribution,
+    phase_of_trace,
+    reached_inputs,
+    record_reach,
+)
+from online_linked.coordination.gate_replay import gate_replay_row
+from online_linked.redaction import plugin_literals, redact_request, redact_trace
 from online_linked.probe_sender import (
     run_in_container,
 )
@@ -183,6 +195,9 @@ class OnlineLinkedCoordinator:
         finding_run_token: str | None = None,
         include_tokened_flat: bool = False,
         static_params_zip: Path | None = None,
+        record_reach: bool = False,
+        plugin_zip: Path | None = None,
+        contribution_budget: list[int] | None = None,
     ) -> None:
         if type(max_seconds) is not int or type(max_versions) is not int:
             raise ValueError("initial candidate budgets must be positive integers")
@@ -232,6 +247,14 @@ class OnlineLinkedCoordinator:
         self.runtime_cookie_probes = bool(runtime_cookie_probes)
         # The plugin ZIP whose callback source proposes branch values; None leaves discovery unchanged.
         self.static_params_zip = Path(static_params_zip) if static_params_zip is not None else None
+        # Phase 1 (--experiment / --static-primary-configs): state["reach"] and redacted evidence copies.
+        self.record_reach = bool(record_reach)
+        self.plugin_zip = Path(plugin_zip) if plugin_zip is not None else None
+        self._reach_literals: frozenset[str] | None = None
+        # Contribution checks used by the whole campaign: one list shared by every candidate.
+        self.contribution_budget = contribution_budget if contribution_budget is not None else [0]
+        # Unredacted fuzz requests that first reached a param, kept in memory only for the contribution check.
+        self._reach_requests: dict[str, dict[str, Any]] = {}
         self.service = service
         self.run_command = run_command
         self.list_artifacts = list_artifacts
@@ -332,7 +355,169 @@ class OnlineLinkedCoordinator:
                 self._timeline_fuzz_rows()
             except Exception as exc:  # notes only: never change the verdict or hide the candidate's error
                 print(f"TIMELINE_ROWS_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+            if self.record_reach:
+                try:
+                    self._scan_reach_traces()
+                except Exception as exc:  # evidence only: never change the verdict or hide the candidate's error
+                    print(f"REACH_SCAN_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+                # Workers of a pending parallel cleanup may still run: no replay beside them.
+                if self.state.get("terminal_reason") != "PARALLEL_CLEANUP_PENDING":
+                    try:
+                        for version in list(self.state.get("versions") or []):
+                            self._run_contribution_checks(version)
+                    except Exception as exc:  # evidence only, like the scan above
+                        print(f"CONTRIBUTION_CHECK_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1 if self.state.get("terminal_reason") == "PARALLEL_CLEANUP_PENDING" else result
+
+    def _record_reach(self, request: Mapping[str, Any], zend: Mapping[str, Any], version: Mapping[str, Any],
+                      *, phase: str, fallback_timestamp: str = "") -> None:
+        """Fold one trace into state["reach"]; a trace that sets a param is copied, redacted, to evidence/."""
+        if not self.record_reach:
+            return
+        try:
+            self._fold_reach(request, zend, version, phase=phase, fallback_timestamp=fallback_timestamp)
+        except Exception as exc:  # evidence only: never change the verdict or stop the candidate
+            print(f"REACH_RECORD_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+    def _fold_reach(self, request: Mapping[str, Any], zend: Mapping[str, Any], version: Mapping[str, Any],
+                    *, phase: str, fallback_timestamp: str) -> None:
+        handler = str(version.get("canonical_callback") or "")
+        if not handler:
+            return
+        request_id = str(zend.get("request_id") or request.get("request_id") or "")
+        file_name = re.sub(r"[^A-Za-z0-9._-]", "_", request_id) or "unnamed"
+        trace_file = f"evidence/{file_name}.json"
+        reach = self.state.setdefault("reach", {"executed": False, "params": {}})
+        reach["traces"] = int(reach.get("traces") or 0) + 1
+        changed = record_reach(reach, zend, handler, phase=phase, version=str(version.get("version") or ""),
+                               request_id=request_id, trace_file=trace_file,
+                               timestamp=str(request.get("timestamp") or "") or fallback_timestamp)
+        if not changed:
+            return
+        if phase == "fuzz":
+            self._reach_requests[request_id] = copy.deepcopy(dict(request))
+        _write_json(self.run_dir / trace_file, {
+            "phase": phase, "version": str(version.get("version") or ""), "handler": handler,
+            "request": redact_request(request, self._literals()),
+            "zend": redact_trace(zend, self._literals()),
+        })
+
+    def _literals(self) -> frozenset[str]:
+        if self._reach_literals is None:
+            source_zip = self.plugin_zip or self.static_params_zip
+            # No ZIP: no value is known to be the plugin's own, so every value is redacted.
+            self._reach_literals = plugin_literals(source_zip) if source_zip is not None else frozenset()
+        return self._reach_literals
+
+    def _run_contribution_checks(self, version: Mapping[str, Any]) -> None:
+        """Fuzz-baseline-fuzz replays for each param this version's worker reached first.
+
+        At most CONTRIBUTION_LIMIT checks per campaign (``contribution_budget`` is shared).
+        """
+        reach = self.state.get("reach")
+        if not self.record_reach or not isinstance(reach, Mapping):
+            return
+        name = str(version.get("version") or "")
+        params = reach.get("params") or {}
+        for key in sorted(params):
+            entry = params[key]
+            if entry.get("phase") != "fuzz" or entry.get("version") != name or "contribution_check" in entry:
+                continue
+            request = self._reach_requests.get(str(entry.get("request_id") or ""))
+            if request is None:
+                entry["contribution_check"] = {
+                    "result": "not_run", "reason": "REQUEST_ARTIFACT_MISSING", "changed_params": []}
+                continue
+            if self.contribution_budget[0] >= CONTRIBUTION_LIMIT:
+                entry["contribution_check"] = {
+                    "result": "not_run", "reason": "CONTRIBUTION_LIMIT_REACHED", "changed_params": []}
+                continue
+            self.contribution_budget[0] += 1
+            source, _, param = key.partition(":")
+            entry["contribution_check"] = self._contribution_check(
+                version, (source, param), request, self.contribution_budget[0])
+            self._write_state()
+        self._write_state()
+
+    def _contribution_check(self, version: Mapping[str, Any], param: tuple[str, str],
+                            request: Mapping[str, Any], number: int) -> dict[str, Any]:
+        name = str(version.get("version") or "")
+        config = json.loads(filesystem_path(Path(str(version["config_path"]))).read_text(encoding="utf-8-sig"))
+        changed = changed_param_names(request, config)
+        fuzz = copy.deepcopy(config)
+        self._restore_request_values(fuzz, {"request": request}, version)
+        self.force_replay_only_fn(fuzz)
+        baseline = copy.deepcopy(config)
+        self.force_replay_only_fn(baseline)
+        relative = Path("versions") / name / "contribution" / str(number)
+        reached: list[bool] = []
+        for step, step_config in (("first", fuzz), ("baseline", baseline), ("second", fuzz)):
+            remaining = 30.0 if self.campaign_deadline is None else min(30.0, self.campaign_deadline - self.clock())
+            if remaining < 1:
+                return {"result": "not_run", "reason": "BUDGET_EXPIRED", "changed_params": changed}
+            path = self.config_dir / relative / f"{step}-replay.json"
+            _write_json(path, step_config)
+            try:
+                report = self.replay_runner(
+                    [gate_replay_row(version, path, config_root=self.config_root)],
+                    timeout_seconds=int(remaining), service=self.service,
+                    legacy_run_id=f"{version.get('worker_run_id')}-contribution-{number}-{step}",
+                    run_command=self.run_command, list_artifacts=self.list_artifacts,
+                    load_artifact=self.load_artifact, list_zend_artifacts=self.list_zend_artifacts,
+                    poll_interval_seconds=0, fuzzer_node_id=101,
+                    stop_on_callback=True, stop_on_error_response=True,
+                )
+                rows = report.get("runs", []) if isinstance(report, Mapping) else []
+                row = rows[0] if len(rows) == 1 and isinstance(rows[0], Mapping) else {}
+                if row.get("process_status") in {"failed", "runner_error"}:
+                    raise OnlineLinkedError(f"replay process {row.get('process_status')}")
+                request_name = str(row.get("matched_artifact") or "")
+                zend_name = str(row.get("zend_artifact") or "")
+                sent = row.get("request_payload")
+                if sent is None and request_name:
+                    sent = self.load_artifact(request_name)
+                zend = row.get("zend_payload")
+                if zend is None and zend_name:
+                    zend = self.load_zend_artifact(zend_name)
+            except Exception as exc:
+                return {"result": "not_run", "reason": f"CONTRIBUTION_REPLAY_FAILED: {step}: {exc}",
+                        "changed_params": changed}
+            finally:
+                # The step config holds the fuzz request's raw values (spec section 8): keep it only for the send.
+                filesystem_path(path).unlink(missing_ok=True)
+            zend = zend if isinstance(zend, Mapping) else {}
+            file_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(zend_name or request_name or step).stem) + ".json"
+            if isinstance(sent, Mapping):
+                _write_json(self.run_dir / relative / "request" / file_name, redact_request(sent, self._literals()))
+            if zend:
+                _write_json(self.run_dir / relative / "zend" / file_name, redact_trace(zend, self._literals()))
+            # No trace means the handler read nothing in this replay.
+            reached.append(param in reached_inputs(zend, str(version.get("canonical_callback") or "")))
+        return {"result": classify_contribution(*reached), "changed_params": changed}
+
+    def _scan_reach_traces(self) -> None:
+        """Fold the replay and probe traces saved under run_dir/versions into state["reach"]."""
+        versions_root = self.run_dir / "versions"
+        if not filesystem_path(versions_root).is_dir():
+            return
+        for zend_path in sorted(Path(filesystem_path(versions_root)).rglob("*.json")):
+            if zend_path.parent.name != "zend":
+                continue
+            relative = zend_path.relative_to(filesystem_path(self.run_dir)).as_posix()
+            phase = phase_of_trace(relative)
+            if phase not in {"replay", "probe"}:
+                continue
+            version = self._version(relative.split("/")[1])
+            zend = json.loads(zend_path.read_text(encoding="utf-8-sig"))
+            if version is None or not isinstance(zend, Mapping):
+                continue
+            request_path = zend_path.parent.parent / "request" / zend_path.name
+            request = json.loads(request_path.read_text(encoding="utf-8-sig")) if request_path.is_file() else {}
+            # Zend traces carry no time: the request artifact's, else the file's (UTC, like the container).
+            mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(zend_path.stat().st_mtime))
+            self._record_reach(request if isinstance(request, Mapping) else {}, zend, version,
+                               phase=phase, fallback_timestamp=mtime)
+        self._write_state()
 
     def _timeline(self, step: str, started: float, result: str, reason: str = "", note: str = "",
                   *, ended: float | None = None, worker_run_ids: Sequence[str] | None = None) -> None:
@@ -467,6 +652,9 @@ class OnlineLinkedCoordinator:
                 )
                 version["worker_run_id"] = f"{self.legacy_run_id}-v0"
                 version["known_parameters"] = []
+                if item.get("static_params"):
+                    # Phase 1: params of the PHUZZ static config stay in every descendant (spec section 6).
+                    version["static_params"] = [list(key) for key in item["static_params"]]
                 self._reports["v0"] = copy.deepcopy(self._raw_report or {})
                 self._target_key = target_key
                 self._active_version = "v0"
@@ -1151,6 +1339,10 @@ class OnlineLinkedCoordinator:
                 raise OnlineLinkedError("CHILD_CONFIG_EXPORT_FAILED")
             failure_reason = "CHILD_CONFIG_BUILD_FAILED"
             child_config = json.loads(filesystem_path(Path(rows[0]["config_path"])).read_text(encoding="utf-8-sig"))
+            if parent.get("static_params"):
+                # Before the request values, so a real request value still wins over the parent's default.
+                parent_config = json.loads(filesystem_path(Path(parent["config_path"])).read_text(encoding="utf-8-sig"))
+                restore_static_params(child_config, parent_config, parent["static_params"])
             base_evidence = result.get("base_evidence") if isinstance(result.get("base_evidence"), Mapping) else evidence
             self._restore_request_values(child_config, base_evidence, parent)
             if isinstance(evidence_by_parameter, Mapping):
@@ -1206,6 +1398,8 @@ class OnlineLinkedCoordinator:
                 config_generation_seconds=round(max(0.0, self.clock() - config_generation_started_at), 3),
             )
             child["known_parameters"] = proposed_parameters
+            if parent.get("static_params"):
+                child["static_params"] = copy.deepcopy(parent["static_params"])
             if retry_fields:
                 child["numeric_retry_fields"] = retry_fields
             if flipped_keys:
