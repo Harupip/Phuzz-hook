@@ -5,11 +5,14 @@ from pathlib import Path
 
 from online_linked.coordination.errors import OnlineLinkedError
 from online_linked.coordination.probe_config import (
+    branch_field_values,
     load_correlated_probe_artifacts,
     probe_paths,
     probe_request_row,
     probe_runtime_metadata,
+    publish_branch_values,
     select_probe_item,
+    static_branch_fields,
 )
 
 
@@ -104,6 +107,40 @@ class CorrelatedArtifactsTests(unittest.TestCase):
                 load_correlated_probe_artifacts(request_dir, zend_dir, "x.json", "run-p1")
             with self.assertRaisesRegex(OnlineLinkedError, "PROBE_ARTIFACT_CORRELATION_FAILED"):
                 load_correlated_probe_artifacts(request_dir, zend_dir, "../x.json", "run-p1")
+
+
+class BranchValueTests(unittest.TestCase):
+    """A static-branch value opens new fields; the values proven before it must stay in the published config."""
+
+    def test_branch_values_keep_the_earlier_proven_value(self):
+        # Switching request to payment and losing register would stop fuzzing terms/email.
+        retry = {"numeric_retry_fields": [{"bucket": "body_params", "name": "request", "value": "register"}]}
+        probe = {"name": "request", "source": "POST", "location": "form", "probe_value": "payment", "static_branch": True}
+        evidence = {"static_branch_fields": static_branch_fields({}, probe)}
+        first = branch_field_values(retry, [evidence])
+        self.assertEqual(first, [{"bucket": "body_params", "name": "request", "values": ["payment", "register"]}])
+        later = {"static_branch_fields": [{"bucket": "body_params", "name": "request", "value": "use_license"}]}
+        self.assertEqual(branch_field_values({"branch_values": first}, [later])[0]["values"],
+                         ["use_license", "payment", "register"])
+        self.assertEqual(branch_field_values({"branch_values": first}, [{}]), first)  # descendants keep them
+        self.assertEqual(branch_field_values(retry, [{}]), [])  # no STATIC_BRANCH: nothing changes
+
+    def test_static_branch_fields_are_inherited_from_the_evidence(self):
+        # A field probe sent after the branch probe carries the branch value forward.
+        marker = {"bucket": "body_params", "name": "request", "value": "payment"}
+        probe = {"name": "plan", "source": "POST", "location": "form"}
+        self.assertEqual(static_branch_fields({"static_branch_fields": [marker]}, probe), [marker])
+
+    def test_numeric_and_function_guard_probes_are_not_branch_fields(self):
+        self.assertEqual(static_branch_fields({}, {"name": "id", "source": "POST", "location": "form", "probe_value": "1"}), [])
+
+    def test_publish_branch_values_writes_seeds_only(self):
+        # fuzzer.py reads "value" before "seeds": a leftover "value" means the other branches are never sent.
+        config = {"body_params": {"data": [{"name": "request", "value": "payment"}, {"name": "terms", "value": "fuzz"}]}}
+        publish_branch_values(config, [{"bucket": "body_params", "name": "request", "values": ["payment", "register"]},
+                                       {"bucket": "query_params", "name": "absent", "values": ["x"]}])
+        self.assertEqual(config["body_params"]["data"],
+                         [{"name": "request", "seeds": ["payment", "register"]}, {"name": "terms", "value": "fuzz"}])
 
 
 if __name__ == "__main__":

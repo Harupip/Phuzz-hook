@@ -35,6 +35,7 @@ from core.finding_artifact import is_finding_run_token
 from online_linked.coordination.timeline import append_timeline_row, render_timeline_markdown
 from online_linked.evidence import collect_finding_artifacts, purge_runtime_artifacts
 from online_linked.export import export_online_linked_batch
+from online_linked.static_params import write_static_params_report
 
 
 def _sync_callback_registry_to_web(registry_path: Path) -> None:
@@ -83,6 +84,9 @@ def run_online_linked(args: argparse.Namespace) -> int:
     items = payload.get("suggested_seeds") if isinstance(payload, Mapping) else None
     if not isinstance(items, list):
         raise ValueError("suggested_seeds.json must contain a suggested_seeds array")
+    static_params_zip = Path(args.static_params_zip) if getattr(args, "static_params_zip", "") else None
+    if static_params_zip is not None and not filesystem_path(static_params_zip).is_file():
+        raise ValueError(f"--static-params-zip not found: {static_params_zip}")
 
     batch_dir = Path(args.output_root) / "online-linked" / args.legacy_run_id
     check_directory_io(batch_dir)
@@ -103,6 +107,9 @@ def run_online_linked(args: argparse.Namespace) -> int:
         "budgets": [max_seconds, hard_seconds, max_versions, hard_versions,
                     max_candidates, hard_max_candidates, campaign_seconds, hard_campaign_seconds],
     }
+    if static_params_zip is not None:
+        # Only when on, so checkpoints from before the option still resume with it off.
+        context["static_params_zip_hash"] = hashlib.sha256(filesystem_path(static_params_zip).read_bytes()).hexdigest()
     resume = bool(getattr(args, "resume", False))
     include_tokened_flat = False  # set on resume, from the saved checkpoint
     purge_only = bool(getattr(args, "purge_only", False))
@@ -473,6 +480,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 parallel_seconds=getattr(args, "parallel_seconds", 240),
                 finding_run_token=batch_state["finding_run_token"],
                 include_tokened_flat=include_tokened_flat,
+                static_params_zip=static_params_zip,
             )
             candidate_record["state_path"] = str(coordinator.state_path)
             checkpoint()
@@ -629,6 +637,11 @@ def run_online_linked(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"EXPORT_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    if static_params_zip is not None:
+        try:
+            write_static_params_report(batch_state_path, static_params_zip)
+        except Exception as exc:
+            print(f"STATIC_PARAMS_REPORT_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
     print(f"Online-linked batch state: {batch_state_path}")
     print(f"Online-linked campaign status: {batch_state['campaign_status']}")
     print(f"Online-linked candidates: {len(batch_state['candidates'])}")
@@ -687,6 +700,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
                         help="With --resume: retry pending/failed tmpfs purges (60 s each, outside the campaign budget), then exit")
     parser.add_argument("--sync-registry", action="store_true")
     parser.add_argument("--runtime-cookie-probes", action="store_true")
+    parser.add_argument("--static-params-zip", default="",
+                        help="Plugin ZIP whose AJAX callback source proposes branch values Zend then verifies (default: off)")
     parser.add_argument("--service", default="fuzzer-wordpress-plugin")
     return parser
 

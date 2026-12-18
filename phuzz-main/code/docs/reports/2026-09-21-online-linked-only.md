@@ -37,7 +37,7 @@ The first runtime attempt was invalidated when the abbreviation regression test 
 1. Public wrapper, no Mode or UseZendDiscovery flag: `hookphuzz-online-discovery-fixture-20260921T004547Z`. Bootstrap, runtime seed export, registry initialization and v0 replay succeeded; exact callback reached. With 20 seconds per candidate and one candidate, it ended BOUNDED_ONLINE_COMPLETE/BUDGET_EXPIRED and exported zero final configs. This is bounded lifecycle proof, not Pass2 proof.
 2. Fresh snapshot from that public run, unchanged seeds/registry, 90-second candidate budget, short output/config roots and a process-local Compose bind: `only-1789926439`. v0 replay_only advanced to v1 fuzzing_ready; **Pass2 accepted=1,total=1**; one final config was byte-identical to verified v1. Both workers stopped and terminal status was BOUNDED_ONLINE_COMPLETE/BUDGET_EXPIRED. No vulnerability is claimed.
 
-Proof root: `C:\Users\chuda\.codex\tmp\only-1789926439`.
+Proof root: `C:\Users\user\.codex\tmp\only-1789926439`.
 Candidate state: `online-linked/ead84234906713b2/state.json`.
 Batch state/final configs: `online-linked/only-1789926439/`.
 Logs: `.git/online-linked-separation/only-public-docker-clean.log`, `only-short-docker.log`, `only-full-final.log`.

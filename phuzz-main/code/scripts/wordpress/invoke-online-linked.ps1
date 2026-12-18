@@ -39,6 +39,7 @@ function Invoke-OnlineLinked {
         [int]$OnlineParallelNodes = 10,
         [int]$OnlineParallelSeconds = 240,
         [int]$OnlineKeepRuntimeArtifacts = 0,
+        [string]$OnlineStaticParamsZip = "",
         [bool]$OnlineComparePrompt = $false,
         [string]$OnlineCompareReferencesDir = "",
         [string]$PhuzzOldConfigsDir = "",
@@ -75,6 +76,9 @@ function Invoke-OnlineLinked {
     }
     if ($OnlineKeepRuntimeArtifacts -eq 1) {
         $onlineLinkedArgs += "--keep-runtime-artifacts"
+    }
+    if ($OnlineStaticParamsZip) {
+        $onlineLinkedArgs += @("--static-params-zip", $OnlineStaticParamsZip)
     }
 
     $previousComposeFile = $env:COMPOSE_FILE

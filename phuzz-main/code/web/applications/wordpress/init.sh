@@ -47,6 +47,8 @@ export HOME=/tmp
 ./wp-cli.phar plugin auto-updates disable --all
 # The database outlives this container, so reset the theme a previous plugin or run left behind.
 ./wp-cli.phar ${theme_command} --skip-plugins
+# Same for active plugins: their files are gone, but WordPress would still look for them on every request.
+./wp-cli.phar option update active_plugins '[]' --format=json --skip-plugins
 
 # Download plugins via:  wget https://downloads.wordpress.org/plugin/<plugins-slug>.<version>.zip 
 

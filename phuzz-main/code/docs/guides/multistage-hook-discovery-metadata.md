@@ -242,13 +242,13 @@ Added or updated tests:
 Focused verification commands:
 
 ```powershell
-cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
+cd C:\Users\user\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
 python -m unittest discover -s tests -p "test_entry_classifier.py"
 python -m unittest discover -s tests -p "test_bootstrap_entry_discovery.py"
 python -m unittest discover -s tests -p "test_seed_validator.py"
 python -m unittest discover -s tests -p "test_uopz_multistage_metadata_contract.py"
 
-cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook
+cd C:\Users\user\Desktop\Phuzz-hook
 php -l phuzz-main\code\web\instrumentation\hook_coverage\uopz_hook_wp.php
 ```
 

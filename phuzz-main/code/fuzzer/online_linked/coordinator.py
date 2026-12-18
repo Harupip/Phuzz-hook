@@ -41,7 +41,12 @@ from online_linked.coordination.gate_runner import GateRunner
 from online_linked.coordination.parallel_runner import ParallelRunner, checkpoint_parallel_cleanup_pending
 from online_linked.coordination.replay_artifacts import save_replay_artifacts
 from online_linked.coordination.pending_candidates import failed_batch_parameters
-from online_linked.coordination.probe_config import flipped_guard_keys, published_numeric_retry_fields
+from online_linked.coordination.probe_config import (
+    branch_field_values,
+    flipped_guard_keys,
+    publish_branch_values,
+    published_numeric_retry_fields,
+)
 from online_linked.coordination.probe_runner import ProbeRunner
 from online_linked.coordination.probe_results import (
     ajax_branch_continuation,
@@ -177,6 +182,7 @@ class OnlineLinkedCoordinator:
         parallel_seconds: int = 240,
         finding_run_token: str | None = None,
         include_tokened_flat: bool = False,
+        static_params_zip: Path | None = None,
     ) -> None:
         if type(max_seconds) is not int or type(max_versions) is not int:
             raise ValueError("initial candidate budgets must be positive integers")
@@ -224,6 +230,8 @@ class OnlineLinkedCoordinator:
         self._budget_started_at: float | None = None
         self._elapsed_seconds = 0.0
         self.runtime_cookie_probes = bool(runtime_cookie_probes)
+        # The plugin ZIP whose callback source proposes branch values; None leaves discovery unchanged.
+        self.static_params_zip = Path(static_params_zip) if static_params_zip is not None else None
         self.service = service
         self.run_command = run_command
         self.list_artifacts = list_artifacts
@@ -1158,17 +1166,21 @@ class OnlineLinkedCoordinator:
                 base_evidence, *(evidence_by_parameter.values() if isinstance(evidence_by_parameter, Mapping) else []),
             ]
             flipped_keys = flipped_guard_keys([parent, *evidence_sources])
+            branches = branch_field_values(parent, evidence_sources)
+            # A new branch value is progress: compare the request as it will be published, seeds included.
+            request_view = copy.deepcopy(child_config)
+            publish_branch_values(request_view, branches)
             new_flips = [key for key in flipped_keys if key not in flipped_guard_keys([parent])]
             # The request key hides fuzzable values, so a child that only changes the value flipping a
             # function guard looks like its parent: that flip is progress unless a matching version has it too.
             if not new_flips:
-                duplicates = [self._published_config_with_same_request(child_config, duplicate_parameters)]
+                duplicates = [self._published_config_with_same_request(request_view, duplicate_parameters)]
             else:
                 # Every match is checked: the first one is usually an ancestor without the new keys.
                 duplicates = [
                     version for version in self.state.get("versions", [])
                     if isinstance(version, Mapping) and published_config_with_same_request(
-                        child_config, duplicate_parameters, versions=[version],
+                        request_view, duplicate_parameters, versions=[version],
                     ) is not None
                 ]
             if any(
@@ -1186,6 +1198,7 @@ class OnlineLinkedCoordinator:
             _replace_fuzzable_values_with_placeholder(
                 child_config, frozenset((field["bucket"], field["name"]) for field in retry_fields),
             )
+            publish_branch_values(child_config, branches)
             child_path = self._write_config(next_version, child_config)
             child = self._new_version(
                 next_version, child_config, child_path, parent, discovery["event_id"],
@@ -1197,6 +1210,8 @@ class OnlineLinkedCoordinator:
                 child["numeric_retry_fields"] = retry_fields
             if flipped_keys:
                 child["flipped_guard_keys"] = flipped_keys
+            if branches:
+                child["branch_values"] = branches
             child["discovery_payload_hash"] = _request_payload_hash(evidence.get("request"))
             # parameter_replay_v1 covers discovery while a worker fuzzes; descendants keep their batch's origin.
             child["evidence_origin"] = str(

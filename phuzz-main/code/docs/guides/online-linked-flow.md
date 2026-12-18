@@ -171,6 +171,16 @@ Khi bật, chỉ COOKIE có runtime access được gán đúng callback và req
 
 Giá trị cookie do setup quản lý, nhất là login cookie, không được lấy từ artifact để fuzz hoặc ghi đè. Exporter/request preparation vẫn gửi cookie qua bucket riêng; verifier kiểm tra membership tên cookie cùng callback, raw read và exact artifact IDs. Wrapper PowerShell chưa đổi; cờ được truyền ở coordinator online-linked.
 
+### Gợi ý param tĩnh cho AJAX (opt-in, 2026-12-17)
+
+Bật bằng `ONLINE_STATIC_PARAMS=1`, `-OnlineStaticParams 1` hoặc `--static-params-zip <plugin.zip>`; mặc định tắt và khi tắt, request, version và config y như cũ. Thiết kế: [2026-12-17-static-param-hints-design.md](../../../../docs/superpowers/specs/2026-12-17-static-param-hints-design.md).
+
+- Với mỗi callback `wp_ajax_*`, `online_linked/static_params.py` đọc thân callback thẳng từ ZIP plugin (file và dòng bắt đầu lấy từ metadata của config) và liệt kê các chỗ đọc `$_GET`/`$_POST`/`$_REQUEST` có tên cố định. So với trace Zend của chính callback, mỗi param thuộc một trong ba trạng thái: **confirmed** (có trong config), **touched** (Zend thấy đọc/`isset`/`empty` nhưng chưa nhận) và **untouched** (Zend chưa thấy).
+- Chỉ param **untouched** mới sinh probe. Stage `STATIC_BRANCH` (sau `FUNCTION_GUARD` và `NUMERIC_RETRY`) lấy allowlist của guard `in_array` trong trace, chọn giá trị nằm gần nhất phía trên chỗ đọc và gửi giá trị đó; tối đa 6 probe mỗi vòng, mỗi giá trị một lần mỗi candidate. Probe chỉ được nhận khi Zend thấy callback đọc một param mới (nếu không thì `STATIC_BRANCH_NO_NEW_PARAMETER`). Tên tĩnh không bao giờ tự vào config.
+- Version nhận được publish mọi giá trị nhánh đã chứng minh dưới dạng `seeds` (ví dụ `request: [use_license, payment, register]`) để fuzz vẫn đi qua mọi nhánh; replay chỉ gửi một giá trị.
+- Kết quả ghi ở `static-params.json` cạnh `batch-state.json`: từng callback, ba nhóm param, dòng code, giá trị đã thử và trạng thái (`accepted`, `rejected`, `not_sent`), `NO_ALLOWLIST_VALUE` hoặc `SOURCE_NOT_FOUND` (callback của core, theme hoặc plugin khác).
+- Giới hạn: quét bằng regex, không đi vào hàm con; bỏ qua chuỗi version từ `worker_poll`; resume chỉ được khi bật/tắt và nội dung ZIP giống lần chạy đầu.
+
 ### Queue probe và provenance của evidence
 
 Khi một probe chưa đủ điều kiện admission nhưng đã có artifact correlate được, coordinator giữ outcome `pending` gồm `candidate`, convergence report và evidence nguồn. Mỗi queue item có bản sao riêng; không dùng report hoặc request/Zend evidence của probe cuối cho các candidate trước đó.
@@ -271,6 +281,7 @@ pwsh -NoProfile -File .\phuzz.ps1 -PluginSlug nmedia-user-file-uploader -OnlineT
 - Initial queue được dedupe theo identity. Effective candidate capacity = `min(hard_max_candidates, max(initial_max_candidates, initial_queue_size))`; 60 candidate đã biết với initial 32/hard 128 có đủ 60 slots, không nhận thêm time/progress credit chỉ vì đã có trong seed.
 - Progress được xác minh và dedupe có thể tăng thời gian/version/candidate slots, tối đa hard cap. Duplicate callback/retry không mua thêm budget. AJAX (kể cả nopriv) được ưu tiên bằng stable sort trước mỗi lần lấy queue item.
 - `StopOnVulnCount` / `HOOKPHUZZ_STOP_ON_VULN`: `0` không dừng theo số finding; các budget và gate khác vẫn hiệu lực.
+- `OnlineStaticParams` / `ONLINE_STATIC_PARAMS`: `1` dùng ZIP của plugin đang chạy để gợi ý giá trị nhánh cho AJAX (mục "Gợi ý param tĩnh cho AJAX"); mặc định `0`.
 - Không admit evidence/trial/gate đến sau deadline. Replay child diễn ra khi parent còn chạy; chỉ sau callback baseline đạt mới dừng parent và start child nếu còn ngân sách.
 - Các lệnh Docker đang thực thi và cleanup vẫn có timeout riêng; thời gian thực tổng cộng có thể vượt ngân sách fuzz. Không coi `60` là giới hạn wall-clock cứng cho toàn lệnh.
 - Coordinator dừng candidate khi nhận exit code `1337 % 256 = 57`. Batch hiện tiếp tục candidate khác; cần kiểm chứng marker vulnerability giữa các candidate trước khi coi từng kết quả là phát hiện độc lập.

@@ -21,6 +21,7 @@ from online_linked.coordination.probe_config import (
     flipped_guard_keys,
     load_correlated_probe_artifacts,
     numeric_retry_fields,
+    static_branch_fields,
     probe_paths,
     probe_request_row,
     probe_runtime_metadata,
@@ -723,6 +724,10 @@ class ProbeRunner:
         if retry_fields:
             # Children built from this request keep these values in the published config.
             probe_evidence["numeric_retry_fields"] = retry_fields
+        branch_fields = static_branch_fields(evidence, probe)
+        if branch_fields:
+            # Children built from this request publish every proven value of these fields as seeds.
+            probe_evidence["static_branch_fields"] = branch_fields
         guard_key = probe.get("guard_key")
         # Only a guard this trace really flipped is recorded: a probe accepted for a new field alone
         # leaves its guard open to a later round.
@@ -760,6 +765,11 @@ class ProbeRunner:
             all_probe_parameters.extend(observed_parameters)
         if not all_probe_parameters:
             return self._finish_probe_failure(parent, evidence, attempt, "PROBE_NO_CORRELATED_READ", deadline)
+        if probe.get("static_branch") is True and not reveals_unknown_parameter(
+            all_probe_parameters, parent.get("known_parameters"),
+        ):
+            # A static hint is a guess: only a read the version lacks shows the value reached another branch.
+            return self._finish_probe_failure(parent, evidence, attempt, "STATIC_BRANCH_NO_NEW_PARAMETER", deadline)
         if probe.get("probe_value") is not None and (
             probe.get("guard_ambiguous") is True
             or not reveals_unknown_parameter(all_probe_parameters, parent.get("known_parameters"))
@@ -812,6 +822,11 @@ class ProbeRunner:
         for item in admitted:
             key = json.dumps([parent.get("callback_id"), _parameter_key(item)])
             self._host._extend_progress_budget("verified_parameter", key)
+        if probe.get("static_branch") is True:
+            # The value-only child this branch needs costs a version its new reads have not credited yet.
+            self._host._extend_progress_budget("static_branch", json.dumps([
+                parent.get("callback_id"), _parameter_key(probe), str(probe.get("probe_value")),
+            ]))
         if method_transition:
             probe_result = dict(probe_result)
             # Materialize the request just replayed, never its prospective probes.

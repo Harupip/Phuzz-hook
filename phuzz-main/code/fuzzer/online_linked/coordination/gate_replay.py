@@ -188,37 +188,28 @@ def _path_parameter_name(path: list[Any]) -> str:
     return path[0] + "".join(f"[{part}]" for part in path[1:])
 
 
-def function_guard_retry_candidates(
-    known_parameters: Any, config: Mapping[str, Any], evidence: Mapping[str, Any], flipped_guard_keys: list,
-) -> list[dict[str, Any]]:
-    """Return probes that send a value expected to flip a function guard this replay trace hit.
+def _guarded_known_fields(
+    known_parameters: Any, config: Mapping[str, Any], evidence: Mapping[str, Any],
+):
+    """Yield ``(event, path, parameter)`` for each attributed FUNCTION_GUARD on a known field this request sends.
 
-    Each candidate is the known field row plus ``probe_value``, ``guard_key`` and ``expected_result``.
-    An ambiguous value-match event gives one guard per candidate path, even when it lists one path
-    (cross-source matches are dropped); ``guard_ambiguous`` marks those, and only a probe that flips
-    the guard says which field reached the call. Guards already flipped in this version chain are never flipped back.
-    Fields are filtered like ``numeric_retry_candidates``: sent, fuzzable, never security or fixed fields.
+    The field must be fuzzable in ``config``, never a security field, and belong to the guard's callback.
     """
     zend = evidence.get("zend")
     events = zend.get("comparison_events") if isinstance(zend, Mapping) else None
     request = evidence.get("request")
     params = request.get("request_params") if isinstance(request, Mapping) else None
     params = params if isinstance(params, Mapping) else {}
-    flipped = [list(key) for key in flipped_guard_keys or [] if isinstance(key, (list, tuple))]
     known = {
         (str(parameter.get("name") or ""), str(parameter.get("source") or "").upper()): parameter
         for parameter in (known_parameters if isinstance(known_parameters, list) else [])
         if isinstance(parameter, Mapping) and parameter.get("fuzzable") is True
     }
-    guards: list[tuple[list[Any], Mapping[str, Any], list[dict[str, Any]]]] = []
     for event in events if isinstance(events, list) else []:
         if not isinstance(event, Mapping) or event.get("opcode") != "FUNCTION_GUARD":
             continue
         context = event.get("callback_context")
         if not isinstance(context, Mapping) or context.get("attributed") is not True:
-            continue
-        values = function_guard_candidates(event)
-        if not values:
             continue
         for path in function_guard_paths(event):
             name = _path_parameter_name(path)
@@ -238,13 +229,33 @@ def function_guard_retry_candidates(
             found, value = _sent_value(params.get(section_name), name)
             if not found or isinstance(value, (Mapping, list, bool)) or value is None:
                 continue
-            key = function_guard_key(event, path)
-            if key in flipped or any(key == seen for seen, _, _ in guards):
-                continue
-            # A path taken from candidate_paths is a guess even when it is the only one listed.
-            ambiguous = event.get("link") == "value_match_ambiguous" or path is not event.get("path")
-            row = {**dict(parameter), "guard_ambiguous": ambiguous}
-            guards.append((key, row, values[:FUNCTION_GUARD_MAX_PER_GUARD]))
+            yield event, path, parameter
+
+
+def function_guard_retry_candidates(
+    known_parameters: Any, config: Mapping[str, Any], evidence: Mapping[str, Any], flipped_guard_keys: list,
+) -> list[dict[str, Any]]:
+    """Return probes that send a value expected to flip a function guard this replay trace hit.
+
+    Each candidate is the known field row plus ``probe_value``, ``guard_key`` and ``expected_result``.
+    An ambiguous value-match event gives one guard per candidate path, even when it lists one path
+    (cross-source matches are dropped); ``guard_ambiguous`` marks those, and only a probe that flips
+    the guard says which field reached the call. Guards already flipped in this version chain are never flipped back.
+    Fields are filtered like ``numeric_retry_candidates``: sent, fuzzable, never security or fixed fields.
+    """
+    flipped = [list(key) for key in flipped_guard_keys or [] if isinstance(key, (list, tuple))]
+    guards: list[tuple[list[Any], Mapping[str, Any], list[dict[str, Any]]]] = []
+    for event, path, parameter in _guarded_known_fields(known_parameters, config, evidence):
+        values = function_guard_candidates(event)
+        if not values:
+            continue
+        key = function_guard_key(event, path)
+        if key in flipped or any(key == seen for seen, _, _ in guards):
+            continue
+        # A path taken from candidate_paths is a guess even when it is the only one listed.
+        ambiguous = event.get("link") == "value_match_ambiguous" or path is not event.get("path")
+        row = {**dict(parameter), "guard_ambiguous": ambiguous}
+        guards.append((key, row, values[:FUNCTION_GUARD_MAX_PER_GUARD]))
     candidates: list[dict[str, Any]] = []
     # Breadth first: every guard gets its first value before any guard gets a second.
     for rank in range(FUNCTION_GUARD_MAX_PER_GUARD):
@@ -258,6 +269,59 @@ def function_guard_retry_candidates(
                     "guard_key": key,
                     "expected_result": values[rank]["expected_result"],
                 })
+    return candidates
+
+
+def in_array_allowlist(event: Mapping[str, Any], path: Any) -> list[str]:
+    """String values of an in_array guard tied to one input (provenance or value_match on its own path).
+
+    An ambiguous value match, or a path taken from candidate_paths, may name the wrong field: no values.
+    """
+    if (
+        not isinstance(event, Mapping) or event.get("opcode") != "FUNCTION_GUARD"
+        or str(event.get("function") or "").lower() != "in_array"
+        or event.get("link") == "value_match_ambiguous" or path is not event.get("path")
+    ):
+        return []
+    return [value for value in event.get("allowed_values") or [] if isinstance(value, str)]
+
+
+def static_branch_candidates(
+    known_parameters: Any, config: Mapping[str, Any], evidence: Mapping[str, Any], source: Any,
+    untouched: list, tried: set,
+) -> list[dict[str, Any]]:
+    """Return probes that send the allowlist value static code puts above a read Zend never saw.
+
+    Only in_array guards tied to one input qualify (``in_array_allowlist``): their ``allowed_values``
+    are the branch values. Guards already flipped are kept, since a second value of a passed allowlist is exactly
+    what reaches another branch. ``tried`` holds ``(SOURCE, name, value)`` already sent in this candidate.
+    """
+    from online_linked.static_params import nearest_branch_values  # static_params imports this module
+
+    allowlists: dict[tuple[str, str], tuple[list[Any], Mapping[str, Any], list[str]]] = {}
+    for event, path, parameter in _guarded_known_fields(known_parameters, config, evidence):
+        values = in_array_allowlist(event, path)
+        if not values:
+            continue
+        field = (str(parameter.get("source") or "").upper(), str(parameter.get("name")))
+        key, row, allowed = allowlists.setdefault(field, (function_guard_key(event, path), parameter, []))
+        allowed.extend(value for value in values if value not in allowed)
+    candidates: list[dict[str, Any]] = []
+    lists = {field: allowed for field, (_, _, allowed) in allowlists.items()}
+    for site in untouched:
+        for (source_name, name), value in nearest_branch_values(source, site.get("lines") or [], lists):
+            key, parameter, _ = allowlists[(source_name, name)]
+            if (source_name, name, value) in tried or any(
+                candidate["name"] == name and candidate["probe_value"] == value for candidate in candidates
+            ) or len(candidates) >= FUNCTION_GUARD_MAX_PER_ROUND:
+                continue
+            candidates.append({
+                **dict(parameter),
+                "request_id": evidence.get("request_id"),
+                "run_id": evidence.get("worker_run_id") or evidence.get("run_id"),
+                "probe_value": value, "guard_key": key, "expected_result": True,
+                "guard_ambiguous": False, "static_branch": True,
+            })
     return candidates
 
 

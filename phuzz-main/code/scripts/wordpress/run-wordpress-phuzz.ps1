@@ -33,6 +33,8 @@ param(
     [int]$OnlineParallelSeconds,
     [ValidateRange(0, 1)]
     [int]$OnlineKeepRuntimeArtifacts,
+    [ValidateRange(0, 1)]
+    [int]$OnlineStaticParams,
     [ValidateRange(0, 100000)]
     [int]$StopOnVulnCount
 )
@@ -58,6 +60,7 @@ $OnlineParallel = $runtimeSettings["OnlineParallel"]
 $OnlineParallelNodes = $runtimeSettings["OnlineParallelNodes"]
 $OnlineParallelSeconds = $runtimeSettings["OnlineParallelSeconds"]
 $OnlineKeepRuntimeArtifacts = $runtimeSettings["OnlineKeepRuntimeArtifacts"]
+$OnlineStaticParams = $runtimeSettings["OnlineStaticParams"]
 $StopOnVulnCount = $runtimeSettings["StopOnVulnCount"]
 $pluginScript = Join-Path $scriptRoot "web\applications\wordpress\_plugins\download-plugins.ps1"
 $fuzzerService = "fuzzer-wordpress-plugin"
@@ -305,22 +308,35 @@ function Invoke-ZendAdminAjaxBootstrap {
     # Only admin-ajax.php sets DOING_AJAX and then fires admin_init, so plugins that register
     # wp_ajax_* hooks only for AJAX requests do it here. The unknown action ends with 400 "0".
     $endpoint = "$Url/wp-admin/admin-ajax.php"
-    $statusCode = $null
-    try {
-        $response = Invoke-WebRequest `
-            -Uri $endpoint `
-            -Method Post `
-            -Body @{ action = "hookphuzz_registry_probe" } `
-            -UseBasicParsing `
-            -TimeoutSec 30
-        $statusCode = [int]$response.StatusCode
-    } catch {
-        if ($_.Exception.Response) {
-            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
+    # A freshly activated plugin may redirect the first requests to its welcome pages and exit inside
+    # admin_init. Following it skips the hooks (and http://web/ is unknown here), so send the probe again.
+    foreach ($attempt in 1..6) {
+        $statusCode = $null
+        try {
+            $response = Invoke-WebRequest `
+                -Uri $endpoint `
+                -Method Post `
+                -Body @{ action = "hookphuzz_registry_probe" } `
+                -UseBasicParsing `
+                -MaximumRedirection 0 `
+                -ErrorAction SilentlyContinue `
+                -TimeoutSec 30
+            $statusCode = [int]$response.StatusCode
+        } catch {
+            if ($_.Exception.Response) {
+                try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
+            }
+            if ($null -eq $statusCode) {
+                throw "Zend admin-ajax bootstrap failed for ${endpoint}: $($_.Exception.Message)"
+            }
         }
-        if ($null -eq $statusCode) {
-            throw "Zend admin-ajax bootstrap failed for ${endpoint}: $($_.Exception.Message)"
+        if ($statusCode -lt 300 -or $statusCode -ge 400) {
+            break
         }
+    }
+    if ($statusCode -ge 300 -and $statusCode -lt 400) {
+        Write-Warning "Zend admin-ajax bootstrap still got a redirect (status=$statusCode) from ${endpoint} after $attempt requests; hooks registered after the redirect are missing from the registry."
+        return
     }
     if ($statusCode -ge 500) {
         Write-Warning "Zend admin-ajax bootstrap got status=$statusCode from ${endpoint}; hooks a plugin registers after the error are missing from the registry."
@@ -997,6 +1013,7 @@ try {
         -OnlineParallelNodes $OnlineParallelNodes `
         -OnlineParallelSeconds $OnlineParallelSeconds `
         -OnlineKeepRuntimeArtifacts $OnlineKeepRuntimeArtifacts `
+        -OnlineStaticParamsZip $(if ($OnlineStaticParams -eq 1) { $requiredPlugin } else { "" }) `
         -OnlineComparePrompt $comparePrompt `
         -OnlineCompareReferencesDir $runtimeSettings["OnlineCompareReferencesDir"] `
         -PhuzzOldConfigsDir $phuzzOldConfigsDir `

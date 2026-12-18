@@ -55,4 +55,3 @@ def request_identity(config: NormalizedConfig) -> RequestIdentity:
     if fallback_endpoint is not None:
         return RequestIdentity("rest", config.methods, fallback_endpoint, None)
     return RequestIdentity("http", config.methods, config.target, None)
-

@@ -94,6 +94,52 @@ def published_numeric_retry_fields(
     return kept
 
 
+def static_branch_fields(
+    evidence: Mapping[str, Any], probe: Mapping[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Fields the evidence request sends with a static-branch value, plus a static-branch probe's own field."""
+    fields = {}
+    for field in evidence.get("static_branch_fields") or []:
+        if isinstance(field, Mapping):
+            fields[(str(field.get("bucket")), str(field.get("name")))] = str(field.get("value"))
+    if probe is not None and probe.get("static_branch") is True and probe.get("probe_value") is not None and (
+        _probe_value_section(probe)
+    ):
+        fields[(_probe_value_section(probe), str(probe.get("name")))] = str(probe["probe_value"])
+    return [{"bucket": bucket, "name": name, "value": value} for (bucket, name), value in fields.items()]
+
+
+def branch_field_values(
+    parent: Mapping[str, Any], evidence_sources: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Every value proven for a static-branch field in this chain, newest first.
+
+    A field enters only through a static-branch value; the value that opened its guard before that
+    (a function-guard or numeric retry recorded on the parent) is kept behind it.
+    """
+    branches: dict[tuple[str, str], list[str]] = {
+        (str(row.get("bucket")), str(row.get("name"))): [str(value) for value in row.get("values") or []]
+        for row in parent.get("branch_values") or [] if isinstance(row, Mapping)
+    }
+    earlier = {(field["bucket"], field["name"]): field["value"] for field in numeric_retry_fields(parent)}
+    for source in evidence_sources:
+        for field in static_branch_fields(source) if isinstance(source, Mapping) else []:
+            key = (field["bucket"], field["name"])
+            values = branches.get(key, [earlier[key]] if key in earlier else [])
+            branches[key] = [field["value"], *(value for value in values if value != field["value"])]
+    return [{"bucket": bucket, "name": name, "values": values} for (bucket, name), values in branches.items()]
+
+
+def publish_branch_values(config: dict[str, Any], branches: Sequence[Mapping[str, Any]]) -> None:
+    """Publish every proven branch value as the field's seeds, so the fuzz phase keeps reaching each branch."""
+    for branch in branches:
+        section = config.get(str(branch.get("bucket")))
+        for row in section.get("data") or [] if isinstance(section, dict) else []:
+            if isinstance(row, dict) and row.get("name") == branch.get("name"):
+                row.pop("value", None)
+                row["seeds"] = list(branch.get("values") or [])
+
+
 def flipped_guard_keys(sources: Sequence[Mapping[str, Any]]) -> list[list[Any]]:
     """The function-guard keys any of `sources` already flipped, first seen first."""
     keys: list[list[Any]] = []

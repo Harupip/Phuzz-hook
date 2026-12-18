@@ -32,6 +32,8 @@ param(
     [int]$OnlineParallelSeconds,
     [ValidateRange(0, 1)]
     [int]$OnlineKeepRuntimeArtifacts,
+    [ValidateRange(0, 1)]
+    [int]$OnlineStaticParams,
     [ValidateRange(0, 100000)]
     [int]$StopOnVulnCount,
     [switch]$DryRun,
@@ -74,6 +76,7 @@ Options:
   -OnlineParallelNodes <count>     Parallel nodes including the running worker (2-50). Default: 10.
   -OnlineParallelSeconds <seconds> Parallel phase length once all nodes run. Default: 240.
   -OnlineKeepRuntimeArtifacts <0|1> Keep finished candidates' tmpfs request/Zend artifacts. Default: 0.
+  -OnlineStaticParams <0|1>  Try allowlist values that static code puts above AJAX reads Zend never saw. Default: 0.
   -StopOnVulnCount <count>         Stop after this many findings; 0 keeps fuzzing.
   -UseZendDiscovery                Accepted for existing online-linked commands; always enabled.
   -NoFollowLogs                    Accepted for existing online-linked commands; campaigns are bounded.
@@ -163,6 +166,7 @@ $OnlineParallel = $runtimeSettings["OnlineParallel"]
 $OnlineParallelNodes = $runtimeSettings["OnlineParallelNodes"]
 $OnlineParallelSeconds = $runtimeSettings["OnlineParallelSeconds"]
 $OnlineKeepRuntimeArtifacts = $runtimeSettings["OnlineKeepRuntimeArtifacts"]
+$OnlineStaticParams = $runtimeSettings["OnlineStaticParams"]
 $StopOnVulnCount = $runtimeSettings["StopOnVulnCount"]
 
 if ($AllPlugins -and $PSBoundParameters.ContainsKey("PluginSlug")) {
@@ -218,6 +222,7 @@ $runnerParams["OnlineParallel"] = $OnlineParallel
 $runnerParams["OnlineParallelNodes"] = $OnlineParallelNodes
 $runnerParams["OnlineParallelSeconds"] = $OnlineParallelSeconds
 $runnerParams["OnlineKeepRuntimeArtifacts"] = $OnlineKeepRuntimeArtifacts
+$runnerParams["OnlineStaticParams"] = $OnlineStaticParams
 
 if ($AllPlugins) {
     $batchDirectory = if ($pluginZipDir) { $pluginZipDir } else { $pluginDir }

@@ -327,6 +327,20 @@ def _covers_version(new_config: dict, newer: dict, old_config: dict, older: dict
         (str(field.get("bucket")), str(field.get("name"))): field.get("value")
         for field in newer.get("numeric_retry_fields") or [] if isinstance(field, dict)
     }
+    # A static-branch field publishes seeds: an older row whose value those seeds keep is covered.
+    branch_values = {
+        (str(field.get("bucket")), str(field.get("name"))): list(field.get("values") or [])
+        for field in newer.get("branch_values") or [] if isinstance(field, dict)
+    }
+
+    def branch_covers(bucket: str, row: dict, item) -> bool:
+        seeds = branch_values.get((bucket, row["name"]))
+        if seeds is None or not isinstance(item, dict) or item.get("seeds") != seeds:
+            return False
+        old_values = [row["value"]] if "value" in row else row.get("seeds")
+        rest = {key: value for key, value in row.items() if key not in {"value", "seeds"}}
+        return (isinstance(old_values, list) and all(value == "fuzz" or value in seeds for value in old_values)
+                and config_hash(rest) == config_hash({k: v for k, v in item.items() if k not in {"value", "seeds"}}))
     if config_hash({k: v for k, v in old_config.items() if k not in buckets}) != config_hash({
         k: v for k, v in new_config.items() if k not in buckets
     }):
@@ -351,7 +365,7 @@ def _covers_version(new_config: dict, newer: dict, old_config: dict, older: dict
                         isinstance(item, dict) and (bucket, row["name"]) in retry_values
                         and item.get("value") == retry_values[(bucket, row["name"])]
                         and config_hash(row) == config_hash({**item, "value": row.get("value")})
-                    ) for item in new_rows)):
+                    ) or branch_covers(bucket, row, item) for item in new_rows)):
                 return False
             for policy in ("fixed", "fuzz"):
                 if [pattern for pattern in old.get(policy, []) if re.match(pattern, row["name"])] != [

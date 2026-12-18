@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import zipfile
 import time
 import unittest
 import urllib.error
@@ -707,7 +708,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         self, root: Path, *, guards=("cn_param", "cn_nonce"), nonce_callback="fixture_callback",
         probe_status=200, deadline=None, send_cost=0.0, version_cap=None, v2_replay_unread=(),
         send_cost_by_run_id=None, numeric_gates=None, evidence_origin=None, missing_status=None,
-        function_guards=None,
+        function_guards=None, static_source=None, static_zip_member="fixture/cb.php",
     ):
         """Cookie Notice shape: PHP evaluates isset(action, cn_param, cn_nonce) left to right
         and stops at the first absent field, so each request reveals one more guard.
@@ -720,8 +721,12 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         ``function_guards`` ({field: (allowed, behind[, options])}) adds, after the chain, a Cookie Law
         Info-shaped ``if (!in_array($_POST[field], allowed)) die;`` then reads ``behind`` (a known field
         read again there shows as a new read site). Options: ``checks`` (the field in_array really tests),
-        ``ambiguous`` (report only ``candidate_paths: [[field]]``, a value-match guess) and ``reveals``
-        ((value, names): sending that value in ``field`` reads ``names`` whatever the guard says)."""
+        ``ambiguous`` (report only ``candidate_paths: [[field]]``, a value-match guess), ``link`` (the link of
+        the single path, default ``provenance``) and ``reveals``
+        ((value, names): sending that value in ``field`` reads ``names`` whatever the guard says) and ``branches``
+        ({value: names}: sending that value reads only those ``names``, the branch it selects).
+        ``static_source`` is the callback's PHP (line 2 starts it), written to ``static_zip_member`` of a
+        plugin ZIP that becomes ``static_params_zip``."""
         log: list[str] = []
         coordinator, parent, _, _ = self.make_probe_context(root, log, names=("cn_param",))
         if version_cap is not None:
@@ -732,6 +737,12 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             "body": {"action": "fixture"}, "fixed_params": ["action"], "fuzzable_params": [],
             "input_params": [], "headers": {"Content-Type": "application/x-www-form-urlencoded"},
         })
+        if static_source is not None:
+            raw.update(source_file="/var/www/html/wp-content/plugins/fixture/cb.php", start_line=2)
+            plugin_zip = root / "fixture.zip"
+            with zipfile.ZipFile(plugin_zip, "w") as archive:
+                archive.writestr(static_zip_member, static_source)
+            coordinator.static_params_zip = plugin_zip
         parent.update(seed_item=raw, entrypoint_type="ajax", resolved_method="POST")
         Path(parent["config_path"]).write_text(json.dumps(build_config_for_seed_item(raw)[1]), encoding="utf-8")
         coordinator._reports["v0"] = {"suggested_seeds": [raw]}
@@ -768,7 +779,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                     continue
                 result = body[checks] in allowed
                 link = ({"link": "value_match_ambiguous", "candidate_paths": [[field]]} if options.get("ambiguous")
-                        else {"link": "provenance", "path": [field]})
+                        else {"link": options.get("link", "provenance"), "path": [field]})
                 guard_events.append({
                     "request_id": request_id, "callback": "fixture_callback", "opcode": "FUNCTION_GUARD",
                     "function": "in_array", "source": "POST", **link, "runtime_value": body[checks],
@@ -779,6 +790,8 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 reveal_value, reveal_names = options.get("reveals", (None, ()))
                 if body.get(field) == reveal_value:
                     walk(reveal_names)
+                if result and body[checks] in options.get("branches", {}):
+                    behind = options["branches"][body[checks]]
                 if result:
                     late_reads.extend(name for name in behind if name in touched)
                     passed = walk(tuple(name for name in behind if name not in touched))
@@ -1243,6 +1256,120 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                     self.assertEqual(guard_probe["status"], "accepted")
                     self.assertTrue(with_extra)
                     self.assertFalse([v for v in versions if v.get("flipped_guard_keys")])
+
+    BRANCH_PHP = """<?php
+function fixture_callback() {
+    $mode = $_POST['mode'];
+    if ( ! in_array( $mode, [ 'alpha', 'beta', 'gamma' ], true ) ) wp_die();
+    if ( $mode === 'alpha' ) {
+        save( $_POST['terms'], $_POST['email'] );
+    } elseif ( $mode === 'beta' ) {
+        save( $_POST['plan'], $_POST['method'] );
+    } elseif ( $mode === 'gamma' ) {
+        save( $_POST['license'] );
+    }
+}
+"""
+    BRANCHES = {"alpha": ("terms", "email"), "beta": ("plan", "method"), "gamma": ("license",)}
+
+    def _branch_campaign(self, root, *, branches=None, source=None, guard_options=None, **options):
+        options.setdefault("evidence_origin", "v0_gate")
+        options.setdefault("deadline", 100.0)
+        return self._guard_chain_campaign(
+            root, guards=("mode",), static_source=self.BRANCH_PHP if source is None else source,
+            function_guards={"mode": (("alpha", "beta", "gamma"), (),
+                                      {"branches": branches or self.BRANCHES, **(guard_options or {})})},
+            **options,
+        )
+
+    @staticmethod
+    def _all_discovery_reasons(coordinator):
+        return [event["reason"] for event in coordinator.state["events"]
+                if event.get("kind") == "REPLAY_GUARD_DISCOVERY" and event.get("status") == "PENDING"]
+
+    def test_static_branch_opens_every_branch_and_keeps_proven_values(self):
+        # cn_api_request shape: request=register passes in_array and the guard counts as flipped, so the
+        # use_license/payment fields are never read. Static code says which value reaches them; the fuzz
+        # phase must then keep every branch, or switching to payment stops fuzzing the register fields.
+        for deadline in (100.0, None):
+            with self.subTest(deadline=deadline), tempfile.TemporaryDirectory() as tmp:
+                coordinator, log, sends = self._branch_campaign(Path(tmp), deadline=deadline)
+                active = coordinator._version(coordinator._active_version)
+                self.assertTrue(active["replay_result"]["passed"])
+                self.assertEqual({p["name"] for p in active["known_parameters"]},
+                                 {"mode", "terms", "email", "plan", "method", "license"})
+                config = json.loads(Path(active["config_path"]).read_text(encoding="utf-8"))
+                row = next(r for r in config["body_params"]["data"] if r["name"] == "mode")
+                self.assertEqual(row, {"name": "mode", "seeds": ["gamma", "beta", "alpha"]})
+                self.assertIn("mode", config["body_params"]["fuzz"])
+                # The replay sends one value: the one it proves.
+                replay = json.loads(Path(active["replay_config_path"]).read_text(encoding="utf-8"))
+                self.assertEqual({r["name"]: r["value"] for r in replay["body_params"]["data"]}["mode"], "gamma")
+                self.assertIn("STATIC_BRANCH", self._all_discovery_reasons(coordinator))
+                self.assertEqual([e for e in coordinator.state["events"] if e.get("reason") == "NO_SEMANTIC_PROGRESS"], [])
+                self.assertEqual(log.count("worker_start"), 1)
+
+    def test_static_branch_uses_value_match_guards_but_not_ambiguous_ones(self):
+        # Real in_array guards behind sanitize_key() are linked by value_match (cn_api_request's request):
+        # one exact input, so its allowlist is usable. An ambiguous guess may name the wrong field.
+        for link, opened in (("value_match", True), ("ambiguous", False)):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as tmp:
+                guard_options = {"ambiguous": True} if link == "ambiguous" else {"link": link}
+                coordinator, log, sends = self._branch_campaign(Path(tmp), guard_options=guard_options)
+                known = {p["name"] for p in coordinator._version(coordinator._active_version)["known_parameters"]}
+                self.assertEqual("STATIC_BRANCH" in self._all_discovery_reasons(coordinator), opened)
+                self.assertEqual({"plan", "method", "license"} <= known, opened)
+
+    def test_static_name_is_never_admitted_without_a_zend_read(self):
+        # Static code also names ghost in the beta branch, but PHP never reads it: no request, no config.
+        source = self.BRANCH_PHP.replace("save( $_POST['plan'], $_POST['method'] );",
+                                         "save( $_POST['plan'], $_POST['method'], $_POST['ghost'] );")
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._branch_campaign(Path(tmp), source=source)
+            versions = coordinator.state["versions"]
+            self.assertIn("plan", {p["name"] for p in coordinator._version(coordinator._active_version)["known_parameters"]})
+            self.assertNotIn("ghost", json.dumps([v.get("known_parameters") or [] for v in versions]))
+            self.assertTrue(all("ghost" not in send["body"] for send in sends))
+
+    def test_branch_without_new_parameter_is_rejected_once(self):
+        # The code says beta and gamma read more fields, but this PHP reads nothing new there: a value that
+        # reveals nothing is not a version, and it is not sent again in a later round.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._branch_campaign(Path(tmp), branches={"alpha": ("terms", "email")})
+            self.assertEqual(self._probe_values(sends, "mode").count("beta"), 1)
+            self.assertEqual(self._probe_values(sends, "mode").count("gamma"), 1)
+            rejected = [event["reason"] for event in coordinator.state["events"]
+                        if event.get("kind") == "PARAMETER_PROBE" and event.get("status") == "REJECTED"]
+            self.assertIn("STATIC_BRANCH_NO_NEW_PARAMETER", rejected)
+            self.assertFalse([v for v in coordinator.state["versions"] if "branch_values" in v])
+
+    def test_no_static_probe_when_nothing_is_untouched_or_option_is_off(self):
+        only_alpha = self.BRANCH_PHP.replace("save( $_POST['plan'], $_POST['method'] );", "").replace(
+            "save( $_POST['license'] );", "")
+        sends_by_case = {}
+        for case, options in (("nothing untouched", {"source": only_alpha}),
+                              ("option off", {"static_source_off": True}),
+                              ("callback not in zip", {"static_zip_member": "fixture/other.php"})):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                if options.pop("static_source_off", False):
+                    coordinator, log, sends = self._guard_chain_campaign(
+                        Path(tmp), guards=("mode",), evidence_origin="v0_gate", deadline=100.0,
+                        function_guards={"mode": (("alpha", "beta", "gamma"), (), {"branches": self.BRANCHES})})
+                else:
+                    coordinator, log, sends = self._branch_campaign(Path(tmp), **options)
+                self.assertNotIn("STATIC_BRANCH", self._all_discovery_reasons(coordinator))
+                self.assertFalse([v for v in coordinator.state["versions"] if "branch_values" in v])
+                sends_by_case[case] = [(send["run_id"], send["body"]) for send in sends]
+        # Without the callback's file the run is exactly the run without the option.
+        self.assertEqual(sends_by_case["callback not in zip"], sends_by_case["option off"])
+
+    def test_static_branch_skips_worker_poll_chains(self):
+        # A worker_poll chain must prove every field new over the running worker in its last replay;
+        # the new branch no longer reads terms/email, so a switch would only add a rejected version.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._branch_campaign(Path(tmp), evidence_origin=None)
+            self.assertNotIn("STATIC_BRANCH", self._all_discovery_reasons(coordinator))
+            self.assertFalse([v for v in coordinator.state["versions"] if v.get("status") == "replay_failed"])
 
     def test_numeric_retry_does_not_overwrite_function_guard_value(self):
         # v2 sends mode=alpha, a non-number its replay reads: a "1" retry would send a value the

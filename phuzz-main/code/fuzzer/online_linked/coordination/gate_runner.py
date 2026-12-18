@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import zipfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
@@ -26,6 +27,7 @@ from online_linked.coordination.gate_replay import (
     guard_replay_summary,
     load_gate_evidence,
     numeric_retry_candidates,
+    static_branch_candidates,
     unsent_guard_probes,
 )
 from online_linked.coordination.request_matching import _parameter_key, _safe_parameter_identity
@@ -54,6 +56,7 @@ class GateHost(Protocol):
     list_targets_fn: Callable[..., list[dict[str, Any]]]
     config_root: Path
     run_dir: Path
+    static_params_zip: Path | None
     plugin_slug: str
     legacy_run_id: str
     runtime_cookie_probes: bool
@@ -284,8 +287,9 @@ class GateRunner:
                     if isinstance(row, Mapping) and row.get("method_probe") is True
                 ][:1]
                 reason = "METHOD_TRANSITION"
-            # Without a guard to probe, a sent value is retried: function-guard values, then "1".
-            stages = [reason] if probes else ["FUNCTION_GUARD", "NUMERIC_RETRY"]
+            # Without a guard to probe, a sent value is retried: function-guard values, then "1", then the
+            # allowlist values static code puts above a read Zend never saw.
+            stages = [reason] if probes else ["FUNCTION_GUARD", "NUMERIC_RETRY", "STATIC_BRANCH"]
             next_child, sent, unavailable = None, False, False
             for stage in stages:
                 if sent and (
@@ -293,13 +297,14 @@ class GateRunner:
                     or (deadline is not None and self._host.clock() >= deadline)
                 ):
                     break
-                if stage in {"FUNCTION_GUARD", "NUMERIC_RETRY"}:
+                if stage in {"FUNCTION_GUARD", "NUMERIC_RETRY", "STATIC_BRANCH"}:
                     try:
                         numeric_seeds, probes = (
                             self.function_guard_probes(current, evidence, raw_report) if stage == "FUNCTION_GUARD"
                             else self.numeric_retry_probes(current, evidence, raw_report, result)
+                            if stage == "NUMERIC_RETRY" else self.static_branch_probes(current, evidence, raw_report)
                         )
-                    except (OSError, ValueError) as exc:
+                    except (OSError, ValueError, zipfile.BadZipFile) as exc:
                         self._host._record_event({
                             "kind": "REPLAY_GUARD_DISCOVERY", "status": "REJECTED", "reason": f"{stage}_UNAVAILABLE",
                             "version": version_name, "request_id": evidence.get("request_id"), "detail": str(exc),
@@ -434,6 +439,39 @@ class GateRunner:
         candidates = function_guard_retry_candidates(
             current.get("known_parameters"), config, evidence, list(current.get("flipped_guard_keys") or []),
         )
+        return self._guard_value_probes(raw_report, candidates)
+
+    def static_branch_probes(
+        self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Materialize one probe per allowlist value that static code puts above an untouched read (spec 2026-12-17)."""
+        from online_linked.static_params import classify_sites, load_callback_source, static_read_sites, touched_inputs
+
+        # A worker_poll chain must prove every new field in its last replay; a new branch stops reading the old ones.
+        if self._host.static_params_zip is None or current.get("evidence_origin", "worker_poll") == "worker_poll":
+            return None, []
+        config_path = Path(str(current["config_path"]))
+        config = json.loads(filesystem_path(config_path).read_text(encoding="utf-8-sig"))
+        metadata = config.get("metadata") if isinstance(config.get("metadata"), Mapping) else {}
+        source = load_callback_source(self._host.static_params_zip, self._host.plugin_slug, metadata)
+        if source is None:
+            return None, []
+        touched = touched_inputs(self._host.run_dir, str(metadata.get("callback_repr") or ""))
+        untouched = classify_sites(static_read_sites(source), config_path, touched)["untouched"]
+        tried = {
+            (str(candidate.get("source") or "").upper(), str(candidate.get("name")), str(candidate["probe_value"]))
+            for attempt in self._host.state.get("probe_attempts", [])
+            if isinstance(candidate := attempt.get("candidate"), Mapping) and candidate.get("probe_value") is not None
+        }
+        candidates = static_branch_candidates(
+            current.get("known_parameters"), config, evidence, source, untouched, tried,
+        )
+        return self._guard_value_probes(raw_report, candidates)
+
+    def _guard_value_probes(
+        self, raw_report: Mapping[str, Any], candidates: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """One probe seed per field; each candidate's value is applied to the probe config on its own."""
         if not candidates:
             return None, []
         merged, rows = _materialize_ajax_runtime_probes(
@@ -443,7 +481,8 @@ class GateRunner:
         by_field = {(str(row.get("source") or "").upper(), str(row.get("name"))): row for row in rows}
         probes = [
             {**by_field[field], "probe_value": str(candidate["probe_value"]), "guard_key": candidate["guard_key"],
-             "expected_result": candidate["expected_result"], "guard_ambiguous": candidate["guard_ambiguous"]}
+             "expected_result": candidate["expected_result"], "guard_ambiguous": candidate["guard_ambiguous"],
+             **({"static_branch": True} if candidate.get("static_branch") is True else {})}
             for candidate in candidates
             if (field := (str(candidate.get("source") or "").upper(), str(candidate.get("name")))) in by_field
         ]

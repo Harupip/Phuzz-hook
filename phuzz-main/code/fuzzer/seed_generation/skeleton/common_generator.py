@@ -560,4 +560,3 @@ class SeedGeneratorBase:
                 mapped[callback_id] = item
             return mapped
         return None
-

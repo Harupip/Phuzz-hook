@@ -96,9 +96,9 @@ tạm; source/runtime vẫn là checkout hiện tại. Ngân sách: 90 giây/can
 
 Artifacts:
 
-- [Batch state](C:/Users/chuda/.codex/tmp/sep-1789921308/online-linked/sep-1789921308/batch-state.json)
-- [Candidate state](C:/Users/chuda/.codex/tmp/sep-1789921308/online-linked/8516f7f875b4330b/state.json)
-- [Final configs](C:/Users/chuda/.codex/tmp/sep-1789921308/online-linked/sep-1789921308/final-configs)
+- [Batch state](C:/Users/user/.codex/tmp/sep-1789921308/online-linked/sep-1789921308/batch-state.json)
+- [Candidate state](C:/Users/user/.codex/tmp/sep-1789921308/online-linked/8516f7f875b4330b/state.json)
+- [Final configs](C:/Users/user/.codex/tmp/sep-1789921308/online-linked/sep-1789921308/final-configs)
 
 Một lượt thử trước đó sau khi web bị dừng chưa khởi tạo lại callback registry,
 nên không có raw Zend candidate; đã được giữ riêng trong log. Một lượt với chỉ
@@ -113,7 +113,7 @@ ngắn: tạo/chạy v0 và kết thúc `BOUNDED_ONLINE_COMPLETE`, exit code 0. 
 worker online chạy sau lượt này. Đây là bằng chứng vòng đời/selector của mode
 cũ; không coi trạng thái đó là chứng minh vulnerability hoặc Pass 2.
 
-[Lineage của online cũ](C:/Users/chuda/.codex/tmp/sep-1789921308/old-online/online/sep-1789921308-old/lineage.json).
+[Lineage của online cũ](C:/Users/user/.codex/tmp/sep-1789921308/old-online/online/sep-1789921308-old/lineage.json).
 
 ## Giới hạn và bảo toàn WIP
 

@@ -105,6 +105,15 @@ Write-Output ('RESULT=' + ($global:captured | ConvertTo-Json -Compress -Depth 5)
             payload = self._run_launcher(Path(tmp), 0, '-OnlineKeepRuntimeArtifacts 1')
             self.assertIn('--keep-runtime-artifacts', payload['python'])
 
+    @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7 is required')
+    def test_launcher_passes_static_params_zip_only_when_given(self):
+        """Static hints are opt-in: an empty ZIP path must leave the run as it was before the option."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertNotIn('--static-params-zip', self._run_launcher(Path(tmp), 0)['python'])
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = self._run_launcher(Path(tmp), 0, "-OnlineStaticParamsZip 'x.zip'")
+            self.assertEqual(payload['python'][payload['python'].index('--static-params-zip') + 1], 'x.zip')
+
     def test_parser_parallel_defaults_off(self):
         """Without --parallel the coordinator must never enter the parallel phase."""
         from online_linked.coordination.campaign import build_argument_parser

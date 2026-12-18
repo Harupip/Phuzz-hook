@@ -15,6 +15,7 @@ if str(FUZZER_DIR) not in __import__("sys").path:
 
 from hook_energy.seed_generation.online_common import config_hash
 from online_linked.export import (
+    _covers_version,
     export_online_linked_batch,
     parameter_replay_failures,
 )
@@ -489,6 +490,34 @@ class OnlineLinkedExportTests(unittest.TestCase):
                 if expected == 1:
                     row = json.loads(destination.with_name(destination.name + "-summary.json").read_text())["candidates"][0]
                     self.assertEqual(row["exported_configs"][0]["superseded_versions"], ["v1"])
+
+    def test_branch_seeds_supersede_versions_whose_value_they_keep(self):
+        # A static-branch version publishes request seeds ["payment", "register"]. The older version sent
+        # register, or "fuzz" before the guard opened: both are still fuzzed, so the old file is redundant.
+        # A value the newer seeds lost would leave that branch unfuzzed if the old file were dropped.
+        def config(row, *names):
+            return {"target": "http://web/wp-admin/admin-ajax.php", "body_params": {
+                "data": [{"name": "request", **row}] + [{"name": name, "value": "fuzz"} for name in names],
+                "fixed": [], "fuzz": ["request", *names]}}
+
+        def version(*names, branch=None):
+            row = {"known_parameters": [{"name": name, "source": "POST", "location": "form"} for name in names]}
+            if branch is not None:
+                row["branch_values"] = [{"bucket": "body_params", "name": "request", "values": branch}]
+            return row
+
+        newer_config = config({"seeds": ["payment", "register"]}, "terms", "plan")
+        older = version("request", "terms")
+        for old_row, branch, expected in (
+            ({"value": "fuzz"}, ["payment", "register"], True),
+            ({"value": "register"}, ["payment", "register"], True),
+            ({"seeds": ["register"]}, ["payment", "register"], True),
+            ({"value": "other"}, ["payment", "register"], False),
+            ({"value": "register"}, None, False),
+        ):
+            with self.subTest(old_row=old_row, branch=branch):
+                self.assertIs(_covers_version(newer_config, version("request", "terms", "plan", branch=branch),
+                                              config(old_row, "terms"), older), expected)
 
     def test_rejected_versions_leave_empty_folder(self):
         versions = [self.version("v0", pass2=(0, 0)), self.version("v1", pass2=(1, 2)),

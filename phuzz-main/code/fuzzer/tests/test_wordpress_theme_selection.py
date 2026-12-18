@@ -450,6 +450,14 @@ class InitScriptTest(unittest.TestCase):
         self.assert_theme_before_plugin(
             self.install_script(WP_THEME="twentytwentyone"), ["./wp-cli.phar theme activate twentytwentyone --skip-plugins"])
 
+    def test_plugins_left_active_by_an_earlier_run_are_cleared_before_the_first_install(self):
+        # Their files are gone with the old container, so WordPress would look for them on every request and
+        # PHUZZ would report a payload that happens to be part of such a path ("uzz" in hookphuzz-...) as PathTraversal.
+        lines = self.install_script(WP_REQUIRED_PLUGIN_ZIPS="./_plugins/required/elementor.zip")
+        clear = "./wp-cli.phar option update active_plugins '[]' --format=json --skip-plugins"
+        self.assertEqual(lines.count(clear), 1)
+        self.assertLess(lines.index(clear), next(i for i, line in enumerate(lines) if "plugin install" in line))
+
 
 class BatchThemeTest(unittest.TestCase):
     def test_batch_continues_and_lists_plugins_that_need_a_theme_or_plugin(self):

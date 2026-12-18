@@ -126,7 +126,7 @@ The generator writes:
 Run:
 
 ```powershell
-cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
+cd C:\Users\user\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
 python -m cli.export_seeds --coverage-file output\total_coverage.json --output-dir output\seed_generation
 ```
 
@@ -151,7 +151,7 @@ REST routes registered with `register_rest_route($namespace, $route, $args)` are
 Use the guided wrapper from `code/` when you want one command with prompts:
 
 ```powershell
-cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code
+cd C:\Users\user\Desktop\Phuzz-hook\phuzz-main\code
 .\phuzz.ps1
 ```
 
@@ -340,7 +340,7 @@ Default probes cover:
 Run:
 
 ```powershell
-cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
+cd C:\Users\user\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
 python discovery\wordpress\bootstrap_probe_runner.py `
   --base-url http://localhost:8080 `
   --hook-coverage-dir output\hook-coverage `
@@ -518,7 +518,7 @@ Common failure reasons:
 Run the tests for this pipeline from the fuzzer directory:
 
 ```powershell
-cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
+cd C:\Users\user\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
 python -m unittest `
   tests.test_bootstrap_probe_runner `
   tests.test_entry_classifier `
@@ -563,7 +563,7 @@ If expected params are missing, first check whether `source_file` resolves on th
 Relevant tests:
 
 ```powershell
-cd C:\Users\nghia.cd_extremevn\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
+cd C:\Users\user\Desktop\Phuzz-hook\phuzz-main\code\fuzzer
 python -m unittest tests.test_seed_generation_input_extractor tests.test_input_signature_extractor tests.test_seed_generation_with_input_params -v
 python -m unittest tests.test_seed_to_config_exporter -v
 python -m unittest tests.test_hookphuzz_evaluation_report -v
