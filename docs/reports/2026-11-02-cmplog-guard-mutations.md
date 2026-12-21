@@ -38,7 +38,9 @@ python -B -m unittest tests.test_cmplog tests.test_cmplog_extension tests.test_o
 ```
 
 Separate real-PHP evidence is retained in `.superpowers/empty-guard-2026-11-01`,
-`.superpowers/isset-guard-2026-11-01` and `.superpowers/bool-not-2026-11-02`.
+`.superpowers/isset-guard-2026-11-01` and `.superpowers/bool-not-2026-11-02`
+(no longer tracked; read them from commit `27825828`, for example
+`git show 27825828:.superpowers/bool-not-2026-11-02/runtime-result.json`).
 The empty and omission fixtures reached new branches and observed previously
 unread parameter names. BOOL_NOT trials reached both `!$x` and `$x == false`
 branches through a local copy. These are fixture results, not a full WordPress
@@ -92,7 +94,8 @@ requests through production Fuzzer code, then feeds the serialized values to
 real PHP. JSON null and query omission reach separate null branches from an
 initial literal `"null"` value. This is not a full WordPress HTTP campaign.
 
-Follow-up evidence is in `.superpowers/null-guard-2026-11-02/`, including test
+Follow-up evidence is in `.superpowers/null-guard-2026-11-02/` at commit
+`27825828` (no longer tracked), including test
 output, module/source hashes and before/after JSON snapshots. The isolated
 module was rebuilt; the running Apache extension was not installed/replaced.
 The next normal launcher run rebuilds the web image. Review found no remaining

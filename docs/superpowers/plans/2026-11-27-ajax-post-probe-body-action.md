@@ -210,4 +210,3 @@ Theo AGENTS.md: một dòng cho mỗi config path, ghi rõ PARTIAL/BLOCKED và b
 - Cả 3 artifact có `dropped_event_count=0`.
 - Hạn chế: các event của callback đều có `callback_context.attributed=false` và `root_callback=null`, nên không vào `callback_summaries`. Lý do có thể là callback không nằm trong callback registry (bước discovery không ghi nhận `wp_ajax_tfa_frontend`). Vì vậy, kể cả khi `tfa_frontend` thành candidate, discovery vẫn sẽ không nhận `subaction` cho tới khi callback được đưa vào registry. Đây là blocker thứ hai, ngoài phạm vi plan.
 - Ở request C, guard có `wp_verify_nonce` nhưng callback vẫn chạy tới dòng 33 với nonce giả `fuzz`. Chưa kiểm tra nguyên nhân.
-

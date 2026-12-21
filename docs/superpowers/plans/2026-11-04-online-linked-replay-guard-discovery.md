@@ -54,4 +54,3 @@ python -B -c "import subprocess,sys; sys.exit(subprocess.run([sys.executable,'-B
 - [ ] Đối chiếu artifacts của `wp_ajax_cn-get-group-rules-values`. Cần trace replay có `isset(cn_nonce)`, probe tương quan gửi đúng action và đủ ba field, kết quả ứng dụng dạng `{"select":...}`, baseline của version cuối, canonical export hash, và đúng phân loại query/body theo experiment.
 - [ ] Chạy comparator semantic cho config cuối và experiment. Tách chênh lệch header hoặc giá trị placeholder khỏi chênh lệch field và selector. Một HTTP 200 hoặc callback baseline riêng lẻ chưa chứng minh nonce đã qua guard.
 - [ ] Cập nhật đúng dòng config trong `plugin-test-checklist.md` theo kết quả thực tế. Ghi riêng config, replay/guard và fuzzing. Nếu Docker/WordPress hoặc budget cản bước cần thiết, ghi PARTIAL hoặc BLOCKED kèm bằng chứng.
-

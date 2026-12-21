@@ -190,7 +190,7 @@ Không thêm module điều phối hoặc tách/refactor coordinator toàn bộ.
 Chạy từ `phuzz-main/code/fuzzer`. Dùng temp ngắn ở root workspace để tránh test đường dẫn Windows vượt 260 ký tự.
 
 ```powershell
-$env:TEMP = 'C:/Users/nghia.cd_extremevn/Desktop/Phuzz-hook/.test-temp'
+$env:TEMP = 'C:/Users/user/Desktop/Phuzz-hook/.test-temp'
 $env:TMP = $env:TEMP
 python -B -c "import subprocess,sys; r=subprocess.run([sys.executable,'-B','-m','unittest','tests.test_online_linked_coordinator','tests.test_online_linked_export','tests.test_online_linked_replay_inputs','tests.test_online_linked_config_comparison','tests.test_online_linked_only','tests.test_online_linked_package'],timeout=240); sys.exit(r.returncode)"
 ```

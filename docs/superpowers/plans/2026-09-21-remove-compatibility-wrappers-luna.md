@@ -15,7 +15,7 @@
 
 **Tech Stack:** Python, unittest, PowerShell, Docker/WordPress nếu môi trường runtime có sẵn.
 
-**Spec:** [Danh sách 42 wrapper](../../compatibility-wrapper-removal-list.md). Bảng trong tài liệu này là allowlist xóa; cột file đích là bản đồ chuyển import. Repo root khi lập plan: `C:/Users/nghia.cd_extremevn/Desktop/Phuzz-hook`; các đường dẫn bên dưới tính từ repo root.
+**Spec:** [Danh sách 42 wrapper](../../compatibility-wrapper-removal-list.md). Bảng trong tài liệu này là allowlist xóa; cột file đích là bản đồ chuyển import. Repo root khi lập plan: `C:/Users/user/Desktop/Phuzz-hook`; các đường dẫn bên dưới tính từ repo root.
 
 ## Global Constraints
 

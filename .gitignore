@@ -1,6 +1,8 @@
 .gitnexus
 .claude
 .worktrees/
+/.codex-attachments/
+/.superpowers/
 
 AGENTS.md
 !/AGENTS.md
@@ -10,3 +12,6 @@ CLAUDE.md
 
 # Immutable runtime artifacts from local Zend discovery runs.
 phuzz-main/code/fuzzer/output/zend-discovery/
+
+# Local experiment data (plugin ZIPs, PHUZZ old configs, run results); not part of the code.
+experiment/

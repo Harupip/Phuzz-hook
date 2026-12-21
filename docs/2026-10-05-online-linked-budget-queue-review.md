@@ -79,7 +79,7 @@ Ba mục review cũ đã xác minh lại:
 
 Log kiểm chứng trên máy hiện tại:
 
-- `C:/Users/nghia.cd_extremevn/.codex/visualizations/2026/10/05/01a10b5c-6a21-7de1-833f-3d6961a5ff79/coordinator-tests.log`
-- `C:/Users/nghia.cd_extremevn/.codex/visualizations/2026/10/05/01a10b5c-6a21-7de1-833f-3d6961a5ff79/fuzzer-tests.log`
+- `C:/Users/user/.codex/visualizations/2026/10/05/01a10b5c-6a21-7de1-833f-3d6961a5ff79/coordinator-tests.log`
+- `C:/Users/user/.codex/visualizations/2026/10/05/01a10b5c-6a21-7de1-833f-3d6961a5ff79/fuzzer-tests.log`
 
 Các log trên là artifact cục bộ, không nằm trong commit.

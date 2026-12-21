@@ -40,7 +40,7 @@
       "/run_id"
     ]
   },
-  "expected": "C:\\Users\\nghia.cd_extremevn\\Desktop\\Phuzz-hook\\experiment\\02-0day-vulns\\configs\\1000000-cookie-notice.2.4.8.zip\\get_group_rule_values\\fuzzer-config.cn-get-group-rules-values.json",
+  "expected": "C:\\Users\\user\\Desktop\\Phuzz-hook\\experiment\\02-0day-vulns\\configs\\1000000-cookie-notice.2.4.8.zip\\get_group_rule_values\\fuzzer-config.cn-get-group-rules-values.json",
   "actual": "output\\online-linked\\cookie-notice-20261104T123144Z\\final-configs\\fuzzer-config.wp_ajax_cn-get-group-rules-values.8413b262215ac8f6.json",
   "counts": {
     "MATCH": 0,
