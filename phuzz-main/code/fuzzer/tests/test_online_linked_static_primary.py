@@ -18,8 +18,8 @@ from unittest.mock import patch
 from online_linked.coordination.candidate_identity import _batch_candidate_identity
 from online_linked.coordination.replay_request import restore_request_values
 from online_linked.static_primary import (
-    StaticEndpoint, endpoint_key, in_static_scope, load_static_result, merge_sources, restore_static_params,
-    static_param_keys,
+    StaticEndpoint, endpoint_key, export_static_fallback, in_static_scope, load_static_result, merge_sources,
+    restore_static_params, static_param_keys,
 )
 
 
@@ -434,8 +434,10 @@ class CampaignMergeTests(unittest.TestCase):
         if static_dir is not None:
             extra["static_primary_configs"] = str(static_dir)
         stderr = io.StringIO()
+        self.fallback_calls = []
         with patch.object(campaign, "OnlineLinkedCoordinator", FakeCoordinator), \
                 patch.object(campaign, "export_online_linked_batch", return_value=0), \
+                patch.object(campaign, "export_static_fallback", lambda *a: self.fallback_calls.append(a) or []), \
                 patch.object(campaign, "write_static_params_report", lambda *a, **k: None), \
                 redirect_stderr(stderr):
             code = campaign.run_online_linked(self.args(**extra))
@@ -505,6 +507,14 @@ class CampaignMergeTests(unittest.TestCase):
         self.assertTrue(all(call["contribution_budget"] is None for call in self.calls))
         self.assertNotIn("contribution_checks_used", state)
 
+    def test_static_fallback_runs_after_export_only_with_static_primary(self):
+        static = self.good_dir()
+        self.run_campaign(static)
+        self.assertEqual(self.fallback_calls,
+                         [(self.root / "output/online-linked/run/batch-state.json", static)])
+        self.run_campaign()
+        self.assertEqual(self.fallback_calls, [])
+
     def test_option_off_queue_is_unchanged(self):
         state, _ = self.run_campaign()
         self.assertNotIn("static_primary", state)
@@ -512,6 +522,71 @@ class CampaignMergeTests(unittest.TestCase):
         self.assertNotIn("static_primary_configs_hash", state["resume_context"])
         self.assertEqual([c["hook_name"] for c in state["candidates"]], ["wp_ajax_x", "rest_route:/a"])
         self.assertTrue(all("discovery_source" not in c for c in state["candidates"]))
+
+
+class StaticFallbackTests(unittest.TestCase):
+    """A static hook the run did not export keeps its PHUZZ old config: the result is never below PHUZZ old."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.static = root / "phuzz-old" / "run"
+        self.batch = root / "online-linked" / "run"
+        write(self.static / "fuzzer-config.a.json", ajax_config("POST", action="a", body=["p"]))
+        write(self.static / "fuzzer-config.b.json", ajax_config("POST", action="b", body=["q"]))
+        write(self.static / "fuzzer-config.b.2.json", ajax_config("GET", action="b", query=["r"]))
+        write(self.static / "fuzzer-config.nopriv_c.json", ajax_config("POST", action="c", body=["s"]))
+        write_status(self.static, "ok")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_fallback(self, *, selected=("wp_ajax_a",), candidates=(), pending=()):
+        summary = {"schema_version": 1, "candidates": [
+            {"identity": f"id-{hook}", "hook_name": hook, "selected_version": "v1" if hook in selected else None,
+             "exported_configs": []}
+            for hook in dict.fromkeys([*selected, *(c["hook_name"] for c in candidates)])]}
+        write(self.batch / "final-config-summary.json", summary)
+        write(self.batch / "batch-state.json", {
+            "plugin_slug": "demo", "candidates": list(candidates),
+            "pending_candidates": [{"index": 9, "item": {"hook_name": hook}} for hook in pending]})
+        rows = export_static_fallback(self.batch / "batch-state.json", self.static)
+        written = json.loads((self.batch / "final-config-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(written["static_fallback"], rows)
+        self.assertEqual(written["candidates"], summary["candidates"])
+        return rows
+
+    def test_unexported_static_hooks_get_their_phuzz_old_configs_byte_for_byte(self):
+        rows = self.run_fallback(candidates=[
+            {"hook_name": "wp_ajax_b", "terminal_status": "PARTIAL", "terminal_reason": "NO_NEW_PROGRESS"}])
+        by_hook = {row["hook_name"]: row for row in rows}
+        # wp_ajax_a has a final config of its own; b ran without one; nopriv c never ran.
+        self.assertEqual(sorted(by_hook), ["wp_ajax_b", "wp_ajax_nopriv_c"])
+        self.assertEqual(by_hook["wp_ajax_b"]["reason"], "NO_NEW_PROGRESS")
+        self.assertEqual(by_hook["wp_ajax_nopriv_c"]["reason"], "NOT_RUN")
+        names = sorted(Path(c["config_path"]).name for c in by_hook["wp_ajax_b"]["configs"])
+        self.assertEqual(names, ["fuzzer-config.b.2.json", "fuzzer-config.b.json"])
+        for row in rows:
+            for config in row["configs"]:
+                copied, source = Path(config["config_path"]), Path(config["source_config_path"])
+                self.assertEqual(copied.parent, self.batch / "fallback-configs")
+                self.assertEqual(copied.read_bytes(), source.read_bytes())
+        # Never mixed with the configs the run proved.
+        self.assertFalse((self.batch / "final-configs").exists())
+
+    def test_candidate_still_queued_is_not_started(self):
+        rows = self.run_fallback(pending=["wp_ajax_b"])
+        self.assertEqual({row["hook_name"]: row["reason"] for row in rows}["wp_ajax_b"], "NOT_STARTED")
+
+    def test_rerun_drops_a_fallback_the_run_now_exports(self):
+        self.run_fallback()
+        rows = self.run_fallback(selected=("wp_ajax_a", "wp_ajax_b", "wp_ajax_nopriv_c"))
+        self.assertEqual(rows, [])
+        self.assertEqual(list((self.batch / "fallback-configs").glob("*.json")), [])
+
+    def test_no_fallback_when_static_generation_did_not_succeed(self):
+        write_status(self.static, "failed", "PHUZZ_ERROR")
+        self.assertEqual(self.run_fallback(), [])
 
 
 if __name__ == "__main__":

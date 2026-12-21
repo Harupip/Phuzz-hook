@@ -123,6 +123,23 @@ class ParamDiffPromptTests(unittest.TestCase):
         self.assertEqual(report["plugins"]["alpha"]["run"], self.run_dir.name)
         self.assertEqual((self.run_dir / "batch-state.json").read_bytes(), self.state_before)
 
+    def test_summary_line_counts_hooks_kept_from_phuzz_old(self) -> None:
+        # A hook static primary kept as a PHUZZ old fallback is not "only PHUZZ old", and the line says so.
+        from config_comparison import online_linked
+
+        kept = {"target": "http://web/wp-admin/admin-ajax.php", "methods": ["POST"],
+                "query_params": {"weight": 1, "fixed": ["action"], "fuzz": [], "data": [{"name": "action", "value": "do-b"}]}}
+        write_json(self.refs / "1000-alpha.1.0.zip" / "b" / "fuzzer-config.do-b.json", kept)
+        write_json(self.run_dir / "fallback-configs" / "fuzzer-config.do-b.json", kept)
+        summary = json.loads((self.run_dir / "final-config-summary.json").read_text(encoding="utf-8"))
+        summary["static_fallback"] = [{"hook_name": "wp_ajax_do-b", "reason": "NOT_RUN",
+                                       "configs": [{"config_path": "fuzzer-config.do-b.json"}]}]
+        write_json(self.run_dir / "final-config-summary.json", summary)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(online_linked.run_param_diff(self.run_dir, reference_dir=self.refs / "1000-alpha.1.0.zip"), 0)
+        self.assertIn("only_old=0 kept_from_old=1 ", out.getvalue())
+
     def test_missing_experiment_folder_asks_for_a_path_and_enter_cancels(self) -> None:
         shutil.rmtree(self.refs)
         self.assertEqual(self._prompt(["y", "2", ""]), 0)

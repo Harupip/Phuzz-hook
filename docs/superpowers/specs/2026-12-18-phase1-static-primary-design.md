@@ -86,6 +86,7 @@ Spec này sửa cả ba điểm, và thêm yêu cầu của người dùng: ghi 
 3. Gộp hai nguồn theo định nghĩa "hai endpoint trùng nhau".
 4. Endpoint chỉ có từ tĩnh: vẫn tạo candidate và chạy, kể cả fuzz; nếu hook được đăng ký về sau thì bắt được.
 5. Param tĩnh luôn có trong config: v0, mọi version con, final config đã export.
+   **Không thấp hơn PHUZZ cũ (thêm 2026-12-21):** param tĩnh PHUZZ cũ fuzz thì giữ vai trò fuzz ở mọi version (trừ nonce đã fixed ở version cha, vì override cho qua mọi giá trị). Hook tĩnh không có final config của run thì config PHUZZ cũ của nó được copy nguyên byte vào `fallback-configs/`, ghi ở `final-config-summary.json` → `static_fallback` kèm lý do (`terminal_reason`, `NOT_STARTED` hoặc `NOT_RUN`). Config dự phòng không vào `final-configs/`, không tính là run chứng minh được, và không làm tăng `hook_recall` khi so sánh.
 6. Báo cáo ghi mỗi param tĩnh ở mức khẳng định nó đạt được (mục 7). Config không chứa dấu này.
 7. Chế độ thực nghiệm thu cùng một bộ bằng chứng cho **mọi nhánh** so sánh, và tự ghi run có hợp lệ không (mục 9–10).
 

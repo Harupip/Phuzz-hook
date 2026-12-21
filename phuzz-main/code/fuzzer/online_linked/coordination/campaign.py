@@ -38,7 +38,7 @@ from online_linked.evidence import collect_finding_artifacts, purge_runtime_arti
 from online_linked.export import export_online_linked_batch
 from online_linked.static_params import write_static_params_report
 from online_linked.evaluation import read_run_environment, run_validity, write_evaluation
-from online_linked.static_primary import load_static_result, merge_sources, static_configs_hash
+from online_linked.static_primary import export_static_fallback, load_static_result, merge_sources, static_configs_hash
 
 
 def _sync_callback_registry_to_web(registry_path: Path) -> None:
@@ -798,6 +798,12 @@ def run_online_linked(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"EXPORT_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    if static_primary_dir is not None:
+        # A static hook without a config of this run keeps its PHUZZ old one: the result is never below PHUZZ old.
+        try:
+            export_static_fallback(batch_state_path, static_primary_dir)
+        except Exception as exc:
+            print(f"STATIC_FALLBACK_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
     if getattr(args, "experiment", False):
         try:
             write_experiment_results(args, batch_state, batch_state_path, started_utc=started_utc,

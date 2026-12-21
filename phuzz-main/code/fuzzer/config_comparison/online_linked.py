@@ -253,6 +253,7 @@ def run_param_diff(batch_dir: Path, references_root: Path | None = None, referen
         counts = plugin["counts"]
         shared, only_old, only_new, class_diff = benchmark._param_counts(counts)
         print(f"{slug}: hooks both={counts.get('paired_reference_hooks', 0)} only_old={len(plugin['missing_hooks'])} "
+              f"kept_from_old={len(plugin.get('fallback_hooks', []))} "
               f"only_hookphuzz={len(plugin['unreferenced_exports'])}; params both={shared} only_old={only_old} "
               f"only_hookphuzz={only_new}; fixed/fuzz diff={class_diff}")
     else:

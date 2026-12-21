@@ -80,6 +80,13 @@ def _action(config: dict) -> str:
     return ""
 
 
+def _hook_name(x: str, config: dict) -> str:
+    # The file name went through safe_filename; the action keeps the real hook (nopriv_ is dropped from it).
+    nopriv = x.startswith("nopriv_")
+    action = _action(config) or (x[len("nopriv_"):] if nopriv else x)
+    return "wp_ajax_" + ("nopriv_" if nopriv else "") + action
+
+
 def load_static_result(config_dir: Path) -> StaticResult:
     """Read New-PhuzzOldConfigs' output; never raises for a missing, failed or broken generation."""
     config_dir = Path(config_dir)
@@ -117,10 +124,7 @@ def load_static_result(config_dir: Path) -> StaticResult:
             return _failed(f"BROKEN_CONFIG:{path.name}")
         if not isinstance(config, dict):
             return _failed(f"BROKEN_CONFIG:{path.name}")
-        # The file name went through safe_filename; the action keeps the real hook (nopriv_ is dropped from it).
-        nopriv = x.startswith("nopriv_")
-        action = _action(config) or (x[len("nopriv_"):] if nopriv else x)
-        hook = "wp_ajax_" + ("nopriv_" if nopriv else "") + action
+        hook = _hook_name(x, config)
         entry = grouped.setdefault(hook, {"methods": [], "params": {}, "functions": [], "target": ""})
         entry["methods"].extend(_methods(config))
         entry["target"] = entry["target"] or urlparse(str(config.get("target") or "")).path
@@ -374,3 +378,62 @@ def restore_static_params(child_config: dict, parent_config: Mapping, keys: Sequ
                     names.append(name)
         added.append((location, name))
     return added
+
+
+FALLBACK_DIR = "fallback-configs"
+
+
+def _static_config_files(config_dir: Path) -> dict[str, list[Path]]:
+    """Hook name -> its PHUZZ old config files; empty unless the generation succeeded."""
+    if load_static_result(config_dir).status != "ok":
+        return {}
+    files: dict[str, list[Path]] = {}
+    for path in sorted(Path(config_dir).glob("fuzzer-config.*.json")):
+        match = _CONFIG_NAME.match(path.name)
+        if match:
+            files.setdefault(_hook_name(match.group("x"), json.loads(path.read_text(encoding="utf-8"))), []).append(path)
+    return files
+
+
+def export_static_fallback(batch_state_path: Path, static_dir: Path) -> list[dict]:
+    """Copy, byte for byte, the PHUZZ old configs of each static hook the run exported no config for.
+
+    They go to fallback-configs/, never final-configs/: the run did not prove them. final-config-summary.json
+    lists them under static_fallback with why the run has no config of its own, so the result is never
+    below PHUZZ old. A rerun rewrites the folder.
+    """
+    batch_dir = Path(batch_state_path).parent
+    batch = json.loads(Path(batch_state_path).read_text(encoding="utf-8-sig"))
+    summary_path = batch_dir / "final-config-summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8-sig"))
+    exported = {row.get("hook_name") for row in summary.get("candidates") or []
+                if isinstance(row, Mapping) and row.get("selected_version") is not None}
+    reasons: dict[Any, str] = {}
+    for row in batch.get("candidates") or []:
+        if isinstance(row, Mapping):
+            reasons.setdefault(row.get("hook_name"), str(row.get("terminal_reason") or row.get("terminal_status") or ""))
+    pending = {(row.get("item") or {}).get("hook_name") for row in batch.get("pending_candidates") or []
+               if isinstance(row, Mapping) and isinstance(row.get("item"), Mapping)}
+    folder = batch_dir / FALLBACK_DIR
+    for stale in folder.glob("*.json") if folder.is_dir() else ():
+        stale.unlink()
+    rows = []
+    for hook, paths in sorted(_static_config_files(static_dir).items()):
+        if hook in exported:
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        configs = []
+        for path in paths:
+            content = path.read_bytes()
+            (folder / path.name).write_bytes(content)
+            configs.append({"config_path": str(folder / path.name), "source_config_path": str(path),
+                            "sha256": hashlib.sha256(content).hexdigest()})
+        rows.append({"hook_name": hook,
+                     "reason": reasons.get(hook) or ("NOT_STARTED" if hook in pending else "NOT_RUN"),
+                     "configs": configs})
+    summary["static_fallback"] = rows
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if rows:
+        print(f"Static fallback configs (PHUZZ old, not proven by this run): {folder} "
+              f"({sum(len(row['configs']) for row in rows)} files, {len(rows)} hooks)")
+    return rows

@@ -418,6 +418,29 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertEqual(plugin["missing_hooks"], ["wp_ajax_l-a"])
         self.assertEqual(plugin["counts"]["unexported_candidates"], 1)
 
+    def test_static_fallback_covers_a_reference_hook_without_raising_recall(self) -> None:
+        # Static primary copies the PHUZZ old config of a hook the run exported nothing for: the result is
+        # not below PHUZZ old, but the run did not prove that hook, so hook recall stays the run's own.
+        config_b = ajax_config("f-b", [{"name": "q", "value": "fuzz"}], [], ["q"])
+        write_reference(self.refs, "1000-phi.zip", "a", ajax_config("f-a", [], [], []))
+        write_reference(self.refs, "1000-phi.zip", "b", config_b)
+        run_dir = write_run(self.runs, "phi", "20261101T000000Z", "PARTIAL", {"wp_ajax_f-a": ajax_config("f-a", [], [], [])})
+        write_json(run_dir / "fallback-configs" / "fuzzer-config.f-b.json", config_b)
+        summary = json.loads((run_dir / "final-config-summary.json").read_text(encoding="utf-8"))
+        summary["static_fallback"] = [{"hook_name": "wp_ajax_f-b", "reason": "NOT_RUN", "configs": [
+            {"config_path": "C:/elsewhere/fallback-configs/fuzzer-config.f-b.json"}]}]
+        write_json(run_dir / "final-config-summary.json", summary)
+
+        plugin = benchmark.build_run_report(run_dir, self.refs / "1000-phi.zip")["plugins"]["phi"]
+
+        self.assertEqual(plugin["errors"], [])
+        self.assertEqual(plugin["missing_hooks"], [])
+        self.assertEqual(plugin["fallback_hooks"], ["wp_ajax_f-b"])
+        self.assertEqual(plugin["counts"]["fallback_reference_hooks"], 1)
+        self.assertEqual(plugin["metrics"]["hook_recall"], 0.5)
+        self.assertIn("wp_ajax_f-b", benchmark.render_markdown(
+            benchmark.build_run_report(run_dir, self.refs / "1000-phi.zip")))
+
     def test_older_summary_schema_uses_candidate_config_path(self) -> None:
         write_reference(self.refs, "1000-mu.zip", "a", ajax_config("m-a", [], [], []))
         run_dir = write_run(self.runs, "mu", "20261101T000000Z", "complete", {"wp_ajax_m-a": ajax_config("m-a", [], [], [])})

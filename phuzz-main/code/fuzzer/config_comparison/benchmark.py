@@ -244,6 +244,25 @@ def _load_exports(run_dir: Path, errors: list[str], counts: Counter) -> list[tup
     return exports
 
 
+def _load_fallbacks(run_dir: Path, errors: list[str]) -> list[tuple[str, NormalizedConfig]]:
+    """PHUZZ old configs static primary copied for hooks the run exported nothing for (fallback-configs/)."""
+    summary, error = _load_json(run_dir / "final-config-summary.json")
+    rows = summary.get("static_fallback") if error is None and isinstance(summary, dict) else None
+    fallbacks = []
+    for row in rows if isinstance(rows, list) else []:
+        for entry in (row.get("configs") or []) if isinstance(row, dict) else []:
+            config_path = entry.get("config_path") if isinstance(entry, dict) else None
+            if not isinstance(config_path, str) or not config_path:
+                continue
+            path = run_dir / "fallback-configs" / PureWindowsPath(config_path).name
+            _, config, load_error = _load_config(path)
+            if load_error is not None:
+                errors.append(f"{row.get('hook_name')}: {path}: {load_error}")
+                continue
+            fallbacks.append((str(row.get("hook_name") or ""), config))
+    return fallbacks
+
+
 def _score_pair(reference: tuple[Path, dict, NormalizedConfig], export: tuple[str, Path, dict, NormalizedConfig], counts: Counter) -> dict:
     ref_path, _, ref_config = reference
     hook, path, _, config = export
@@ -324,6 +343,21 @@ def _score_plugin(run_dir: Path, batch: dict, reference_dir: Path) -> dict:
         return {"status": "INVALID_EXPORTS", "run": run_dir.name, "reference_dir": str(reference_dir),
                 "errors": errors}
     counts["paired_reference_hooks"] = len(paired_keys)
+    # A fallback is PHUZZ old itself, not a result of the run: it covers the hook but adds no pair or recall.
+    fallback_keys = set()
+    for hook, config in _load_fallbacks(run_dir, errors):
+        try:
+            action_key = _hook_key(config)
+        except ValueError as exc:
+            errors.append(f"{hook}: fallback: {exc}")
+            continue
+        key = (action_key, _export_auth(hook))
+        if key not in references:
+            variants = [k for k in references if k[0] == action_key]
+            key = variants[0] if len(variants) == 1 else None
+        if key is not None and key not in paired_keys:
+            fallback_keys.add(key)
+    counts["fallback_reference_hooks"] = len(fallback_keys)
     reasons = Counter(c.get("terminal_reason") for c in batch.get("candidates", []) if c.get("terminal_reason"))
     return {
         "status": "SCORED",
@@ -335,7 +369,8 @@ def _score_plugin(run_dir: Path, batch: dict, reference_dir: Path) -> dict:
         "terminal_reasons": dict(sorted(reasons.items())),
         "pairs": sorted(pairs, key=lambda p: p["hook"]),
         "reference_adjustments": adjustments,
-        "missing_hooks": sorted(map(_hook_label, set(references) - paired_keys)),
+        "missing_hooks": sorted(map(_hook_label, set(references) - paired_keys - fallback_keys)),
+        "fallback_hooks": sorted(map(_hook_label, fallback_keys)),
         "unreferenced_exports": sorted(unreferenced),
         "errors": errors,
     }
@@ -506,6 +541,8 @@ def render_markdown(report: dict) -> str:
                      for p in pairs if _pair_is_identical(p)]
         lines += ["", f"## {_cell(slug)} — run {_cell(plugin['run'])}", ""]
         lines += _bullets(f"Hooks only {OLD}", [_code(h) for h in plugin["missing_hooks"]])
+        lines += _bullets(f"Hooks kept from {OLD} (fallback, not run)",
+                          [_code(h) for h in plugin.get("fallback_hooks", [])])
         lines += _bullets(f"Hooks only {NEW}", [_code(h) for h in plugin["unreferenced_exports"]])
         lines.append(f"- {NEW} candidates not exported: {plugin['counts'].get('unexported_candidates', 0)}")
         lines += _bullets("Errors", [_cell(error) for error in plugin["errors"]]) if plugin["errors"] else []
