@@ -256,6 +256,7 @@ Hai khái niệm tách riêng.
 | `DISK_FULL` | `No space left on device` trong log PHP, hoặc tmpfs trên 95% ở đầu hay cuối run |
 | `REPLAY_INFRA_FAILURE` | `V0_REPLAY_NO_ARTIFACT` hoặc `V0_REPLAY_PROCESS_FAILED` trên 20% candidate |
 | `WORKER_START_FAILURE` | Có `CHILD_WORKER_START_FAILED` |
+| `PARALLEL_CLEANUP_FAILURE` | Có candidate kết thúc `PARALLEL_CLEANUP_PENDING`: dọn node song song không xong (ví dụ Docker lỗi), campaign dừng khi còn candidate chưa chạy (thêm 2026-12-21 sau run thật Cookie Notice) |
 | `AGT_GATEWAY_FAILURE` | Gateway 5xx hoặc timeout (chỉ khi `ONLINE_AGT_ALL_GATEWAYS=1`) |
 | `ENVIRONMENT_NOT_RESET` | Không reset DB hoặc tmpfs trước run |
 

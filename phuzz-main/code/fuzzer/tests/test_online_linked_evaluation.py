@@ -483,6 +483,17 @@ class RunValidityTests(unittest.TestCase):
     def test_environment_not_reset(self):
         self.assertEqual(validity(environment_reset=False)["invalid_reasons"], ["ENVIRONMENT_NOT_RESET"])
 
+    def test_parallel_cleanup_failure_cuts_the_campaign_short(self):
+        # Docker failing during a parallel phase stops the campaign with candidates never run:
+        # its counts say nothing about the arm, so the run must not read as valid.
+        batch = {"candidates": [candidate(0, "wp_ajax_a"),
+                                candidate(1, "wp_ajax_b", terminal="PARTIAL", reason="PARALLEL_CLEANUP_PENDING")]}
+        self.assertEqual(validity(batch)["invalid_reasons"], ["PARALLEL_CLEANUP_FAILURE"])
+        # Running out of the fixed budget is the same for every arm, so it stays valid.
+        budget = {"candidates": [candidate(0, "wp_ajax_a", terminal="PARTIAL", reason="BUDGET_EXPIRED")],
+                  "campaign_status": "PARTIAL", "stop_reasons": ["CAMPAIGN_BUDGET_EXPIRED"]}
+        self.assertEqual(validity(budget)["validity"], "valid")
+
 
 class EvaluationMetricsTests(unittest.TestCase):
     def setUp(self):
@@ -519,6 +530,23 @@ class EvaluationMetricsTests(unittest.TestCase):
                 metrics = self.evaluate(fixture)["metrics"]
                 for key in ("not_in_static_output", "beyond_static_scope", "added_by_runtime"):
                     self.assertIsNone(metrics[key])
+
+    def test_queued_counts_candidates_the_campaign_never_started(self):
+        # pending_candidates holds what was still queued when the campaign stopped; the started
+        # candidate blocked by cleanup is in both lists and counts once.
+        fixture = BatchFixture(self.root / "b")
+        fixture.add(candidate(0, "wp_ajax_a"))
+        blocked = candidate(1, "wp_ajax_b", terminal="PARTIAL", reason="PARALLEL_CLEANUP_PENDING")
+        fixture.add(blocked)
+        pending = [{"index": 1, "item": blocked["item"], "source": "static", "state_path": blocked["state_path"],
+                    "terminal_reason": "PARALLEL_CLEANUP_PENDING"}]
+        pending += [{"index": i, "item": candidate(i, hook, callback=f"H{i}")["item"], "source": "static",
+                     "state_path": None, "terminal_reason": None}
+                    for i, hook in ((2, "wp_ajax_c"), (3, "wp_ajax_c"), (4, "wp_ajax_d"))]
+        metrics = self.evaluate(fixture, pending_candidates=pending)["metrics"]
+        self.assertEqual(metrics["queued"], {"endpoints": 4, "candidates": 5})
+        # Chạy xong: finished candidates over everything queued, not only the started ones.
+        self.assertEqual(metrics["finished"], {"endpoints": 1, "candidates": 1, "ratio": 0.2})
 
     def test_executed_counts_an_endpoint_once(self):
         fixture = BatchFixture(self.root / "b")

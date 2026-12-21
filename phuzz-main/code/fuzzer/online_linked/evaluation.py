@@ -216,6 +216,9 @@ def run_validity(batch_state: Mapping, *, php_log_text: str, tmpfs_percent: tupl
         reasons.append("REPLAY_INFRA_FAILURE")
     if _worker_start_failed(batch_state):
         reasons.append("WORKER_START_FAILURE")
+    # A parallel cleanup that never finished stops the campaign with candidates left unrun.
+    if any(c.get("terminal_reason") == "PARALLEL_CLEANUP_PENDING" for c in candidates):
+        reasons.append("PARALLEL_CLEANUP_FAILURE")
     if _agt_failed(agt_report):
         reasons.append("AGT_GATEWAY_FAILURE")
     if not environment_reset:
@@ -279,6 +282,10 @@ def write_evaluation(batch_state_path: Path, *, run_conditions: Mapping, agt_rep
     entries = {str(e.get("identity")): e for e in summary.get("candidates") or [] if isinstance(e, Mapping)}
     candidates = [c for c in batch.get("candidates") or [] if isinstance(c, Mapping)]
     rows = [_candidate_row(c, entries.get(str(c.get("identity")))) for c in candidates]
+    # Queued: started candidates plus those still pending when the campaign stopped.
+    started = {c.get("index") for c in candidates}
+    queued = candidates + [p for p in batch.get("pending_candidates") or []
+                           if isinstance(p, Mapping) and p.get("index") not in started]
 
     executed = [c for c, row in zip(candidates, rows) if row["executed"]]
     executed_keys = {endpoint_key(c.get("item") or {}) for c in executed}
@@ -309,8 +316,8 @@ def write_evaluation(batch_state_path: Path, *, run_conditions: Mapping, agt_rep
     states = [row["_state"] for row in rows]
     metrics = {
         "executed": {"endpoints": len(executed_keys), "candidates": len(executed)},
-        "queued": _count(candidates),
-        "finished": {**_count(finished), "ratio": len(finished) / len(candidates) if candidates else None},
+        "queued": _count(queued),
+        "finished": {**_count(finished), "ratio": len(finished) / len(queued) if queued else None},
         "not_in_static_output": _count(in_scope) if complete else None,
         "beyond_static_scope": _count(beyond) if complete else None,
         "added_by_runtime": _count(runtime) if complete else None,
