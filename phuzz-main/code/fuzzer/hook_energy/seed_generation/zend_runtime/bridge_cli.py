@@ -362,8 +362,16 @@ def converge_iteration(
         fixed_parameters=(candidate.get("fixed_bootstrap") if isinstance(candidate.get("fixed_bootstrap"), Mapping) else {}),
         runtime_cookie_probes=runtime_cookie_probes,
     )
+    # The referer override passes any nonce: on a 2xx its _ajax_nonce/_wpnonce reads are not inputs.
+    # Other codes keep them, so a redirect handler still sends the field its gate matches.
+    response = uopz.get("response") if isinstance(uopz.get("response"), Mapping) else {}
+    try:
+        skip_override_nonce_reads = 200 <= int(response.get("status_code")) < 300
+    except (TypeError, ValueError):
+        skip_override_nonce_reads = False
     observed = normalize_runtime_evidence(
         candidate, uopz, zend, registry, runtime_cookie_probes=runtime_cookie_probes,
+        skip_override_nonce_reads=skip_override_nonce_reads,
     )
     prior = known_state.get("known_parameters", [])
     if not isinstance(prior, list):
@@ -451,7 +459,7 @@ def converge_iteration(
             # Fixed selectors remain fixed, but a POST guard needs their value in the body.
             selector_reads = normalize_runtime_evidence(
                 {**candidate, "fixed_bootstrap": {}}, uopz, zend, registry,
-                runtime_cookie_probes=runtime_cookie_probes,
+                runtime_cookie_probes=runtime_cookie_probes, skip_override_nonce_reads=skip_override_nonce_reads,
             )
             if any(parameter.get("name") == "action" and parameter.get("source") == "POST"
                    and parameter.get("helper_depth") == 0 for parameter in selector_reads):

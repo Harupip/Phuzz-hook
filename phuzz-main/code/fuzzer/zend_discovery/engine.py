@@ -133,12 +133,26 @@ def resolve_request_transport(
     return None
 
 
+OVERRIDE_FILE = "99-wordpress.php"
+# Fields the referer override reads by its own name; `nonce` (a plugin's query_arg) is not dropped yet.
+OVERRIDE_NONCE_FIELDS = frozenset({"_ajax_nonce", "_wpnonce"})
+
+
+def is_override_nonce_read(event: Mapping[str, Any]) -> bool:
+    """A read of `_ajax_nonce`/`_wpnonce` made by the WordPress referer override, not by the plugin."""
+    file = event.get("file")
+    if not isinstance(file, str) or file.replace("\\", "/").rsplit("/", 1)[-1] != OVERRIDE_FILE:
+        return False
+    return _direct_parameter_name(event.get("path")) in OVERRIDE_NONCE_FIELDS
+
+
 def _runtime_parameter_operations(
     parameter: Mapping[str, Any],
     zend_artifact: Mapping[str, Any],
     *,
     canonical_callback: str,
     helper_depth: int,
+    skip_override_nonce_reads: bool = False,
 ) -> set[str] | None:
     """Return operations proven by attributed raw events, or summary fallback for legacy direct rows."""
     summary_forms = parameter.get("access_forms")
@@ -160,6 +174,8 @@ def _runtime_parameter_operations(
             continue
         # Events keep the Zend path ["a", "b"]; a normalized row names it "a[b]".
         if not name or _direct_parameter_name(event.get("path")) != name:
+            continue
+        if skip_override_nonce_reads and is_override_nonce_read(event):
             continue
         context = event.get("callback_context")
         if not isinstance(context, Mapping) or context.get("attributed") is not True:
@@ -366,6 +382,7 @@ def normalize_runtime_evidence(
     registry: Mapping[str, Any],
     *,
     runtime_cookie_probes: bool = False,
+    skip_override_nonce_reads: bool = False,
 ) -> list[dict[str, Any]]:
     """Return direct, value-free runtime evidence with complete Pass 1 correlation."""
     identity = canonical_identity(candidate)
@@ -449,6 +466,7 @@ def normalize_runtime_evidence(
             zend_artifact,
             canonical_callback=canonical_callback,
             helper_depth=helper_depth,
+            skip_override_nonce_reads=skip_override_nonce_reads,
         )
         if operations is None:
             continue

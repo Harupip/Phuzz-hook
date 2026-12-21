@@ -343,7 +343,47 @@ class ZendDiscoveryTests(unittest.TestCase):
         zend.update(zend_updates or {})
         return raw, request, zend
 
-    def _converge_trace(self, raw: dict, request: dict, zend: dict, known: list | None = None) -> dict:
+    def _override_nonce_trace(self, status: int, nonce_file: str) -> tuple[dict, dict, dict]:
+        # Cookie Notice cn_api_request: the 99-wordpress.php override of check_ajax_referer reads
+        # `nonce`, `_ajax_nonce` and `_wpnonce` (isset, helper depth 2); none was sent.
+        raw, request, zend = self._batch_trace()
+        request["response"] = {"status_code": status}
+        for name in ("nonce", "_ajax_nonce", "_wpnonce"):
+            zend["callback_summaries"][0]["unique_parameters"].append(
+                {"source": "REQUEST", "path": [name], "helper_depth": 2, "observed_count": 1, "access_forms": ["isset"]})
+            zend["events"].append({
+                "source": "REQUEST", "path": [name], "operation": "isset", "file": nonce_file, "line": 20,
+                "callback_context": {"attributed": True, "root_callback": "Demo::fetch", "depth": 2}})
+        return raw, request, zend
+
+    @staticmethod
+    def _names(result: dict) -> set[str]:
+        rows = result["new_parameters"] + result["pending_probes"]
+        return {str(row.get("name") or row.get("parameter", {}).get("name")) for row in rows}
+
+    def test_override_ajax_nonce_and_wpnonce_reads_are_dropped_on_2xx(self) -> None:
+        # The override passes every nonce, so these two fields only cost a probe, a handoff and two
+        # fixed config rows. `nonce` is out of scope of this change and stays.
+        raw, request, zend = self._override_nonce_trace(200, "/var/www/fuzzer/overrides.d/99-wordpress.php")
+        for unsent in (False, True):
+            names = self._names(self._converge_trace(raw, request, zend, probe_unsent_guards=unsent))
+            self.assertNotIn("_ajax_nonce", names)
+            self.assertNotIn("_wpnonce", names)
+            self.assertIn("nonce", names)
+
+    def test_override_nonce_reads_stay_on_redirect(self) -> None:
+        # A 3xx handler needs the field sent: the redirect gate matches the override's nonce_field read.
+        raw, request, zend = self._override_nonce_trace(302, "/var/www/fuzzer/overrides.d/99-wordpress.php")
+        names = self._names(self._converge_trace(raw, request, zend))
+        self.assertTrue({"_ajax_nonce", "_wpnonce"} <= names)
+
+    def test_plugin_read_of_wpnonce_stays_on_2xx(self) -> None:
+        raw, request, zend = self._override_nonce_trace(200, "/var/www/html/wp-content/plugins/demo/demo.php")
+        names = self._names(self._converge_trace(raw, request, zend))
+        self.assertTrue({"_ajax_nonce", "_wpnonce"} <= names)
+
+    def _converge_trace(self, raw: dict, request: dict, zend: dict, known: list | None = None,
+                        **options) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             request_dir, zend_dir = Path(tmp) / "request", Path(tmp) / "zend"
             request_dir.mkdir()
@@ -360,7 +400,7 @@ class ZendDiscoveryTests(unittest.TestCase):
                 }]}, pass_artifacts_dir=request_dir, zend_events_dir=zend_dir,
                 registry={"schema_version": 1, "callback_map": {raw["callback_id"]: "Demo::fetch"}},
                 plugin_slug="demo-plugin", legacy_run_id="legacy-1",
-                known_state={"known_parameters": known or []},
+                known_state={"known_parameters": known or []}, **options,
             )
 
     def test_ajax_trace_adds_every_attributed_read_isset_and_empty_in_one_convergence(self) -> None:
