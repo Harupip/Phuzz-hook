@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from online_linked.coordination.candidate_identity import _batch_candidate_identity
+from online_linked.coordination.replay_request import restore_request_values
 from online_linked.static_primary import (
     StaticEndpoint, endpoint_key, in_static_scope, load_static_result, merge_sources, restore_static_params,
     static_param_keys,
@@ -338,6 +339,40 @@ class RestoreStaticParamsTests(unittest.TestCase):
     def test_param_absent_from_parent_is_not_invented(self):
         child = cfg(body=[("seen", "1")])
         self.assertEqual(restore_static_params(child, cfg(body=[("seen", "1")]), [("body", "gone")]), [])
+
+    def test_static_param_sent_but_not_read_keeps_parent_fuzz_role(self):
+        # Cookie Notice cn_api_request: v0 sends `plan` but a whitelist stops before reading it, so the
+        # child rebuilt from Zend reads keeps the row as fixed. The static param must stay fuzzed.
+        child = cfg(body=[("request", "fuzz"), ("plan", "fuzz")], fixed=["plan"])
+        parent = cfg(body=[("request", "fuzz"), ("plan", "fuzz")])
+        restore_static_params(child, parent, [("body", "plan")])
+        self.assertIn("plan", child["body_params"]["fuzz"])
+        self.assertNotIn("plan", child["body_params"]["fixed"])
+
+    def test_static_param_fixed_in_parent_stays_fixed(self):
+        # Static nonces stay fixed: the override passes any value, so fuzzing one only wastes energy.
+        child = cfg(body=[("cn_nonce", "fuzz")], fixed=["cn_nonce"])
+        parent = cfg(body=[("cn_nonce", "fuzz")], fixed=["cn_nonce"])
+        restore_static_params(child, parent, [("body", "cn_nonce")])
+        self.assertEqual(child["body_params"]["fixed"], ["cn_nonce"])
+        self.assertEqual(child["body_params"]["fuzz"], [])
+
+    def test_static_fuzz_role_survives_later_versions(self):
+        # restore_request_values keeps every name its parent fixed: once a static param went fixed in v1,
+        # v2..vN never fuzzed it again, even after Zend saw it read.
+        with tempfile.TemporaryDirectory() as tmp:
+            v0 = cfg(body=[("request", "fuzz"), ("plan", "fuzz")])
+            v1 = cfg(body=[("request", "fuzz"), ("plan", "fuzz")], fixed=["plan"])
+            restore_static_params(v1, v0, [("body", "plan")])
+            v1_path = Path(tmp) / "v1.json"
+            write(v1_path, v1)
+            v2 = cfg(body=[("request", "fuzz"), ("plan", "fuzz")])
+            restore_static_params(v2, v1, [("body", "plan")])
+            evidence = {"request_id": "r", "request": {"request_params": {
+                "body_params": {"request": "payment", "plan": "basic"}}}}
+            restore_request_values(v2, evidence, {"config_path": str(v1_path), "worker_run_id": "run-v1"})
+            self.assertIn("plan", v2["body_params"]["fuzz"])
+            self.assertNotIn("plan", v2["body_params"]["fixed"])
 
 
 class CampaignMergeTests(unittest.TestCase):

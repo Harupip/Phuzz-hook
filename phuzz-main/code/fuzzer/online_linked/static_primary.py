@@ -356,6 +356,15 @@ def restore_static_params(child_config: dict, parent_config: Mapping, keys: Sequ
             child_config[section_key] = section
         data = section.setdefault("data", [])
         if any(isinstance(existing, Mapping) and existing.get("name") == name for existing in data):
+            # A child rebuilt from Zend reads fixes a param sent but not read yet (a whitelist before it, say);
+            # the static param keeps its fuzz role, or the "parent fixed stays fixed" rule fixes it for good.
+            selectors = {name, re.escape(name)}
+            if selectors & set(parent_section.get("fuzz") or []):
+                fixed = section.get("fixed") or []
+                section["fixed"] = [item for item in fixed if item not in selectors]
+                fuzz = section.setdefault("fuzz", [])
+                if not selectors & set(fuzz):
+                    fuzz.append(re.escape(name))
             continue
         data.append(copy.deepcopy(dict(row)))
         for role in ("fixed", "fuzz"):
