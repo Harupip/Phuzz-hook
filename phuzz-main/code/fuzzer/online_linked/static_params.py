@@ -10,7 +10,7 @@ import json
 import os
 import re
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -114,13 +114,16 @@ def touched_inputs(trace_root: Path, callback: str) -> set[tuple[str, str]]:
 
 def classify_sites(
     sites: Sequence[Mapping[str, Any]], config_path: Path | None, touched: set[tuple[str, str]],
+    *, unproven: Iterable[tuple[str, str]] = (),
 ) -> dict[str, list[dict[str, Any]]]:
     """Split static fields into confirmed (in the config), touched (in a trace only) and untouched.
 
-    ``config_path`` None means nothing was published, so no field is confirmed.
+    ``config_path`` None means nothing was published, so no field is confirmed. ``unproven`` holds
+    (bucket, name) config rows that static primary put there before any read: they confirm nothing.
     """
     published = {(bucket, _root(name)) for bucket, name in (
         config_fields(Path(config_path), fuzzable_only=False) if config_path is not None else ())}
+    published -= {(bucket, _root(name)) for bucket, name in unproven}
     states: dict[str, list[dict[str, Any]]] = {"confirmed": [], "touched": [], "untouched": []}
     rows: dict[tuple[str, str], dict[str, Any]] = {}
     for site in sites:

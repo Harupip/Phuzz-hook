@@ -708,7 +708,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         self, root: Path, *, guards=("cn_param", "cn_nonce"), nonce_callback="fixture_callback",
         probe_status=200, deadline=None, send_cost=0.0, version_cap=None, v2_replay_unread=(),
         send_cost_by_run_id=None, numeric_gates=None, evidence_origin=None, missing_status=None,
-        function_guards=None, static_source=None, static_zip_member="fixture/cb.php",
+        function_guards=None, static_source=None, static_zip_member="fixture/cb.php", static_params=(),
     ):
         """Cookie Notice shape: PHP evaluates isset(action, cn_param, cn_nonce) left to right
         and stops at the first absent field, so each request reveals one more guard.
@@ -726,7 +726,8 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         ((value, names): sending that value in ``field`` reads ``names`` whatever the guard says) and ``branches``
         ({value: names}: sending that value reads only those ``names``, the branch it selects).
         ``static_source`` is the callback's PHP (line 2 starts it), written to ``static_zip_member`` of a
-        plugin ZIP that becomes ``static_params_zip``."""
+        plugin ZIP that becomes ``static_params_zip``. ``static_params`` are body names static primary puts in
+        v0 before any read (value ``fuzz``), recorded as the version's ``static_params``."""
         log: list[str] = []
         coordinator, parent, _, _ = self.make_probe_context(root, log, names=("cn_param",))
         if version_cap is not None:
@@ -743,6 +744,11 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             with zipfile.ZipFile(plugin_zip, "w") as archive:
                 archive.writestr(static_zip_member, static_source)
             coordinator.static_params_zip = plugin_zip
+        if static_params:
+            raw["seed"]["body"].update({name: "fuzz" for name in static_params})
+            raw["seed"]["fuzzable_params"] = list(static_params)
+            raw["static_params"] = [["body", name] for name in static_params]
+            parent["static_params"] = [["body", name] for name in static_params]
         parent.update(seed_item=raw, entrypoint_type="ajax", resolved_method="POST")
         Path(parent["config_path"]).write_text(json.dumps(build_config_for_seed_item(raw)[1]), encoding="utf-8")
         coordinator._reports["v0"] = {"suggested_seeds": [raw]}
@@ -1308,6 +1314,19 @@ function fixture_callback() {
                 self.assertIn("STATIC_BRANCH", self._all_discovery_reasons(coordinator))
                 self.assertEqual([e for e in coordinator.state["events"] if e.get("reason") == "NO_SEMANTIC_PROGRESS"], [])
                 self.assertEqual(log.count("worker_start"), 1)
+
+    def test_static_branch_opens_branches_whose_static_params_are_already_in_the_config(self):
+        # Static primary puts plan/method/license in v0 before PHP reads them (Cookie Notice run
+        # 2026-12-21: subscriptionID/plan/method sat in the config, never read, no STATIC_BRANCH probe).
+        # Being in the config is a static guess, not a read: the allowlist value must still be sent.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._branch_campaign(
+                Path(tmp), static_params=("terms", "email", "plan", "method", "license"))
+            self.assertIn("STATIC_BRANCH", self._all_discovery_reasons(coordinator))
+            self.assertIn("beta", self._probe_values(sends, "mode"))
+            self.assertIn("gamma", self._probe_values(sends, "mode"))
+            known = {p["name"] for p in coordinator._version(coordinator._active_version)["known_parameters"]}
+            self.assertLessEqual({"plan", "method", "license"}, known)
 
     def test_static_branch_uses_value_match_guards_but_not_ambiguous_ones(self):
         # Real in_array guards behind sanitize_key() are linked by value_match (cn_api_request's request):

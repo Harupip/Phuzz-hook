@@ -457,7 +457,10 @@ class GateRunner:
         if source is None:
             return None, []
         touched = touched_inputs(self._host.run_dir, str(metadata.get("callback_repr") or ""))
-        untouched = classify_sites(static_read_sites(source), config_path, touched)["untouched"]
+        # Static primary rows sit in the config before any read; only a Zend read proves them.
+        unproven = [(f"{location}_params", str(name)) for location, name in current.get("static_params") or []
+                    if location in {"body", "query"}]
+        untouched = classify_sites(static_read_sites(source), config_path, touched, unproven=unproven)["untouched"]
         tried = {
             (str(candidate.get("source") or "").upper(), str(candidate.get("name")), str(candidate["probe_value"]))
             for attempt in self._host.state.get("probe_attempts", [])
