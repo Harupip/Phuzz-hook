@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import argparse
 import json
-import statistics
 import subprocess
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -159,7 +156,7 @@ def changed_param_names(fuzz_request: Mapping, config: Mapping) -> list[str]:
     return changed
 
 
-# ---- evaluation.json, run validity and comparable pairs (spec sections 9 and 10) ----
+# ---- evaluation.json and run validity (spec section 9) ----
 
 REPLAY_INFRA_REASONS = frozenset({"V0_REPLAY_NO_ARTIFACT", "V0_REPLAY_PROCESS_FAILED"})
 REPLAY_INFRA_THRESHOLD = 0.2
@@ -169,7 +166,6 @@ FINISHED_STATUSES = frozenset({"VULN_FOUND", "BOUNDED_ONLINE_COMPLETE", "NOT_VER
 PHASES = ("replay", "probe", "fuzz")
 CONTRIBUTION_RESULTS = ("contribution_evidence", "reproduced_baseline_also", "reproduced_unstable",
                         "not_reproduced", "not_run")
-BUDGET_FIELDS = ("max_seconds", "max_versions", "campaign_seconds", "parallel", "parallel_nodes")
 
 
 def _state(candidate: Mapping[str, Any]) -> dict[str, Any]:
@@ -359,117 +355,3 @@ def write_evaluation(batch_state_path: Path, *, run_conditions: Mapping, agt_rep
     path = batch_state_path.parent / "evaluation.json"
     _write_json(path, evaluation)
     return path
-
-
-def comparable(a: Mapping, b: Mapping) -> tuple[bool, list[str]]:
-    """Two evaluations may be compared only when nothing but the arm options and the seed differ."""
-    reasons: list[str] = []
-    for label, evaluation in (("a", a), ("b", b)):
-        if (evaluation.get("experiment") or {}).get("validity") != "valid":
-            reasons.append(f"RUN_INVALID: {label}")
-    first, second = a.get("run_conditions") or {}, b.get("run_conditions") or {}
-    if first.get("zip_sha256") != second.get("zip_sha256") or not first.get("zip_sha256"):
-        reasons.append("ZIP_SHA256_DIFFERS")
-    if first.get("code_commit") != second.get("code_commit") or not first.get("code_commit"):
-        reasons.append("CODE_COMMIT_DIFFERS")
-    if first.get("experiment") is not True or second.get("experiment") is not True:
-        reasons.append("NOT_EXPERIMENT")
-    for field in BUDGET_FIELDS:
-        values = [budget.get(field) if isinstance(budget, Mapping) else None
-                  for budget in (first.get("budget"), second.get("budget"))]
-        if any(value is None or value == "" for value in values):
-            reasons.append(f"BUDGET_MISSING: {field}")
-        elif values[0] != values[1]:
-            reasons.append(f"BUDGET_DIFFERS: {field}")
-    return not reasons, reasons
-
-
-def _arm(evaluation: Mapping) -> str:
-    arm = (evaluation.get("run_conditions") or {}).get("arm") or {}
-    key = (int(arm.get("agt_all_gateways") or 0), int(arm.get("static_primary") or 0))
-    return {(0, 0): "A", (1, 0): "B", (1, 1): "C"}.get(key, f"agt={key[0]},static={key[1]}")
-
-
-def _spread(values: Sequence[float]) -> dict[str, float] | None:
-    values = [value for value in values if value is not None]
-    if not values:
-        return None
-    return {"min": min(values), "median": statistics.median(values), "max": max(values)}
-
-
-def _summarize(values: Sequence[Any]) -> Any:
-    present = [value for value in values if value is not None]
-    if not present:
-        return None
-    if all(isinstance(value, Mapping) for value in present):
-        keys = [key for key in present[0] if all(isinstance(v.get(key), (int, float)) for v in present)]
-        return {key: _spread([v[key] for v in present]) for key in keys}
-    if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in present):
-        return _spread(present)
-    return None
-
-
-def compare_runs(paths: Sequence[Path]) -> dict:
-    """min / median / max of every metric per arm; refuses any pair that is not comparable."""
-    evaluations = [(Path(path), json.loads(filesystem_path(Path(path)).read_text(encoding="utf-8-sig")))
-                   for path in paths]
-    refusals = []
-    for index, (path_a, a) in enumerate(evaluations):
-        for path_b, b in evaluations[index + 1:]:
-            ok, reasons = comparable(a, b)
-            if not ok:
-                refusals.append(f"{path_a.name} vs {path_b.name}: {', '.join(reasons)}")
-    if refusals:
-        raise ValueError("NOT_COMPARABLE: " + "; ".join(refusals))
-    arms: dict[str, list[Mapping]] = {}
-    for _, evaluation in evaluations:
-        arms.setdefault(_arm(evaluation), []).append(evaluation)
-    notes: dict[str, str] = {}
-    for _, evaluation in evaluations:
-        notes.update(evaluation.get("notes") or {})
-    result = {"runs": [str(path) for path, _ in evaluations], "arms": {}, "notes": notes}
-    for arm, members in sorted(arms.items()):
-        names = list(dict.fromkeys(name for member in members for name in (member.get("metrics") or {})))
-        result["arms"][arm] = {"runs": len(members), "metrics": {
-            name: _summarize([(member.get("metrics") or {}).get(name) for member in members]) for name in names}}
-    return result
-
-
-def _table(result: Mapping) -> str:
-    lines = []
-    for arm, data in result["arms"].items():
-        lines.append(f"Arm {arm} ({data['runs']} run(s))")
-        for name, value in data["metrics"].items():
-            if value is None:
-                lines.append(f"  {name}: null")
-            elif "min" in value:
-                lines.append(f"  {name}: min {value['min']} / median {value['median']} / max {value['max']}")
-            else:
-                parts = [f"{unit} min {v['min']} / median {v['median']} / max {v['max']}"
-                         for unit, v in value.items() if v is not None]
-                lines.append(f"  {name}: " + "; ".join(parts))
-    for key, note in result.get("notes", {}).items():
-        lines.append(f"Note ({key}): {note}")
-    return "\n".join(lines)
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m online_linked.evaluation")
-    commands = parser.add_subparsers(dest="command", required=True)
-    compare = commands.add_parser("compare", help="Compare evaluation.json files of comparable runs")
-    compare.add_argument("evaluations", nargs="+")
-    compare.add_argument("--output", default="evaluation-compare.json")
-    args = parser.parse_args(argv)
-    try:
-        result = compare_runs([Path(path) for path in args.evaluations])
-    except ValueError as exc:
-        print(str(exc))
-        return 2
-    print(_table(result))
-    _write_json(Path(args.output), result)
-    print(f"Comparison written: {args.output}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

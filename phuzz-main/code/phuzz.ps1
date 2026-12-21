@@ -38,8 +38,6 @@ param(
     [int]$OnlineAgtAllGateways,
     [ValidateRange(0, 1)]
     [int]$OnlineStaticPrimary,
-    [ValidateRange(0, 1)]
-    [int]$OnlineExperiment,
     [ValidateRange(0, 100000)]
     [int]$StopOnVulnCount,
     [switch]$DryRun,
@@ -85,7 +83,6 @@ Options:
   -OnlineStaticParams <0|1>  Try allowlist values that static code puts above AJAX reads Zend never saw. Default: 0.
   -OnlineAgtAllGateways <0|1>      AGT requests to all ten WordPress gateways. Default: 0.
   -OnlineStaticPrimary <0|1>       PHUZZ static configs as the primary candidate source (sets -OnlineStaticParams 1). Default: 0.
-  -OnlineExperiment <0|1>          Experiment run: reset DB/tmpfs, seeded workers, evaluation.json. Default: 0.
   -StopOnVulnCount <count>         Stop after this many findings; 0 keeps fuzzing.
   -UseZendDiscovery                Accepted for existing online-linked commands; always enabled.
   -NoFollowLogs                    Accepted for existing online-linked commands; campaigns are bounded.
@@ -178,7 +175,6 @@ $OnlineKeepRuntimeArtifacts = $runtimeSettings["OnlineKeepRuntimeArtifacts"]
 $OnlineStaticParams = $runtimeSettings["OnlineStaticParams"]
 $OnlineAgtAllGateways = $runtimeSettings["OnlineAgtAllGateways"]
 $OnlineStaticPrimary = $runtimeSettings["OnlineStaticPrimary"]
-$OnlineExperiment = $runtimeSettings["OnlineExperiment"]
 $StopOnVulnCount = $runtimeSettings["StopOnVulnCount"]
 
 if ($AllPlugins -and $PSBoundParameters.ContainsKey("PluginSlug")) {
@@ -237,7 +233,6 @@ $runnerParams["OnlineKeepRuntimeArtifacts"] = $OnlineKeepRuntimeArtifacts
 $runnerParams["OnlineStaticParams"] = $OnlineStaticParams
 $runnerParams["OnlineAgtAllGateways"] = $OnlineAgtAllGateways
 $runnerParams["OnlineStaticPrimary"] = $OnlineStaticPrimary
-$runnerParams["OnlineExperiment"] = $OnlineExperiment
 
 if ($AllPlugins) {
     $batchDirectory = if ($pluginZipDir) { $pluginZipDir } else { $pluginDir }

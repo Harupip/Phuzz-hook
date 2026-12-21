@@ -1287,11 +1287,12 @@ class GeneratedConfigPowerShellContractTests(unittest.TestCase):
         script_path = FUZZER_DIR.parent / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1"
         script = script_path.read_text(encoding="utf-8-sig")
 
-        self.assertIn("Invoke-ZendRestRouteBootstrap", script)
-        self.assertIn("http://localhost:8080/?rest_route=/", script)
+        # The gateway step (REST bootstrap, or AGT with ONLINE_AGT_ALL_GATEWAYS=1) lives in invoke-online-linked.ps1.
+        bootstrap = (script_path.parent / "invoke-online-linked.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn('Invoke-ZendRestRouteBootstrap -Url "http://localhost:8080/?rest_route=/"', bootstrap)
         self.assertLess(
-            script.index("Invoke-ZendRestRouteBootstrap"),
-            script.index("Export-LiveSeedSuggestions"),
+            script.index("Invoke-PhuzzGatewayBootstrap -AgtAllGateways"),
+            script.index("Export-LiveSeedSuggestions -ScriptRoot"),
         )
 
     def test_zend_runner_resets_shared_runtime_artifacts_before_starting_fuzzer(self):

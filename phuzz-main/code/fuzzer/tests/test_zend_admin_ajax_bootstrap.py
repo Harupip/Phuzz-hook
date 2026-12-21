@@ -156,7 +156,9 @@ class ZendAdminAjaxBootstrapTests(unittest.TestCase):
 
 class ZendAdminAjaxBootstrapWiringTests(unittest.TestCase):
     def test_probe_runs_for_every_plugin_right_after_rest_bootstrap(self) -> None:
-        script = SCRIPT.read_text(encoding="utf-8-sig")
+        # The gateway step moved to Invoke-PhuzzGatewayBootstrap; the runner calls it for every plugin.
+        self.assertIn("Invoke-PhuzzGatewayBootstrap", SCRIPT.read_text(encoding="utf-8-sig"))
+        script = (SCRIPT.parent / "invoke-online-linked.ps1").read_text(encoding="utf-8-sig")
         rest_call = 'Invoke-ZendRestRouteBootstrap -Url "http://localhost:8080/?rest_route=/"'
         ajax_call = f'{FUNCTION} -Url "http://localhost:8080"'
 

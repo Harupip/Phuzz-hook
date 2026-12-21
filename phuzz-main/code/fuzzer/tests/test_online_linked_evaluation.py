@@ -22,10 +22,7 @@ from online_linked.evaluation import (
     CONTRIBUTION_LIMIT,
     changed_param_names,
     classify_contribution,
-    comparable,
-    compare_runs,
     handler_executed,
-    main,
     phase_of_trace,
     reached_inputs,
     record_reach,
@@ -352,7 +349,7 @@ BUDGET = {"max_seconds": 600, "max_versions": 8, "campaign_seconds": 3600, "para
 
 
 def conditions(**extra):
-    values = {"zip_sha256": "z" * 64, "code_commit": "c0ffee", "experiment": True, "experiment_seed": 7,
+    values = {"zip_sha256": "z" * 64, "code_commit": "c0ffee", "experiment": True,
               "budget": dict(BUDGET), "arm": {"agt_all_gateways": 1, "static_primary": 1},
               "environment_reset": True, "tmpfs_percent_start": 3.0}
     values.update(extra)
@@ -578,94 +575,6 @@ class EvaluationMetricsTests(unittest.TestCase):
         evaluation = self.evaluate(fixture, experiment=experiment)
         self.assertEqual(evaluation["experiment"], experiment)
         self.assertEqual(evaluation["run_conditions"]["code_commit"], "c0ffee")
-
-
-def evaluation_file(root: Path, name: str, *, arm=(1, 1), valid=True, executed=(3, 4), seed=7, **conditions_extra):
-    path = root / f"{name}.json"
-    path.write_text(json.dumps({
-        "schema_version": 1,
-        "run_conditions": conditions(arm={"agt_all_gateways": arm[0], "static_primary": arm[1]},
-                                     experiment_seed=seed, **conditions_extra),
-        "experiment": {"status": "completed", "validity": "valid" if valid else "invalid",
-                       "invalid_reasons": [] if valid else ["DISK_FULL"]},
-        "metrics": {"executed": {"endpoints": executed[0], "candidates": executed[1]}, "observed_params": executed[0] * 5,
-                    "observation_ratio": 0.5, "not_in_static_output": {"endpoints": 1, "candidates": 2}
-                    if arm[1] else None},
-        "notes": {"not_in_static_output": "absent from PHUZZ static config output; hook detection not checked"}
-        if arm[1] else {},
-    }), encoding="utf-8")
-    return path
-
-
-class ComparisonTests(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def load(self, path):
-        return json.loads(path.read_text(encoding="utf-8"))
-
-    def test_comparable_rejects_budget_difference_but_runs_stay_valid(self):
-        a = self.load(evaluation_file(self.root, "a", arm=(1, 0)))
-        b = self.load(evaluation_file(self.root, "b", budget={**BUDGET, "max_seconds": 900}))
-        ok, reasons = comparable(a, b)
-        self.assertFalse(ok)
-        self.assertEqual(reasons, ["BUDGET_DIFFERS: max_seconds"])
-        self.assertEqual((a["experiment"]["validity"], b["experiment"]["validity"]), ("valid", "valid"))
-
-    def test_comparable_rejects_matching_incomplete_budgets(self):
-        for budget in (None, {}, {**BUDGET, "parallel_nodes": None}):
-            a = self.load(evaluation_file(self.root, "a", budget=budget))
-            b = self.load(evaluation_file(self.root, "b", budget=budget))
-            ok, reasons = comparable(a, b)
-            self.assertFalse(ok)
-            self.assertIn("BUDGET_MISSING: parallel_nodes", reasons)
-
-    def test_comparable_allows_only_arm_and_seed_to_differ(self):
-        a = self.load(evaluation_file(self.root, "a", arm=(0, 0), seed=1))
-        self.assertEqual(comparable(a, self.load(evaluation_file(self.root, "b", arm=(1, 1), seed=2))), (True, []))
-        self.assertEqual(comparable(a, self.load(evaluation_file(self.root, "c", code_commit="beef")))[1],
-                         ["CODE_COMMIT_DIFFERS"])
-        self.assertEqual(comparable(a, self.load(evaluation_file(self.root, "d", zip_sha256="y" * 64)))[1],
-                         ["ZIP_SHA256_DIFFERS"])
-        self.assertEqual(comparable(a, self.load(evaluation_file(self.root, "e", experiment=False)))[1],
-                         ["NOT_EXPERIMENT"])
-
-    def test_compare_refuses_invalid_run(self):
-        paths = [evaluation_file(self.root, "a"), evaluation_file(self.root, "b", valid=False)]
-        with self.assertRaises(ValueError) as raised:
-            compare_runs(paths)
-        self.assertIn("RUN_INVALID", str(raised.exception))
-
-    def test_compare_reports_endpoint_and_candidate_units(self):
-        paths = [evaluation_file(self.root, f"c{i}", executed=(i, i + 2)) for i in (2, 3, 5)]
-        paths.append(evaluation_file(self.root, "b1", arm=(1, 0), executed=(1, 1)))
-        result = compare_runs(paths)
-        self.assertEqual(result["arms"]["C"]["runs"], 3)
-        self.assertEqual(result["arms"]["C"]["metrics"]["executed"],
-                         {"endpoints": {"min": 2, "median": 3, "max": 5}, "candidates": {"min": 4, "median": 5, "max": 7}})
-        self.assertIsNone(result["arms"]["B"]["metrics"]["not_in_static_output"])
-        self.assertEqual(result["notes"]["not_in_static_output"],
-                         "absent from PHUZZ static config output; hook detection not checked")
-
-    def test_cli_prints_table_and_writes_json(self):
-        paths = [evaluation_file(self.root, "a"), evaluation_file(self.root, "b", arm=(1, 0))]
-        output = self.root / "out.json"
-        printed = io.StringIO()
-        with redirect_stdout(printed):
-            code = main(["compare", *map(str, paths), "--output", str(output)])
-        self.assertEqual(code, 0)
-        self.assertIn("executed", printed.getvalue())
-        self.assertEqual(set(self.load(output)["arms"]), {"B", "C"})
-
-    def test_cli_refusal_exits_non_zero(self):
-        paths = [evaluation_file(self.root, "a"), evaluation_file(self.root, "b", code_commit="beef")]
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(main(["compare", *map(str, paths), "--output", str(self.root / "o.json")]), 2)
-        self.assertFalse((self.root / "o.json").exists())
 
 
 class NoSecretTests(unittest.TestCase):

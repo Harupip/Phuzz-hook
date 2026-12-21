@@ -39,8 +39,6 @@ param(
     [int]$OnlineAgtAllGateways,
     [ValidateRange(0, 1)]
     [int]$OnlineStaticPrimary,
-    [ValidateRange(0, 1)]
-    [int]$OnlineExperiment,
     [ValidateRange(0, 100000)]
     [int]$StopOnVulnCount
 )
@@ -69,7 +67,6 @@ $OnlineKeepRuntimeArtifacts = $runtimeSettings["OnlineKeepRuntimeArtifacts"]
 $OnlineStaticParams = $runtimeSettings["OnlineStaticParams"]
 $OnlineAgtAllGateways = $runtimeSettings["OnlineAgtAllGateways"]
 $OnlineStaticPrimary = $runtimeSettings["OnlineStaticPrimary"]
-$OnlineExperiment = $runtimeSettings["OnlineExperiment"]
 $StopOnVulnCount = $runtimeSettings["StopOnVulnCount"]
 $pluginScript = Join-Path $scriptRoot "web\applications\wordpress\_plugins\download-plugins.ps1"
 $fuzzerService = "fuzzer-wordpress-plugin"
@@ -960,6 +957,8 @@ try {
         $phuzzOldConfigsDir = Join-Path $scriptRoot ("fuzzer\output\phuzz-old-configs\{0}" -f $legacyRunId)
         New-PhuzzOldConfigs -ScriptRoot $scriptRoot -PluginZip $requiredPlugin -OutputDir $phuzzOldConfigsDir
     }
+    # Static primary starts on an empty database and tmpfs (no backup); a normal run keeps the database.
+    $environmentReset = Reset-PhuzzStaticPrimaryEnvironment -StaticPrimary $OnlineStaticPrimary -ComposeArgs $composeArgs
 
     Start-WordPressWithTheme `
         -ScriptRoot $scriptRoot `
@@ -977,9 +976,11 @@ try {
     Write-Host "Starting fuzzer container"
     Invoke-Compose -ComposeArgs $composeArgs -AdditionalArgs @("up", "-d", $fuzzerService, "--build")
 
+    $phase1OutputDir = Join-Path $scriptRoot ("fuzzer\output\online-seed-generation\{0}" -f $legacyRunId)
+    $agtReportPath = Join-Path $phase1OutputDir "agt-report.json"
     if ($UseZendDiscovery) {
-        Invoke-ZendRestRouteBootstrap -Url "http://localhost:8080/?rest_route=/"
-        Invoke-ZendAdminAjaxBootstrap -Url "http://localhost:8080"
+        Invoke-PhuzzGatewayBootstrap -AgtAllGateways $OnlineAgtAllGateways -ScriptRoot $scriptRoot `
+            -AgtReportPath $agtReportPath -ComposeArgs $composeArgs
         if ($PluginSlug -eq "hp-ap") {
             Invoke-ZendAdminPostFixtureProbe -Url "http://localhost:8080" -LegacyRunId $legacyRunId
         }
@@ -1007,6 +1008,16 @@ try {
         -SeedOutputDir $onlineSeedOutputDir `
         -LegacyRunId $legacyRunId `
         -ComposeArgs $composeArgs
+    # Static primary brings its own report; off, the campaign gets today's arguments.
+    $runConditionsPath = Join-Path $phase1OutputDir "run_conditions.json"
+    if ($OnlineStaticPrimary -eq 1) {
+        Write-PhuzzRunConditions -Path $runConditionsPath -ScriptRoot $scriptRoot -PluginZip $requiredPlugin `
+            -EnvironmentReset $environmentReset -AgtAllGateways $OnlineAgtAllGateways `
+            -StaticPrimary $OnlineStaticPrimary -ComposeArgs $composeArgs
+    }
+    $staticPrimaryParameters = Get-StaticPrimaryOnlineLinkedParameters -StaticPrimary $OnlineStaticPrimary `
+        -AgtAllGateways $OnlineAgtAllGateways -StaticConfigsDir $phuzzOldConfigsDir -PluginZip $requiredPlugin `
+        -RunConditionsPath $runConditionsPath -AgtReportPath $agtReportPath
     Invoke-OnlineLinked `
         -ScriptRoot $scriptRoot `
         -PluginSlug $PluginSlug `
@@ -1027,7 +1038,7 @@ try {
         -OnlineComparePrompt $comparePrompt `
         -OnlineCompareReferencesDir $runtimeSettings["OnlineCompareReferencesDir"] `
         -PhuzzOldConfigsDir $phuzzOldConfigsDir `
-        -StaticPrimaryConfigsDir $(if ($OnlineStaticPrimary -eq 1) { $phuzzOldConfigsDir } else { "" }) `
+        @staticPrimaryParameters `
         -OverridePath $overridePath `
         -ComposeArgs $composeArgs
 } finally {

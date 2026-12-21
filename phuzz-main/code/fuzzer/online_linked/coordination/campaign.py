@@ -878,7 +878,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
                         help="Experiment run: record reach evidence, run validity and evaluation.json (default off)")
     parser.add_argument("--run-conditions", default="",
                         help="run_conditions.json written by the wrapper for an --experiment run")
-    parser.add_argument("--experiment-seed", type=int, default=None, help="Base FUZZER_SEED of an experiment run")
     parser.add_argument("--plugin-zip", default="", help="Plugin ZIP of the run; required with --experiment")
     parser.add_argument("--agt-report", default="", help="agt-report.json written by the AGT gateway step")
     parser.add_argument("--service", default="fuzzer-wordpress-plugin")

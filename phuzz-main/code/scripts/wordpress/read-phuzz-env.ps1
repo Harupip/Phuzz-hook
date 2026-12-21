@@ -109,7 +109,6 @@ function Resolve-PhuzzRuntimeSettings {
         OnlineStaticParams = $staticParams
         OnlineAgtAllGateways = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineAgtAllGateways" -Key "ONLINE_AGT_ALL_GATEWAYS" -Default 0 -Minimum 0 -Maximum 1
         OnlineStaticPrimary = $staticPrimary
-        OnlineExperiment = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "OnlineExperiment" -Key "ONLINE_EXPERIMENT" -Default 0 -Minimum 0 -Maximum 1
         StopOnVulnCount = Get-PhuzzIntSetting -Settings $settings -BoundParameters $BoundParameters -ParameterName "StopOnVulnCount" -Key "HOOKPHUZZ_STOP_ON_VULN" -Default 0 -Minimum 0 -Maximum 100000
     }
 }
