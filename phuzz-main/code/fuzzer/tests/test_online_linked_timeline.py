@@ -475,6 +475,8 @@ class CampaignTimelineTests(unittest.TestCase):
             text = (root / "output/online-linked/run/timeline.md").read_text(encoding="utf-8")
             self.assertIn("wp_ajax_fixture", text)
             self.assertIn("| gate v0 |", text)
+            summary = (root / "output/online-linked/run/summary.md").read_text(encoding="utf-8")
+            self.assertIn("| fixture | OK |", summary)
 
 
 if __name__ == "__main__":

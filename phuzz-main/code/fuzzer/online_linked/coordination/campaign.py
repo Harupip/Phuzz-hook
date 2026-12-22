@@ -39,6 +39,7 @@ from online_linked.export import export_online_linked_batch
 from online_linked.static_params import write_static_params_report
 from online_linked.evaluation import read_run_environment, run_validity, write_evaluation
 from online_linked.static_primary import export_static_fallback, load_static_result, merge_sources, static_configs_hash
+from online_linked.summary import write_run_summary
 
 
 def _sync_callback_registry_to_web(registry_path: Path) -> None:
@@ -818,6 +819,10 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 write_static_params_report(batch_state_path, static_params_zip)
         except Exception as exc:
             print(f"STATIC_PARAMS_REPORT_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+    try:
+        print(f"Online-linked summary: {write_run_summary(batch_dir)}")
+    except Exception as exc:
+        print(f"SUMMARY_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
     print(f"Online-linked batch state: {batch_state_path}")
     print(f"Online-linked campaign status: {batch_state['campaign_status']}")
     print(f"Online-linked candidates: {len(batch_state['candidates'])}")
