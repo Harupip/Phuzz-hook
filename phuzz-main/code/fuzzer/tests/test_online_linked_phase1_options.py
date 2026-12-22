@@ -344,6 +344,18 @@ class EnvironmentResetTests(unittest.TestCase):
         self.assertLess(generate, reset)
         self.assertLess(reset, start)
 
+    def test_static_primary_never_asks_to_compare(self):
+        # Its configs start from the PHUZZ old ones and keep every static param, so the diff has nothing to tell.
+        text = (CODE_DIR / "scripts" / "wordpress" / "run-wordpress-phuzz.ps1").read_text(encoding="utf-8")
+        line = next(row.strip() for row in text.splitlines() if row.strip().startswith("$comparePrompt ="))
+        for setting, no_prompt, static_primary, expected in (
+                (1, "$false", 1, "False"), (1, "$false", 0, "True"), (1, "$true", 0, "False"), (0, "$false", 0, "False")):
+            with self.subTest(setting=setting, no_prompt=no_prompt, static_primary=static_primary):
+                output = _run_ps(f"$runtimeSettings = @{{ OnlineComparePrompt = {setting} }}; "
+                                 f"$NoComparePrompt = {no_prompt}; $OnlineStaticPrimary = {static_primary}; "
+                                 f"{line}; \"$comparePrompt\"")
+                self.assertEqual(output.strip(), expected)
+
 
 class NewPhuzzOldConfigsStatusTests(unittest.TestCase):
     """Static primary reads <dir>.status.json; a missing ZIP must read as no_input, never as an empty result."""

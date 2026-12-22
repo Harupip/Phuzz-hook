@@ -950,9 +950,10 @@ try {
         -NoPrompt:$NoDependencyPrompt)
 
     . (Join-Path $scriptDir "invoke-online-linked.ps1")
-    $comparePrompt = [bool]$runtimeSettings["OnlineComparePrompt"] -and -not $NoComparePrompt
+    # Static primary starts from the PHUZZ old configs and keeps their params: nothing to compare.
+    $comparePrompt = [bool]$runtimeSettings["OnlineComparePrompt"] -and -not $NoComparePrompt -and $OnlineStaticPrimary -ne 1
     $phuzzOldConfigsDir = ""
-    # Static primary needs the static configs whether or not the comparison prompt is on.
+    # Static primary needs the static configs even though it never asks to compare.
     if ($comparePrompt -or $OnlineStaticPrimary -eq 1) {
         $phuzzOldConfigsDir = Join-Path $scriptRoot ("fuzzer\output\phuzz-old-configs\{0}" -f $legacyRunId)
         New-PhuzzOldConfigs -ScriptRoot $scriptRoot -PluginZip $requiredPlugin -OutputDir $phuzzOldConfigsDir
