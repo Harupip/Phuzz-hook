@@ -1383,9 +1383,13 @@ class OnlineLinkedCoordinator:
             ):
                 self._record_event({**discovery, "event_id": "", "status": "IGNORED",
                                     "reason": "NO_SEMANTIC_PROGRESS"})
-                if any(duplicate is not None and duplicate["version"] == parent["version"] for duplicate in duplicates):
-                    # The parent already sends these params (static ones, say): reading them again must not pause
-                    # its worker for the same child. Kept apart from known_parameters, which mean replay-verified.
+                if any(duplicate is not None and (
+                    duplicate["version"] == parent["version"]
+                    or duplicate.get("parent_version") == parent["version"] and duplicate.get("status") == "guard_unverified"
+                ) for duplicate in duplicates):
+                    # The parent already sends these params (static ones, say), or the plugin rejected its child
+                    # that did: reading them again must not pause its worker for the same child.
+                    # Kept apart from known_parameters, which mean replay-verified.
                     known = {_parameter_key(p) for p in parent.get("known_parameters", [])}
                     parent["duplicate_parameters"] = list({
                         _parameter_key(p): p

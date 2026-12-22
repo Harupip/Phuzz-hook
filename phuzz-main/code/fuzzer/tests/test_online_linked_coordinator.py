@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import io
 import json
 import os
@@ -26,6 +27,7 @@ if str(FUZZER_DIR) not in __import__("sys").path:
 
 from online_linked.coordination.campaign import run_online_linked
 from online_linked.coordination.candidate_identity import _batch_candidate_identity, _candidate_context_key
+from online_linked.coordination.probe_results import replay_verdict
 from online_linked.coordinator import OnlineLinkedCoordinator, OnlineLinkedError
 from hook_energy.seed_generation.generated_config_runner import STOP_ON_VULN_EXIT_CODE
 from core import online_handoff as handoff
@@ -995,6 +997,22 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertEqual(coordinator.state["terminal_status"], "NOT_VERIFIED")
             self.assertEqual(coordinator.state["terminal_reason"], "DISCOVERY_STOPPED")
             self.assertNotIn("worker_start", log)
+
+    def test_400_child_of_a_static_config_leaves_the_static_config_fuzzing(self):
+        # PHUZZ old fuzzes this config whatever a request answers. A child that gets a 400 must not end
+        # the hook: that would fuzz less than PHUZZ old. The child itself stays unproven and gets no worker.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, _ = self._guard_chain_campaign(
+                Path(tmp), evidence_origin="v0_gate", missing_status=400, nonce_callback="other_callback",
+                static_params=("popup",),
+            )
+            versions = {version["version"]: version for version in coordinator.state["versions"]}
+            self.assertFalse(versions["v1"]["replay_result"]["passed"])
+            self.assertEqual(versions["v1"]["worker_status"], "not_started_guard_unverified")
+            self.assertNotIn("worker_start", log)
+            self.assertIsNone(coordinator.state["terminal_status"])
+            self.assertEqual(coordinator._active_version, "v0")
+            self.assertTrue(coordinator._active_container)
 
     def test_non_ajax_400_child_still_defers(self):
         # Replay guard discovery is AJAX-only; a non-AJAX 400 child keeps the old deferral.
@@ -2978,6 +2996,41 @@ function fixture_callback() {
             self.assertNotIn("worker_start", log)
             self.assertEqual(coordinator.state["terminal_reason"], "V0_REGISTRY_MISSING")
 
+    def _run_v0_answering(self, root, status, **kwargs):
+        log = []
+        coordinator = self.make_coordinator(root, log, discovers_parameter=False, **kwargs)
+        replay = coordinator.replay_runner
+        def answer(*args, **options):
+            report = replay(*args, **options)
+            report["runs"][0]["request_payload"]["response"] = {"status_code": status}
+            return report
+        coordinator.replay_runner = answer
+        coordinator.run()
+        return coordinator, log
+
+    def test_static_config_is_fuzzed_although_its_first_request_gets_a_4xx(self):
+        # "fuzz" is rarely a valid id, so many callbacks answer 400 at first. PHUZZ old fuzzes them anyway,
+        # and the code before the rejection can hold a bug. It proves nothing about the config, though:
+        # the gate stays failed, so the exporter keeps it out of final-configs.
+        for status in (400, 403, 404):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                coordinator, log = self._run_v0_answering(Path(tmp), status, static_body=("popup",))
+                version = coordinator.state["versions"][0]
+                self.assertIn("worker_start", log)
+                self.assertEqual(coordinator.state["terminal_status"], "BOUNDED_ONLINE_COMPLETE")
+                self.assertFalse(version["readiness"]["passed"])
+                self.assertEqual(version["readiness"]["reason"], "GUARD_SATISFACTION_UNKNOWN")
+                from online_linked.export import _verified_config
+                with self.assertRaisesRegex(ValueError, "GATE_NOT_VERIFIED"):
+                    _verified_config(version)
+
+    def test_static_config_with_a_5xx_or_unproven_redirect_is_still_blocked(self):
+        for status in (302, 500):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                coordinator, log = self._run_v0_answering(Path(tmp), status, static_body=("popup",))
+                self.assertNotIn("worker_start", log)
+                self.assertEqual(coordinator.state["terminal_reason"], "GUARD_SATISFACTION_UNKNOWN")
+
     def test_v0_error_response_blocks_fuzz_ready_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = []
@@ -3280,6 +3333,44 @@ function fixture_callback() {
             self.assertEqual(log.count("pause_requested"), 1)
             # The rebuilt child was never replayed, so nothing may call the param verified on v0.
             self.assertEqual(coordinator.state["versions"][0]["known_parameters"], [])
+
+    def _rejected_child_campaign(self, root, log, reads):
+        """v0 is a static config; every child replay gets an error answer (Pretty Link prli_delay_popup: 400)."""
+        coordinator = self._static_reread_campaign(root, log, reads)
+
+        def rejected(**kwargs):
+            return dataclasses.replace(
+                replay_verdict(**kwargs), callback_passed=True, non_success_response=True, response_status=400)
+
+        with patch("online_linked.coordination.worker_runner.replay_verdict", rejected):
+            coordinator.run()
+        return coordinator
+
+    def test_params_of_a_rejected_child_do_not_pause_the_worker_again(self):
+        # Pretty Link prli_delay_popup, run 2026-12-22: v1 (v0 + "security") got a 400, then each later read of
+        # "security" paused the worker to rebuild v1, 24 times: 14 of the hook's 61 fuzz seconds.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = []
+            coordinator = self._rejected_child_campaign(
+                Path(tmp), log, {f"req-{name}": ["new_param", "security"] for name in "abcde"})
+            versions = {version["version"]: version for version in coordinator.state["versions"]}
+            self.assertEqual(versions["v1"]["status"], "guard_unverified")
+            self.assertEqual(log.count("worker_start"), 1)
+            reasons = [event.get("reason") for event in coordinator.state["events"]]
+            self.assertEqual(reasons.count("NO_SEMANTIC_PROGRESS"), 1)
+            # One pause to try v1, one that finds the same v1 again and remembers it.
+            self.assertEqual(log.count("pause_requested"), 2)
+            # Remembered is not verified: no config may count "security" as proven.
+            self.assertEqual(versions["v0"]["known_parameters"], [])
+
+    def test_param_not_in_the_rejected_child_is_still_tried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = self._rejected_child_campaign(Path(tmp), [], {
+                "req-a": ["new_param", "security"], "req-b": ["new_param", "security"],
+                "req-c": ["new_param", "security", "found_later"]})
+            versions = coordinator.state["versions"]
+            self.assertEqual([version["version"] for version in versions], ["v0", "v1", "v2"])
+            self.assertIn("found_later", {p["name"] for p in versions[2]["known_parameters"]})
 
     def test_new_param_after_a_duplicate_child_still_creates_a_version(self):
         with tempfile.TemporaryDirectory() as tmp:

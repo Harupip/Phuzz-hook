@@ -304,7 +304,9 @@ class WorkerRunner:
                     running_parent=parent,
                 )
             if non_success_response and target is child:
-                if not self._host._replay_discovery_active and not self._host.state.get("terminal_status"):
+                # A static parent keeps fuzzing (the caller resumes it), as PHUZZ old would.
+                if (not self._host._replay_discovery_active and not self._host.state.get("terminal_status")
+                        and not parent.get("static_params")):
                     self._host.state.update(terminal_status="PARTIAL", terminal_reason="GUARD_SATISFACTION_UNKNOWN")
                 record_replay_event("DEFERRED", "GUARD_SATISFACTION_UNKNOWN")
                 self._host._write_state()
