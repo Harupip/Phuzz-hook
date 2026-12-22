@@ -382,6 +382,24 @@ class ZendDiscoveryTests(unittest.TestCase):
         names = self._names(self._converge_trace(raw, request, zend))
         self.assertTrue({"_ajax_nonce", "_wpnonce"} <= names)
 
+    def test_admin_post_nonce_known_from_a_redirect_is_not_missing_on_2xx(self) -> None:
+        # Outside AJAX a known field the trace lacks means another branch (REPLAY_FAILED). The handler read
+        # the nonce both times, so the 2xx reply must not look like a different branch.
+        known: list = []
+        for status in (302, 200):
+            raw, request, zend = self._override_nonce_trace(status, "/var/www/fuzzer/overrides.d/99-wordpress.php")
+            raw["hook_name"] = "admin_post_demo"
+            for item in (raw, raw["seed"]):
+                item.pop("entrypoint_type", None)
+            request.pop("canonical_identity_id", None)
+            sent = {row["path"][0]: "1" for row in zend["callback_summaries"][0]["unique_parameters"]}
+            request["request_params"]["body_params"] = sent
+            result = self._converge_trace(raw, request, zend, known=known)
+            known = result["known_parameters"]
+            self.assertIn("_wpnonce", {row["name"] for row in known})
+        self.assertEqual(result["missing_parameters"], [])
+        self.assertNotEqual(result["status"], "REPLAY_FAILED")
+
     def _converge_trace(self, raw: dict, request: dict, zend: dict, known: list | None = None,
                         **options) -> dict:
         with tempfile.TemporaryDirectory() as tmp:

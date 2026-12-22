@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from filesystem_paths import filesystem_path
 from online_linked.coordination.candidate_identity import _batch_candidate_identity
 
 
@@ -403,9 +404,9 @@ def export_static_fallback(batch_state_path: Path, static_dir: Path) -> list[dic
     below PHUZZ old. A rerun rewrites the folder.
     """
     batch_dir = Path(batch_state_path).parent
-    batch = json.loads(Path(batch_state_path).read_text(encoding="utf-8-sig"))
+    batch = json.loads(filesystem_path(batch_state_path).read_text(encoding="utf-8-sig"))
     summary_path = batch_dir / "final-config-summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8-sig"))
+    summary = json.loads(filesystem_path(summary_path).read_text(encoding="utf-8-sig"))
     exported = {row.get("hook_name") for row in summary.get("candidates") or []
                 if isinstance(row, Mapping) and row.get("selected_version") is not None}
     reasons: dict[Any, str] = {}
@@ -415,24 +416,24 @@ def export_static_fallback(batch_state_path: Path, static_dir: Path) -> list[dic
     pending = {(row.get("item") or {}).get("hook_name") for row in batch.get("pending_candidates") or []
                if isinstance(row, Mapping) and isinstance(row.get("item"), Mapping)}
     folder = batch_dir / FALLBACK_DIR
-    for stale in folder.glob("*.json") if folder.is_dir() else ():
+    for stale in filesystem_path(folder).glob("*.json") if filesystem_path(folder).is_dir() else ():
         stale.unlink()
     rows = []
     for hook, paths in sorted(_static_config_files(static_dir).items()):
         if hook in exported:
             continue
-        folder.mkdir(parents=True, exist_ok=True)
+        filesystem_path(folder).mkdir(parents=True, exist_ok=True)
         configs = []
         for path in paths:
             content = path.read_bytes()
-            (folder / path.name).write_bytes(content)
+            filesystem_path(folder / path.name).write_bytes(content)
             configs.append({"config_path": str(folder / path.name), "source_config_path": str(path),
                             "sha256": hashlib.sha256(content).hexdigest()})
         rows.append({"hook_name": hook,
                      "reason": reasons.get(hook) or ("NOT_STARTED" if hook in pending else "NOT_RUN"),
                      "configs": configs})
     summary["static_fallback"] = rows
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    filesystem_path(summary_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     if rows:
         print(f"Static fallback configs (PHUZZ old, not proven by this run): {folder} "
               f"({sum(len(row['configs']) for row in rows)} files, {len(rows)} hooks)")

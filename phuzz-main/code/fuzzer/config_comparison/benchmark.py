@@ -244,7 +244,7 @@ def _load_exports(run_dir: Path, errors: list[str], counts: Counter) -> list[tup
     return exports
 
 
-def _load_fallbacks(run_dir: Path, errors: list[str]) -> list[tuple[str, NormalizedConfig]]:
+def _load_fallbacks(run_dir: Path, errors: list[str], adjustments: list[str]) -> list[tuple[str, NormalizedConfig]]:
     """PHUZZ old configs static primary copied for hooks the run exported nothing for (fallback-configs/)."""
     summary, error = _load_json(run_dir / "final-config-summary.json")
     rows = summary.get("static_fallback") if error is None and isinstance(summary, dict) else None
@@ -255,7 +255,7 @@ def _load_fallbacks(run_dir: Path, errors: list[str]) -> list[tuple[str, Normali
             if not isinstance(config_path, str) or not config_path:
                 continue
             path = run_dir / "fallback-configs" / PureWindowsPath(config_path).name
-            _, config, load_error = _load_config(path)
+            _, config, load_error = _load_config(path, adjustments)
             if load_error is not None:
                 errors.append(f"{row.get('hook_name')}: {path}: {load_error}")
                 continue
@@ -345,7 +345,7 @@ def _score_plugin(run_dir: Path, batch: dict, reference_dir: Path) -> dict:
     counts["paired_reference_hooks"] = len(paired_keys)
     # A fallback is PHUZZ old itself, not a result of the run: it covers the hook but adds no pair or recall.
     fallback_keys = set()
-    for hook, config in _load_fallbacks(run_dir, errors):
+    for hook, config in _load_fallbacks(run_dir, errors, adjustments):
         try:
             action_key = _hook_key(config)
         except ValueError as exc:

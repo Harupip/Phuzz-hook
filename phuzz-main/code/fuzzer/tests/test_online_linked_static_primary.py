@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -15,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from filesystem_paths import filesystem_path
 from online_linked.coordination.candidate_identity import _batch_candidate_identity
 from online_linked.coordination.replay_request import restore_request_values
 from online_linked.static_primary import (
@@ -539,6 +541,9 @@ class StaticFallbackTests(unittest.TestCase):
         write_status(self.static, "ok")
 
     def tearDown(self):
+        # TemporaryDirectory cannot remove a tree past the Windows path limit by itself.
+        for path in Path(self._tmp.name).glob("d" * 120):
+            shutil.rmtree(filesystem_path(path))
         self._tmp.cleanup()
 
     def run_fallback(self, *, selected=("wp_ajax_a",), candidates=(), pending=()):
@@ -583,6 +588,25 @@ class StaticFallbackTests(unittest.TestCase):
         rows = self.run_fallback(selected=("wp_ajax_a", "wp_ajax_b", "wp_ajax_nopriv_c"))
         self.assertEqual(rows, [])
         self.assertEqual(list((self.batch / "fallback-configs").glob("*.json")), [])
+
+    def test_run_folder_past_the_windows_path_limit_still_gets_its_fallback(self):
+        # Batch export writes the summary with filesystem_path; the fallback must reach the same folder.
+        root = Path(self._tmp.name)
+        batch = root / ("d" * 120) / ("e" * 120)
+        filesystem_path(batch).mkdir(parents=True)
+        for name in ("batch-state.json", "final-config-summary.json"):
+            filesystem_path(batch / name).write_text(json.dumps({"candidates": []}), encoding="utf-8")
+        # Twice: a rerun also has to find and replace the files of the first one.
+        for _ in range(2):
+            rows = export_static_fallback(batch / "batch-state.json", self.static)
+        written = json.loads(filesystem_path(batch / "final-config-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(written["static_fallback"], rows)
+        # The summary keeps plain paths, without the Windows long-path prefix.
+        paths = [config["config_path"] for row in rows for config in row["configs"]]
+        self.assertEqual(len(paths), 4)
+        for path in paths:
+            self.assertEqual(Path(path).parent, batch / "fallback-configs")
+            self.assertTrue(filesystem_path(path).is_file())
 
     def test_no_fallback_when_static_generation_did_not_succeed(self):
         write_status(self.static, "failed", "PHUZZ_ERROR")

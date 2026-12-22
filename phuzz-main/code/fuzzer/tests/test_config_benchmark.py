@@ -441,6 +441,26 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertIn("wp_ajax_f-b", benchmark.render_markdown(
             benchmark.build_run_report(run_dir, self.refs / "1000-phi.zip")))
 
+    def test_static_fallback_accepts_the_placeholder_action_its_reference_accepts(self) -> None:
+        # PHUZZ old adds a second query action ("fuzz") when the plugin reads $_REQUEST['action']. The fallback
+        # is a byte copy of that config, so it must load whenever the reference does.
+        config = ajax_config("d-a", [], [], [])
+        config["query_params"]["data"].append({"name": "action", "value": "fuzz"})
+        config["query_params"]["fuzz"].append("action")
+        write_reference(self.refs, "1000-chi.zip", "a", config)
+        run_dir = write_run(self.runs, "chi", "20261101T000000Z", "PARTIAL", {})
+        write_json(run_dir / "fallback-configs" / "fuzzer-config.d-a.json", config)
+        summary = json.loads((run_dir / "final-config-summary.json").read_text(encoding="utf-8"))
+        summary["static_fallback"] = [{"hook_name": "wp_ajax_d-a", "reason": "NOT_RUN",
+                                       "configs": [{"config_path": "fuzzer-config.d-a.json"}]}]
+        write_json(run_dir / "final-config-summary.json", summary)
+
+        plugin = benchmark.build_run_report(run_dir, self.refs / "1000-chi.zip")["plugins"]["chi"]
+
+        self.assertEqual(plugin["errors"], [])
+        self.assertEqual(plugin["missing_hooks"], [])
+        self.assertEqual(plugin["fallback_hooks"], ["wp_ajax_d-a"])
+
     def test_older_summary_schema_uses_candidate_config_path(self) -> None:
         write_reference(self.refs, "1000-mu.zip", "a", ajax_config("m-a", [], [], []))
         run_dir = write_run(self.runs, "mu", "20261101T000000Z", "complete", {"wp_ajax_m-a": ajax_config("m-a", [], [], [])})

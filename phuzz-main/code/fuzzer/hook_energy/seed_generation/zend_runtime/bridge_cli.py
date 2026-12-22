@@ -364,9 +364,12 @@ def converge_iteration(
     )
     # The referer override passes any nonce: on a 2xx its _ajax_nonce/_wpnonce reads are not inputs.
     # Other codes keep them, so a redirect handler still sends the field its gate matches.
+    # AJAX only: elsewhere a known field missing from the trace reads as another branch.
     response = uopz.get("response") if isinstance(uopz.get("response"), Mapping) else {}
     try:
-        skip_override_nonce_reads = 200 <= int(response.get("status_code")) < 300
+        skip_override_nonce_reads = (
+            candidate.get("entrypoint_type") == "ajax" and 200 <= int(response.get("status_code")) < 300
+        )
     except (TypeError, ValueError):
         skip_override_nonce_reads = False
     observed = normalize_runtime_evidence(
