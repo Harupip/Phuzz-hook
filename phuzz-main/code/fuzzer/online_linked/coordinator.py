@@ -1032,7 +1032,9 @@ class OnlineLinkedCoordinator:
                 registry=self.registry,
                 plugin_slug=self.plugin_slug,
                 legacy_run_id=observed_run_id,
-                known_state={"known_parameters": parent.get("known_parameters", [])},
+                known_state={"known_parameters": [
+                    *parent.get("known_parameters", []), *parent.get("duplicate_parameters", []),
+                ]},
                 candidate_key=self._target_key,
                 runtime_cookie_probes=self.runtime_cookie_probes,
             )
@@ -1381,6 +1383,15 @@ class OnlineLinkedCoordinator:
             ):
                 self._record_event({**discovery, "event_id": "", "status": "IGNORED",
                                     "reason": "NO_SEMANTIC_PROGRESS"})
+                if any(duplicate is not None and duplicate["version"] == parent["version"] for duplicate in duplicates):
+                    # The parent already sends these params (static ones, say): reading them again must not pause
+                    # its worker for the same child. Kept apart from known_parameters, which mean replay-verified.
+                    known = {_parameter_key(p) for p in parent.get("known_parameters", [])}
+                    parent["duplicate_parameters"] = list({
+                        _parameter_key(p): p
+                        for p in [*parent.get("duplicate_parameters", []), *proposed_parameters]
+                        if _parameter_key(p) not in known
+                    }.values())
                 return None
             self.state["attempts"].append(attempt)
             config_generation_started_at = self.clock()

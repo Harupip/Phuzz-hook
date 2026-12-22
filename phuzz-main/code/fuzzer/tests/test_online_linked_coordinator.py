@@ -3240,6 +3240,56 @@ function fixture_callback() {
             self.assertIn("new_param", rows)
             self.assertIn("never_read", config["body_params"]["fuzz"])
 
+    def _static_reread_campaign(self, root, log, reads):
+        """v0 already carries static `new_param`; `reads` maps each worker request to the names PHP reads in it."""
+        coordinator = self.make_coordinator(
+            root, log, static_body=("new_param",),
+            request_names={f"{name}.json" for name in reads}, zend_names={f"{name}.json" for name in reads},
+        )
+        original = coordinator.converge_fn
+
+        def converge(**kwargs):
+            row = kwargs["pass_run_summary"]["runs"][0]
+            if row.get("process_status") != "fuzzing":
+                return original(**kwargs)
+            request_id = Path(row["matched_artifact"]).stem
+            known = list(kwargs["known_state"]["known_parameters"])
+            new = [{
+                "name": name, "path": [name], "source": "POST", "location": "form", "helper_depth": 0,
+                "observed_count": 1, "evidence_kind": "zend_runtime", "fuzzable": True, "run_id": "run-v0",
+                "plugin_slug": "fixture", "request_id": request_id, "canonical_callback": "fixture_callback",
+                "request_method": "POST",
+            } for name in reads[request_id] if name not in {parameter["name"] for parameter in known}]
+            return {"status": "CONTINUE" if new else "CONVERGED", "request_id": request_id,
+                    "known_parameters": [*known, *new], "new_parameters": new}
+
+        coordinator.converge_fn = converge
+        return coordinator
+
+    def test_static_param_read_again_pauses_the_worker_only_once(self):
+        # Cookie Notice cn_dismiss_notice, run 2026-12-22: every read of a param v0 already had paused the
+        # worker to build a child equal to v0, 64 times. A pause is only worth it for a new version.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = []
+            coordinator = self._static_reread_campaign(
+                Path(tmp), log, {"req-a": ["new_param"], "req-b": ["new_param"], "req-c": ["new_param"]})
+            coordinator.run()
+            reasons = [event.get("reason") for event in coordinator.state["events"]]
+            self.assertEqual([version["version"] for version in coordinator.state["versions"]], ["v0"])
+            self.assertEqual(reasons.count("NO_SEMANTIC_PROGRESS"), 1)
+            self.assertEqual(log.count("pause_requested"), 1)
+            # The rebuilt child was never replayed, so nothing may call the param verified on v0.
+            self.assertEqual(coordinator.state["versions"][0]["known_parameters"], [])
+
+    def test_new_param_after_a_duplicate_child_still_creates_a_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = self._static_reread_campaign(
+                Path(tmp), [], {"req-a": ["new_param"], "req-b": ["new_param", "found_later"]})
+            coordinator.run()
+            versions = coordinator.state["versions"]
+            self.assertEqual([version["version"] for version in versions][:2], ["v0", "v1"])
+            self.assertEqual({p["name"] for p in versions[1]["known_parameters"]}, {"new_param", "found_later"})
+
     def test_without_static_params_versions_have_no_static_field(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [])
