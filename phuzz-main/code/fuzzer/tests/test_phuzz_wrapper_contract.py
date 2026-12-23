@@ -228,6 +228,8 @@ function Invoke-Compose {
                 "-UseZendDiscovery",
                 "-OnlineTimeoutSeconds", "60",
                 "-OnlineMaxVersions", "3",
+                "-OnlineMaxCandidates", "32",
+                "-OnlineCampaignTimeoutSeconds", "3600",
                 "-DryRun",
             ],
             capture_output=True,

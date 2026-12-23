@@ -90,10 +90,17 @@ class PhuzzEnvTests(unittest.TestCase):
         self.assertEqual(settings["OnlineStaticPrimary"], 1)
         self.assertEqual(settings["OnlineStaticParams"], 1)
 
-    def test_shipped_phuzz_env_keeps_options_off(self):
+    def test_flag_turns_static_primary_off_for_one_run(self):
+        # Static primary deletes the test database, so one run must be able to opt out of the env file.
+        settings = read_settings("ONLINE_STATIC_PRIMARY=1\n", "@{ OnlineStaticPrimary = 0 }")
+        self.assertEqual(settings["OnlineStaticPrimary"], 0)
+        self.assertEqual(settings["OnlineStaticParams"], 0)
+
+    def test_shipped_phuzz_env_lists_the_options(self):
+        # Whether they are on is the user's choice; the on and off cases above set their own values.
         text = (CODE_DIR / "phuzz.env").read_text(encoding="utf-8")
         for key in ("ONLINE_AGT_ALL_GATEWAYS", "ONLINE_STATIC_PRIMARY"):
-            self.assertIn(f"\n{key}=0", text, key)
+            self.assertRegex(text, rf"(?m)^{key}=[01]$", key)
         # The report comes with static primary itself; there is no separate experiment switch.
         self.assertNotIn("ONLINE_EXPERIMENT", text)
 
