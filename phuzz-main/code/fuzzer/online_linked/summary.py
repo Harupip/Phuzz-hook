@@ -112,6 +112,11 @@ def write_run_summary(batch_dir: Path) -> Path:
             # A static config is fuzzed although its first request got a 4xx; it is never exported as final.
             fuzzed = config_fields(Path(first["config_path"]))
             attention.append(f"`{hook}` vẫn được fuzz, nhưng plugin trả lỗi cho request thử nên chỉ có config static.")
+        if candidate.get("registration") == "registered_during_run":
+            # AGT+DHRM missed the hook at start; only the static config's own requests made it register.
+            ended += " (chỉ static tìm ra)"
+            attention.append(f"`{hook}` chỉ static tìm ra: HookPhuzz không thấy hook này lúc đầu, "
+                             "chỉ thấy khi chạy config static.")
         findings: Mapping[str, Any] = candidate.get("vulnerability_findings") or {}
         count = findings.get("count") if findings.get("status") == "done" else None
         found += count or 0

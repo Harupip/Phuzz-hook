@@ -188,6 +188,24 @@ class RunSummaryTests(unittest.TestCase):
         self.assertEqual(self.row(text, "Kết quả", "popup")[1], "Đủ thời gian, còn param chưa xử lý")
         self.assertIn("- `popup` đã fuzz đủ thời gian, nhưng còn param chưa xử lý: `security`.", text)
 
+    def test_hook_only_the_static_config_revealed_is_marked(self):
+        # HookPhuzz missed it at start and saw it register only while the static config was being sent. A plain
+        # "OK" would credit HookPhuzz with a hook it did not find; one both sources found must stay unmarked.
+        self.hook("wp_ajax_late", config=config("a"), static={"a": True})
+        self.candidates[-1].update(discovery_source="static", registration="registered_during_run")
+        self.hook("wp_ajax_save", config=config("b"), static={"b": True})
+        self.candidates[-1]["registration"] = "registered_at_start"
+        self.hook("wp_ajax_pro", status="NOT_VERIFIED", reason="STATIC_HOOK_NOT_REGISTERED", static={})
+        self.candidates[-1].update(discovery_source="static", registration="never_registered")
+        text = self.render()
+        self.assertEqual(self.row(text, "Kết quả", "late")[1], "OK (chỉ static tìm ra)")
+        self.assertIn("- `late` chỉ static tìm ra: HookPhuzz không thấy hook này lúc đầu, "
+                      "chỉ thấy khi chạy config static.", text)
+        self.assertEqual(self.row(text, "Kết quả", "save")[1], "OK")
+        # Never registered: the static config did not work either, so it is not a hook HookPhuzz missed.
+        self.assertEqual(self.row(text, "Kết quả", "pro")[1], "Chưa xong: plugin không bật hook này")
+        self.assertEqual(text.count("chỉ static tìm ra"), 2)
+
     def test_both_ways_of_using_up_the_time_read_the_same(self):
         # Both hooks fuzzed for the whole window; which code is stored only depends on what the coordinator
         # was doing when the time ran out, so a different text would suggest a difference that is not there.
