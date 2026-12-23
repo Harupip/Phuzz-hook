@@ -216,10 +216,11 @@ class GateRunner:
                     gate_evidence["request"], gate_evidence["zend"], callback_id=version["callback_id"],
                     request_id=gate_evidence["request_id"], run_id=version["worker_run_id"], target=config.get("target"),
                 ):
-                    readiness.update(guard_status="unknown", reason="GUARD_SATISFACTION_UNKNOWN")
-                    if version.get("static_params") and type(status) is int and 400 <= status < 500:
-                        # PHUZZ old fuzzes its config whatever the first answer is. "passed" stays False, so
-                        # the config is never exported as proven.
+                    readiness.update(guard_status="unknown", reason="GUARD_SATISFACTION_UNKNOWN",
+                                     response_status=status)
+                    if version.get("static_params") and type(status) is int and 300 <= status < 600:
+                        # PHUZZ old fuzzes its config whatever the first answer is; an open redirect even answers
+                        # 3xx by nature. "passed" stays False, so the config is never exported as proven.
                         return True
                     self._host.state.update(terminal_status="PARTIAL", terminal_reason="GUARD_SATISFACTION_UNKNOWN")
                     return False

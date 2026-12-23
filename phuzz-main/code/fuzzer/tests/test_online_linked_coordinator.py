@@ -2975,11 +2975,13 @@ function fixture_callback() {
         coordinator.run()
         return coordinator, log
 
-    def test_static_config_is_fuzzed_although_its_first_request_gets_a_4xx(self):
+    def test_static_config_is_fuzzed_whatever_its_first_request_gets(self):
         # "fuzz" is rarely a valid id, so many callbacks answer 400 at first. PHUZZ old fuzzes them anyway,
-        # and the code before the rejection can hold a bug. It proves nothing about the config, though:
+        # and the code before the rejection can hold a bug; a 5xx even means PHP broke on the way,
+        # and an open redirect answers 3xx from its first request on.
+        # It proves nothing about the config, though:
         # the gate stays failed, so the exporter keeps it out of final-configs.
-        for status in (400, 403, 404):
+        for status in (302, 400, 403, 404, 500, 503):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 coordinator, log = self._run_v0_answering(Path(tmp), status, static_body=("popup",))
                 version = coordinator.state["versions"][0]
@@ -2991,10 +2993,10 @@ function fixture_callback() {
                 with self.assertRaisesRegex(ValueError, "GATE_NOT_VERIFIED"):
                     _verified_config(version)
 
-    def test_static_config_with_a_5xx_or_unproven_redirect_is_still_blocked(self):
-        for status in (302, 500):
+    def test_unproven_redirect_or_an_error_without_static_config_is_still_blocked(self):
+        for status in (302, 400, 500):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
-                coordinator, log = self._run_v0_answering(Path(tmp), status, static_body=("popup",))
+                coordinator, log = self._run_v0_answering(Path(tmp), status)
                 self.assertNotIn("worker_start", log)
                 self.assertEqual(coordinator.state["terminal_reason"], "GUARD_SATISFACTION_UNKNOWN")
 

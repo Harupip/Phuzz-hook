@@ -181,6 +181,11 @@ class RunSummaryTests(unittest.TestCase):
         self.assertEqual(self.row(text, "Kết quả", "popup")[2:4],
                          ["[static](fallback-configs/fuzzer-config.wp_ajax_popup.json)", "1"])
         self.assertIn("- `popup` vẫn được fuzz, nhưng plugin trả lỗi cho request thử nên chỉ có config static.", text)
+        state = Path(self.candidates[0]["state_path"])
+        state.write_text(state.read_text(encoding="utf-8").replace(
+            '"passed": false', '"passed": false, "response_status": 302'), encoding="utf-8")
+        self.assertIn("- `popup` vẫn được fuzz, nhưng plugin chuyển hướng request thử nên chỉ có config static.",
+                      self.render())
         self.assertIn("- `popup` đã fuzz đủ thời gian, nhưng còn param chưa xử lý: `security`.", text)
         # A run from before this rule sent no fuzz request at all.
         self.assertNotIn("`blocked` vẫn được fuzz", text)

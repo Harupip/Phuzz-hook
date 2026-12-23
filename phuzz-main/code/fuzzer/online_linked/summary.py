@@ -109,9 +109,11 @@ def write_run_summary(batch_dir: Path) -> Path:
         rejected = (final is None and bool(state.get("workers"))
                     and (first.get("readiness") or {}).get("reason") == "GUARD_SATISFACTION_UNKNOWN")
         if rejected:
-            # A static config is fuzzed although its first request got a 4xx; it is never exported as final.
+            # A static config is fuzzed although its first request got a 3xx/4xx/5xx; it is never exported as final.
             fuzzed = config_fields(Path(first["config_path"]))
-            attention.append(f"`{hook}` vẫn được fuzz, nhưng plugin trả lỗi cho request thử nên chỉ có config static.")
+            redirected = 300 <= (first["readiness"].get("response_status") or 0) < 400
+            attention.append(f"`{hook}` vẫn được fuzz, nhưng plugin {'chuyển hướng' if redirected else 'trả lỗi cho'} "
+                             "request thử nên chỉ có config static.")
         if candidate.get("registration") == "registered_during_run":
             # AGT+DHRM missed the hook at start; only the static config's own requests made it register.
             ended += " (chỉ static tìm ra)"
