@@ -39,6 +39,13 @@ from seed_generation.convergence.convergence import materialize_convergence_seed
 from zend_discovery.engine import candidate_from_seed_item, canonical_identity_id
 
 
+def setUpModule():
+    """Every campaign reloads the registry into the web container; no test may reach the real Docker."""
+    sync = patch("online_linked.coordination.campaign._sync_callback_registry_to_web")
+    sync.start()
+    unittest.addModuleCleanup(sync.stop)
+
+
 def seed_item() -> dict:
     return {
         "hook_name": "wp_ajax_nopriv_fixture",
@@ -322,7 +329,6 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 c._extend_progress_budget('verified_parameter', 'a')
                 c.state.update(terminal_status='PARTIAL', terminal_reason='NO_NEW_PROGRESS')
                 c._write_state()
-                self.assertIsNone(c.state['budget']['hard_remaining_seconds'])
                 saved_at = c.state['budget']['saved_at']
                 if old_policy:
                     saved = json.loads(c.state_path.read_text())
@@ -337,38 +343,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                         continue
                     restored._load_checkpoint()
                 self.assertEqual(restored._candidate_deadline(), 1025)
-                self.assertIsNone(restored._hard_deadline)
                 self.assertEqual(restored._extend_progress_budget('verified_parameter', 'a'), 1025)
-
-    def test_explicit_candidate_cap_survives_resume_and_offline_time(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            c, _, _, _ = self.make_probe_context(root, [])
-            c.max_seconds = c.state['max_seconds'] = 30
-            c.hard_seconds = c.state['hard_seconds'] = 100
-            self.assertEqual(c._candidate_deadline(), 30)
-            c.clock.now = 20
-            self.assertEqual(c._extend_progress_budget('verified_parameter', 'a'), 50)
-            c.state.update(terminal_status='PARTIAL', terminal_reason='NO_NEW_PROGRESS')
-            c._write_state()
-            saved_at = c.state['budget']['saved_at']
-
-            restored = self.make_coordinator(root, [], max_seconds=30)
-            restored.hard_seconds = restored.state['hard_seconds'] = 100
-            restored.clock.now = 1000
-            with patch('online_linked.coordinator.time.time', return_value=saved_at + 5):
-                restored._load_checkpoint()
-            self.assertEqual(restored._candidate_deadline(), 1025)
-            self.assertEqual(restored._hard_deadline, 1075)
-            restored.clock.now = 1020
-            self.assertEqual(restored._extend_progress_budget('verified_parameter', 'b'), 1050)
-            restored.clock.now = 1040
-            self.assertEqual(restored._extend_progress_budget('verified_parameter', 'c'), 1070)
-            restored.clock.now = 1060
-            self.assertEqual(restored._extend_progress_budget('verified_parameter', 'd'), 1075)
-            restored.clock.now = 1075
-            self.assertEqual(restored._extend_progress_budget('verified_parameter', 'late'), 1075)
-
 
     def test_slow_error_probe_refreshes_guard_budget_before_strict_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -394,10 +369,10 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             self.assertGreater(calls[1][1], 26)
             self.assertGreaterEqual(c._deadline, 80)
 
-    def test_error_probe_refreshes_guard_allowance_at_explicit_cap(self):
+    def test_error_probe_refreshes_guard_allowance_at_campaign_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             c, parent, evidence, convergence = self.make_probe_context(Path(tmp), [], names=('a',))
-            c.max_seconds = c.hard_seconds = 30
+            c.max_seconds = c.campaign_deadline = 30
             c._candidate_deadline()
             calls = []
 
@@ -503,7 +478,6 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [], max_seconds=30)
             self.assertEqual(coordinator._candidate_deadline(), 30)
-            self.assertIsNone(coordinator.hard_seconds)
             for now, expected in ((20, 50), (45, 75), (70, 100), (95, 125), (120, 150)):
                 coordinator.clock.now = now
                 self.assertEqual(coordinator._extend_progress_budget("verified_parameter", str(now)), expected)
@@ -522,10 +496,9 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             coordinator.clock.now = 50
             self.assertEqual(coordinator._extend_progress_budget("verified_parameter", "late"), 50)
 
-    def test_progress_reserve_respects_explicit_and_campaign_caps(self):
+    def test_progress_reserve_respects_campaign_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [], max_seconds=30, campaign_deadline=115)
-            coordinator.hard_seconds = 120
             coordinator._candidate_deadline()
             coordinator._sender_seconds = 20
             coordinator.clock.now = 20
@@ -1511,17 +1484,17 @@ function fixture_callback() {
             self.assertEqual([send for send in sends if "-probe-" in send["run_id"]], [])
             self.assert_v1_handoff_without_nonce(coordinator, log, sends)
 
-    def test_hard_budget_inputs_reject_zero_negative_bool_and_fraction(self):
+    def test_budget_inputs_reject_zero_negative_bool_fraction_and_too_many_versions(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [])
-            for value in (0, -1, True, 2.5):
-                for name in ("hard_seconds", "hard_versions"):
-                    with self.subTest(name=name, value=value), self.assertRaises(ValueError):
-                        OnlineLinkedCoordinator(
-                            suggested_seeds=coordinator.suggested_seeds,
-                            config_root=coordinator.config_root, output_root=coordinator.output_root,
-                            plugin_slug="fixture", legacy_run_id="invalid", max_seconds=2,
-                            max_versions=2, registry=coordinator.registry, **{name: value})
+            cases = [(name, value) for name in ("max_seconds", "max_versions") for value in (0, -1, True, 2.5)]
+            for name, value in [*cases, ("max_versions", 21)]:
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    OnlineLinkedCoordinator(
+                        suggested_seeds=coordinator.suggested_seeds,
+                        config_root=coordinator.config_root, output_root=coordinator.output_root,
+                        plugin_slug="fixture", legacy_run_id="invalid",
+                        registry=coordinator.registry, **{"max_seconds": 2, "max_versions": 2, name: value})
 
     def test_callback_burst_buys_separate_turns_and_duplicates_buy_none(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1593,9 +1566,10 @@ function fixture_callback() {
                 args = SimpleNamespace(suggested_seeds=str(suggested), bootstrap_config="",
                     config_root=str(root / "configs"), output_root=str(root / "output"), plugin_slug="fixture",
                     legacy_run_id="run", max_seconds=2, max_versions=2, max_candidates=1,
-                    hard_max_candidates=5, campaign_seconds=1, hard_campaign_seconds=hard_seconds,
-                    callback_registry=str(registry), service="fixture")
+                    campaign_seconds=1, callback_registry=str(registry), service="fixture")
                 with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", Candidate), \
+                        patch("online_linked.coordination.campaign.HARD_MAX_CANDIDATES", 5), \
+                        patch("online_linked.coordination.campaign.HARD_CAMPAIGN_SECONDS", hard_seconds), \
                         patch("online_linked.coordination.campaign.time.monotonic", side_effect=lambda: now[0]), \
                         patch("online_linked.coordination.campaign.export_online_linked_batch", return_value=0):
                     run_online_linked(args)
@@ -1637,17 +1611,16 @@ function fixture_callback() {
             self.assertEqual(state["pending_candidates"][0]["state_path"], str(root / "candidate-state.json"))
 
     def test_all_campaign_budget_inputs_validate_before_reading_files(self):
-        for name in ("hard_candidate_seconds", "hard_max_versions", "hard_max_candidates", "hard_campaign_seconds"):
-            for value in (0, -1, True, 2.5):
-                args = SimpleNamespace(suggested_seeds="missing.json", max_seconds=2, max_versions=2,
-                                       max_candidates=32, campaign_seconds=1, **{name: value})
-                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
-                    run_online_linked(args)
+        base = {"max_seconds": 2, "max_versions": 2, "max_candidates": 32, "campaign_seconds": 1}
+        cases = [(name, value) for name in base for value in (0, -1, True, 2.5)]
+        for name, value in [*cases, ("max_versions", 21), ("max_candidates", 129), ("campaign_seconds", 86401)]:
+            args = SimpleNamespace(suggested_seeds="missing.json", **{**base, name: value})
+            with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                run_online_linked(args)
 
-    def test_progress_callback_can_renew_campaign_but_explicit_candidate_cap_still_wins(self):
+    def test_progress_callback_can_renew_campaign_and_duplicates_buy_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [], campaign_deadline=2.0)
-            coordinator.hard_seconds = 8
             coordinator.progress_callback = lambda kind, key: 20.0
             coordinator._candidate_deadline()
             coordinator.clock.now = 1.9
@@ -1656,10 +1629,6 @@ function fixture_callback() {
             self.assertEqual(coordinator.campaign_deadline, 20)
             coordinator.clock.now = 2.1
             self.assertEqual(coordinator._extend_progress_budget("verified_parameter", "body:new"), deadline)
-            for index in range(20):
-                coordinator.clock.now = min(coordinator._deadline - 0.1, 7.9)
-                coordinator._extend_progress_budget("verified_parameter", str(index))
-            self.assertEqual(coordinator._deadline, 8)
 
     def test_runtime_callback_33_runs_beyond_initial_budget_or_is_preserved_at_hard_cap(self):
         for hard_cap in (32, 33):
@@ -1693,9 +1662,9 @@ function fixture_callback() {
                 args = SimpleNamespace(suggested_seeds=str(suggested), bootstrap_config="",
                     config_root=str(root / "configs"), output_root=str(root / "output"),
                     plugin_slug="fixture", legacy_run_id="run", max_seconds=2, max_versions=2,
-                    max_candidates=32, hard_max_candidates=hard_cap, campaign_seconds=1,
-                    hard_campaign_seconds=4, callback_registry=str(registry), service="fixture")
+                    max_candidates=32, campaign_seconds=1, callback_registry=str(registry), service="fixture")
                 with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", FakeCoordinator), \
+                        patch("online_linked.coordination.campaign.HARD_MAX_CANDIDATES", hard_cap), \
                         patch("online_linked.coordination.campaign.time.monotonic", side_effect=lambda: now[0]), \
                         patch("online_linked.coordination.campaign.export_online_linked_batch", return_value=0):
                     self.assertEqual(run_online_linked(args), 0)
@@ -1766,8 +1735,7 @@ function fixture_callback() {
                 args = SimpleNamespace(suggested_seeds=str(suggested), bootstrap_config="",
                     config_root=str(root / "configs"), output_root=str(root / "output"),
                     plugin_slug="fixture", legacy_run_id="run", max_seconds=2, max_versions=2,
-                    max_candidates=32, hard_max_candidates=128, campaign_seconds=10,
-                    hard_campaign_seconds=20, callback_registry=str(registry), service="fixture")
+                    max_candidates=32, campaign_seconds=10, callback_registry=str(registry), service="fixture")
                 with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", FakeCoordinator), \
                         patch("online_linked.coordination.campaign.time.monotonic", side_effect=lambda: now[0]), \
                         patch("online_linked.coordination.campaign.export_online_linked_batch", return_value=0), \
@@ -1783,7 +1751,7 @@ function fixture_callback() {
                 self.assertEqual(state["effective_max_candidates"], slots)
                 self.assertEqual(state["max_candidates"], 32)
                 self.assertEqual(args.max_candidates, 32)
-                self.assertEqual(state["resume_context"]["budgets"][4], 32)
+                self.assertEqual(state["resume_context"]["budgets"][2], 32)
                 self.assertEqual(state["campaign_status"], "PARTIAL" if reason else "complete")
                 self.assertEqual(state.get("terminal_reason"), reason)
                 self.assertEqual(len(state["budget"]["progress_keys"]), 2 if discoveries else 0)
@@ -2814,8 +2782,8 @@ function fixture_callback() {
             args = SimpleNamespace(
                 suggested_seeds=str(suggested), bootstrap_config="", config_root=str(root / "configs"),
                 output_root=str(root / "output"), plugin_slug="fixture", legacy_run_id="context-campaign",
-                max_seconds=2, max_versions=2, max_candidates=1, hard_max_candidates=4,
-                campaign_seconds=20, hard_campaign_seconds=40, callback_registry=str(registry), service="fixture",
+                max_seconds=2, max_versions=2, max_candidates=1,
+                campaign_seconds=20, callback_registry=str(registry), service="fixture",
             )
             with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", FakeCoordinator), \
                     patch("online_linked.coordination.campaign.export_online_linked_batch", return_value=0), \
@@ -2883,8 +2851,7 @@ function fixture_callback() {
                 suggested_seeds=str(suggested), bootstrap_config="",
                 config_root=str(root / "online-configs"), output_root=str(root / "output"),
                 plugin_slug="fixture", legacy_run_id="covered-bootstrap", max_seconds=2,
-                max_versions=2, max_candidates=1, hard_max_candidates=4,
-                campaign_seconds=20, hard_campaign_seconds=40,
+                max_versions=2, max_candidates=1, campaign_seconds=20,
                 callback_registry=str(registry), service="fixture",
             )
             with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", FakeCoordinator), \
@@ -3552,7 +3519,7 @@ function fixture_callback() {
             args = SimpleNamespace(
                 suggested_seeds=str(suggested), bootstrap_config="", config_root=str(root / "configs"),
                 output_root=str(root / "output"), plugin_slug="fixture", legacy_run_id="run",
-                max_seconds=1, max_versions=2, max_candidates=1, hard_max_candidates=1,
+                max_seconds=1, max_versions=2, max_candidates=1,
                 callback_registry=str(registry), service="fuzzer-wordpress-plugin",
             )
             with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", Candidate), \
@@ -3593,7 +3560,7 @@ function fixture_callback() {
             args = SimpleNamespace(
                 suggested_seeds=str(suggested), bootstrap_config="", config_root=str(root / "configs"),
                 output_root=str(root / "output"), plugin_slug="fixture", legacy_run_id="run",
-                max_seconds=1, max_versions=2, max_candidates=3, hard_max_candidates=3,
+                max_seconds=1, max_versions=2, max_candidates=3,
                 callback_registry=str(registry), service="fuzzer-wordpress-plugin",
             )
             with patch.dict(os.environ, {"HOOKPHUZZ_ONLY_HOOK": " wp_ajax_c, ,wp_ajax_a "}), \
@@ -3774,7 +3741,6 @@ function fixture_callback() {
             self.assertEqual(batch_state["candidates"][1]["source"], "runtime_registration")
 
             calls.clear()
-            args.sync_registry = True
             with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", FakeCoordinator), \
                     patch(
                         "online_linked.coordination.campaign.export_online_linked_batch",
@@ -3806,10 +3772,10 @@ function fixture_callback() {
             self.assertEqual(resumed["campaign_status"], "complete")
             self.assertEqual(resumed["effective_max_candidates"], batch_state["effective_max_candidates"])
             sync.assert_called_once()
-            args.hard_max_candidates = 129
+            args.max_seconds += 1
             with self.assertRaisesRegex(ValueError, "context or budgets changed"):
                 run_online_linked(args)
-            args.hard_max_candidates = None
+            args.max_seconds -= 1
             batch_path = root / "output/online-linked/run/batch-state.json"
             old_policy = json.loads(batch_path.read_text(encoding="utf-8"))
             for field in ("context_key_version", "queued_context_keys"):
@@ -4100,7 +4066,7 @@ function fixture_callback() {
                 suggested_seeds=str(suggested), bootstrap_config="", config_root=str(root / "configs"),
                 output_root=str(root / "output"), plugin_slug="fixture", legacy_run_id="run",
                 max_seconds=60, max_versions=2, max_candidates=2, campaign_seconds=1,
-                callback_registry=str(registry), service="fuzzer-wordpress-plugin", sync_registry=True,
+                callback_registry=str(registry), service="fuzzer-wordpress-plugin",
             )
             with patch("online_linked.coordination.campaign.OnlineLinkedCoordinator", FakeCoordinator), \
                     patch(
@@ -4414,23 +4380,20 @@ function fixture_callback() {
             self.assertEqual([node["node_index"] for node in parallel["nodes"] if node["started"]], [1, 2, 3])
 
     def test_parallel_expiry_ends_no_new_progress_and_removes_nodes(self):
-        """Parallel expiry is a normal quiet end; the candidate hard cap must not turn it PARTIAL."""
-        for hard_seconds in (None, 2):
-            with self.subTest(hard_seconds=hard_seconds), tempfile.TemporaryDirectory() as tmp:
-                log: list[str] = []
-                coordinator = self.make_coordinator(Path(tmp), log, discovers_parameter=False, parallel=True)
-                if hard_seconds is not None:
-                    coordinator.hard_seconds = coordinator.state["hard_seconds"] = hard_seconds
-                self._parallel_docker(coordinator, log)
-                self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
-                self.assertEqual(coordinator.state["terminal_status"], "BOUNDED_ONLINE_COMPLETE")
-                self.assertEqual(coordinator.state["terminal_reason"], "NO_NEW_PROGRESS")
-                parallel = coordinator.state["versions"][0]["parallel"]
-                self.assertGreaterEqual(coordinator.clock(), parallel["deadline"])
-                self.assertEqual(parallel["end_reason"], "NO_NEW_PROGRESS")
-                for name in (f"{self.NODE1}-n2", f"{self.NODE1}-n3", self.NODE1):
-                    self.assertIn("rm:" + name, log)
-                self.assertIsNone(coordinator._parallel_group)
+        """Parallel expiry is a normal quiet end."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log: list[str] = []
+            coordinator = self.make_coordinator(Path(tmp), log, discovers_parameter=False, parallel=True)
+            self._parallel_docker(coordinator, log)
+            self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
+            self.assertEqual(coordinator.state["terminal_status"], "BOUNDED_ONLINE_COMPLETE")
+            self.assertEqual(coordinator.state["terminal_reason"], "NO_NEW_PROGRESS")
+            parallel = coordinator.state["versions"][0]["parallel"]
+            self.assertGreaterEqual(coordinator.clock(), parallel["deadline"])
+            self.assertEqual(parallel["end_reason"], "NO_NEW_PROGRESS")
+            for name in (f"{self.NODE1}-n2", f"{self.NODE1}-n3", self.NODE1):
+                self.assertIn("rm:" + name, log)
+            self.assertIsNone(coordinator._parallel_group)
 
     def test_parallel_launch_files_removed_after_confirmed_cleanup(self):
         """Launch receipts are only needed until removal is confirmed; long campaigns must not pile them up."""
@@ -5597,7 +5560,6 @@ function fixture_callback() {
         legacy_run_id: str = "run",
         max_seconds: int = 2,
         campaign_deadline: float | None = None,
-        runtime_cookie_probes: bool = False,
         runtime_batch_reader=None,
         campaign_dir: Path | None = None,
         pause_ack=None,
@@ -5695,8 +5657,6 @@ function fixture_callback() {
             }
 
         def converge(**kwargs):
-            if kwargs.get("runtime_cookie_probes"):
-                log.append("runtime_cookie_probes:converge")
             if kwargs['pass_run_summary']['runs'][0].get('process_status') == 'replaying':
                 log.append('v0_convergence')
                 return {'status': 'CONVERGED', 'new_parameters': [], 'known_parameters': []}
@@ -5862,7 +5822,6 @@ function fixture_callback() {
             legacy_run_id=legacy_run_id,
             max_seconds=max_seconds,
             max_versions=max_versions,
-            runtime_cookie_probes=runtime_cookie_probes,
             registry_path=registry,
             campaign_deadline=campaign_deadline,
             campaign_dir=campaign_dir,
@@ -5969,25 +5928,6 @@ function fixture_callback() {
         coordinator.probe_sender = light_sender
         return coordinator
 
-    def test_runtime_cookie_probe_flag_reaches_injected_verifier(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            log = []
-            coordinator, parent, evidence, convergence = self.make_probe_context(
-                Path(tmp), log, names=("a",), accepted=("a",), runtime_cookie_probes=True,
-            )
-            result = coordinator._run_pending_probe(
-                parent=parent,
-                evidence=evidence,
-                raw_report=coordinator._reports["v0"],
-                convergence=convergence,
-                probe=convergence["pending_probes"][0],
-                seed=parent["seed_item"],
-                deadline=120.0,
-            )
-            self.assertIsNotNone(result)
-            self.assertTrue(coordinator.runtime_cookie_probes)
-            self.assertEqual(result["replay_result"]["verification_policy"], "parameter_replay_v1")
-
     def make_probe_context(
         self,
         root: Path,
@@ -5997,10 +5937,9 @@ function fixture_callback() {
         accepted: tuple[str, ...] = ("a", "b"),
         wrong_target: str | None = None,
         child_export_error: bool = False,
-        runtime_cookie_probes: bool = False,
     ) -> tuple[OnlineLinkedCoordinator, dict, dict, dict]:
         coordinator = self.make_coordinator(
-            root, log, max_versions=3, runtime_cookie_probes=runtime_cookie_probes,
+            root, log, max_versions=3,
         )
         item, config, target_key = coordinator._select_v0()
         config_path = coordinator._write_config("v0", config)
@@ -7072,8 +7011,8 @@ function fixture_callback() {
         from online_linked.coordination.checkpoint import validate_resume_checkpoint
 
         expected = {
-            "plugin_slug": "fixture", "legacy_run_id": "run", "max_seconds": 60, "hard_seconds": 120,
-            "hard_versions": 4, "runtime_cookie_probes": False, "initial_max_versions": 2,
+            "plugin_slug": "fixture", "legacy_run_id": "run", "max_seconds": 60,
+            "hard_versions": 4, "initial_max_versions": 2,
         }
         saved = {
             **expected, "budget_policy": "progress_idle_v1", "context_key_version": 1,
@@ -7384,7 +7323,7 @@ function fixture_callback() {
     def test_measured_sender_cost_reserves_time_for_baseline_and_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator, parent, evidence, convergence = self.make_probe_context(Path(tmp), [])
-            coordinator.hard_seconds = 5
+            coordinator.campaign_deadline = 5.0
             original_sender = coordinator.probe_sender
 
             def sender(container_name, **kwargs):
@@ -8257,137 +8196,130 @@ function fixture_callback() {
             self.assertNotIn("run_generated_configs", log)
 
 
-    def test_cookie_probe_admission_is_opt_in_and_reaches_child_config(self):
-        for enabled, admitted in ((False, False), (True, True)):
-            with self.subTest(runtime_cookie_probes=enabled), tempfile.TemporaryDirectory() as tmp:
-                coordinator, parent, _, _ = self.make_probe_context(
-                    Path(tmp), [], names=("fixture_cookie",), accepted=(),
-                    runtime_cookie_probes=enabled,
-                )
-                cookie_item = copy.deepcopy(parent["seed_item"])
-                cookie_item["seed"].update({
-                    "body": {"action": "fixture"},
-                    "cookies": {"fixture_cookie": "FUZZ"},
-                    "fixed_params": ["action"],
-                    "fuzzable_params": ["fixture_cookie"],
-                    "input_params": [{
-                        "name": "fixture_cookie", "path": ["fixture_cookie"],
-                        "source": "COOKIE", "location": "cookie", "fuzzable": True,
-                        "evidence_kind": "zend_runtime",
-                    }],
-                })
-                coordinator.materialize_fn = lambda *args, **kwargs: {
-                    "plugin_slug": "fixture", "suggested_seeds": [cookie_item],
-                }
-                coordinator.export_configs_fn = export_seed_configs
-                if admitted:
-                    def cookie_sender(container_name, **kwargs):
-                        config_path = coordinator.config_root / f'{kwargs["config_slug"]}.json'
-                        config = json.loads(config_path.read_text(encoding="utf-8"))
-                        cookies = {
-                            row["name"]: row["value"]
-                            for row in config.get("cookies", {}).get("data", [])
-                            if isinstance(row, Mapping) and row.get("name")
-                        }
-                        request_id = kwargs["request_id"]
-                        run_id = kwargs["run_id"]
-                        return {
-                            "status": "callback_reached",
-                            "callback_reached": True,
-                            "validation_status": "callback_reached",
-                            "request_name": f"{request_id}.json",
-                            "request": {
-                                "request_id": request_id,
-                                "legacy_run_id": run_id,
-                                "target_plugin": "fixture",
-                                "hook_name": parent["hook_name"],
-                                "callback_id": parent["callback_id"],
-                                "auth_context": parent["auth_context"],
-                                "http_method": "POST",
-                                "request_params": {"body_params": {"action": "fixture"}, "cookies": cookies},
-                            },
-                            "zend_name": f"{request_id}.json",
-                            "zend": {
-                                "request_id": request_id,
-                                "run_id": run_id,
-                                "request_method": "POST",
-                                "callback_summaries": [{
-                                    "callback": "fixture_callback",
-                                    "unique_parameters": [{
-                                        "name": "fixture_cookie", "source": "COOKIE",
-                                        "path": ["fixture_cookie"], "helper_depth": 1,
-                                        "observed_count": 1, "access_forms": ["read"],
-                                    }],
-                                }],
-                                "events": [{
-                                    "source": "COOKIE", "path": ["fixture_cookie"],
-                                    "operation": "read",
-                                    "callback_context": {
-                                        "attributed": True, "root_callback": "fixture_callback", "depth": 1,
-                                    },
-                                }],
-                            },
-                            "timing": {},
-                        }
-                    coordinator.probe_sender = cookie_sender
-                parameter = {
+    def test_cookie_probe_admission_reaches_child_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, parent, _, _ = self.make_probe_context(
+                Path(tmp), [], names=("fixture_cookie",), accepted=(),
+            )
+            cookie_item = copy.deepcopy(parent["seed_item"])
+            cookie_item["seed"].update({
+                "body": {"action": "fixture"},
+                "cookies": {"fixture_cookie": "FUZZ"},
+                "fixed_params": ["action"],
+                "fuzzable_params": ["fixture_cookie"],
+                "input_params": [{
                     "name": "fixture_cookie", "path": ["fixture_cookie"],
-                    "source": "COOKIE", "location": "cookie", "helper_depth": 1,
-                    "observed_count": 1, "evidence_kind": "zend_runtime",
-                    "fuzzable": True, "request_id": "req-v0", "run_id": "run-v0",
-                    "plugin_slug": "fixture", "callback_id": "cb-fixture",
-                    "canonical_callback": "fixture_callback", "request_method": "POST",
+                    "source": "COOKIE", "location": "cookie", "fuzzable": True,
+                    "evidence_kind": "zend_runtime",
+                }],
+            })
+            coordinator.materialize_fn = lambda *args, **kwargs: {
+                "plugin_slug": "fixture", "suggested_seeds": [cookie_item],
+            }
+            coordinator.export_configs_fn = export_seed_configs
+            def cookie_sender(container_name, **kwargs):
+                config_path = coordinator.config_root / f'{kwargs["config_slug"]}.json'
+                config = json.loads(config_path.read_text(encoding="utf-8"))
+                cookies = {
+                    row["name"]: row["value"]
+                    for row in config.get("cookies", {}).get("data", [])
+                    if isinstance(row, Mapping) and row.get("name")
                 }
-                evidence = {
-                    "request_id": "req-v0", "worker_run_id": "run-v0",
+                request_id = kwargs["request_id"]
+                run_id = kwargs["run_id"]
+                return {
+                    "status": "callback_reached",
+                    "callback_reached": True,
+                    "validation_status": "callback_reached",
+                    "request_name": f"{request_id}.json",
                     "request": {
-                        "target_plugin": "fixture", "http_method": "POST",
-                        "hook_name": parent["hook_name"], "callback_id": "cb-fixture",
+                        "request_id": request_id,
+                        "legacy_run_id": run_id,
+                        "target_plugin": "fixture",
+                        "hook_name": parent["hook_name"],
+                        "callback_id": parent["callback_id"],
                         "auth_context": parent["auth_context"],
-                        "request_params": {"cookies": {"fixture_cookie": "source-cookie"}},
+                        "http_method": "POST",
+                        "request_params": {"body_params": {"action": "fixture"}, "cookies": cookies},
                     },
-                    "zend": {"events": [{
-                        "source": "COOKIE", "path": ["fixture_cookie"], "operation": "read",
-                        "callback_context": {
-                            "attributed": True, "root_callback": "fixture_callback", "depth": 1,
-                        },
-                    }]},
+                    "zend_name": f"{request_id}.json",
+                    "zend": {
+                        "request_id": request_id,
+                        "run_id": run_id,
+                        "request_method": "POST",
+                        "callback_summaries": [{
+                            "callback": "fixture_callback",
+                            "unique_parameters": [{
+                                "name": "fixture_cookie", "source": "COOKIE",
+                                "path": ["fixture_cookie"], "helper_depth": 1,
+                                "observed_count": 1, "access_forms": ["read"],
+                            }],
+                        }],
+                        "events": [{
+                            "source": "COOKIE", "path": ["fixture_cookie"],
+                            "operation": "read",
+                            "callback_context": {
+                                "attributed": True, "root_callback": "fixture_callback", "depth": 1,
+                            },
+                        }],
+                    },
+                    "timing": {},
                 }
-                result = coordinator._handle_convergence_result(
-                    parent=parent, evidence=evidence, raw_report=coordinator._reports["v0"],
-                    result={
-                        "status": "CONTINUE", "request_id": "req-v0",
-                        "known_parameters": [parameter], "new_parameters": [parameter],
-                    }, seed=parent["seed_item"], deadline=None,
+            coordinator.probe_sender = cookie_sender
+            parameter = {
+                "name": "fixture_cookie", "path": ["fixture_cookie"],
+                "source": "COOKIE", "location": "cookie", "helper_depth": 1,
+                "observed_count": 1, "evidence_kind": "zend_runtime",
+                "fuzzable": True, "request_id": "req-v0", "run_id": "run-v0",
+                "plugin_slug": "fixture", "callback_id": "cb-fixture",
+                "canonical_callback": "fixture_callback", "request_method": "POST",
+            }
+            evidence = {
+                "request_id": "req-v0", "worker_run_id": "run-v0",
+                "request": {
+                    "target_plugin": "fixture", "http_method": "POST",
+                    "hook_name": parent["hook_name"], "callback_id": "cb-fixture",
+                    "auth_context": parent["auth_context"],
+                    "request_params": {"cookies": {"fixture_cookie": "source-cookie"}},
+                },
+                "zend": {"events": [{
+                    "source": "COOKIE", "path": ["fixture_cookie"], "operation": "read",
+                    "callback_context": {
+                        "attributed": True, "root_callback": "fixture_callback", "depth": 1,
+                    },
+                }]},
+            }
+            result = coordinator._handle_convergence_result(
+                parent=parent, evidence=evidence, raw_report=coordinator._reports["v0"],
+                result={
+                    "status": "CONTINUE", "request_id": "req-v0",
+                    "known_parameters": [parameter], "new_parameters": [parameter],
+                }, seed=parent["seed_item"], deadline=None,
+            )
+            self.assertIsNotNone(result)
+            child = json.loads(Path(coordinator.state["versions"][1]["config_path"]).read_text())
+            cookie_rows = {row["name"]: row for row in child["cookies"]["data"]}
+            self.assertEqual(cookie_rows["fixture_cookie"]["value"], "fuzz")
+            self.assertIn("fixture_cookie", child["cookies"]["fuzz"])
+            invalid_cases = []
+            unsupported_operation = copy.deepcopy(evidence)
+            unsupported_operation["zend"]["events"][0]["operation"] = "write"
+            invalid_cases.append(("unsupported operation", parameter, unsupported_operation))
+            absent_cookie = copy.deepcopy(evidence)
+            absent_cookie["request"]["request_params"]["cookies"] = {}
+            invalid_cases.append(("cookie absent", parameter, absent_cookie))
+            for field, value in (("request_id", "other-request"), ("run_id", "other-run")):
+                wrong_identity = copy.deepcopy(parameter)
+                wrong_identity[field] = value
+                invalid_cases.append((f"wrong {field}", wrong_identity, evidence))
+            wrong_callback = copy.deepcopy(parameter)
+            wrong_callback["canonical_callback"] = "other_callback"
+            invalid_cases.append(("wrong callback", wrong_callback, evidence))
+            for label, invalid_parameter, invalid_evidence in invalid_cases:
+                self.assertFalse(
+                    coordinator._probe_admission_complete(invalid_parameter, invalid_evidence, parent),
+                    label,
                 )
-                if not admitted:
-                    self.assertIsNone(result)
-                    self.assertEqual(len(coordinator.state["versions"]), 1)
-                    continue
-                self.assertIsNotNone(result)
-                child = json.loads(Path(coordinator.state["versions"][1]["config_path"]).read_text())
-                cookie_rows = {row["name"]: row for row in child["cookies"]["data"]}
-                self.assertEqual(cookie_rows["fixture_cookie"]["value"], "fuzz")
-                self.assertIn("fixture_cookie", child["cookies"]["fuzz"])
-                invalid_cases = []
-                unsupported_operation = copy.deepcopy(evidence)
-                unsupported_operation["zend"]["events"][0]["operation"] = "write"
-                invalid_cases.append(("unsupported operation", parameter, unsupported_operation))
-                absent_cookie = copy.deepcopy(evidence)
-                absent_cookie["request"]["request_params"]["cookies"] = {}
-                invalid_cases.append(("cookie absent", parameter, absent_cookie))
-                for field, value in (("request_id", "other-request"), ("run_id", "other-run")):
-                    wrong_identity = copy.deepcopy(parameter)
-                    wrong_identity[field] = value
-                    invalid_cases.append((f"wrong {field}", wrong_identity, evidence))
-                wrong_callback = copy.deepcopy(parameter)
-                wrong_callback["canonical_callback"] = "other_callback"
-                invalid_cases.append(("wrong callback", wrong_callback, evidence))
-                for label, invalid_parameter, invalid_evidence in invalid_cases:
-                    self.assertFalse(
-                        coordinator._probe_admission_complete(invalid_parameter, invalid_evidence, parent),
-                        label,
-                    )
 
     def test_child_handoff_failure_is_terminal_without_parent_restart(self):
         for replay_passes in (True, False):
@@ -8428,7 +8360,7 @@ function fixture_callback() {
                     return run_command(command, **kwargs)
 
                 coordinator.run_command = slow_stop
-                coordinator.hard_seconds = coordinator.max_seconds
+                coordinator.campaign_deadline = float(coordinator.max_seconds)
                 self.assertEqual(coordinator.run(), 0)
                 self.assertIn("run_generated_configs", log)
                 self.assertEqual(log.count("worker_start"), 1 if elapsed >= 3 else 2)
@@ -8440,7 +8372,7 @@ function fixture_callback() {
             with self.subTest(replay_passes=replay_passes), tempfile.TemporaryDirectory() as tmp:
                 log: list[str] = []
                 coordinator = self.make_coordinator(Path(tmp), log, replay_passes=replay_passes)
-                coordinator.hard_seconds = coordinator.max_seconds
+                coordinator.campaign_deadline = float(coordinator.max_seconds)
                 replay_runner = coordinator.replay_runner
 
                 def slow_replay(*args, **kwargs):
@@ -8452,8 +8384,7 @@ function fixture_callback() {
                 self.assertEqual(coordinator.run(), 0, coordinator.state["terminal_reason"])
                 self.assertEqual(log.count("worker_start"), 1)
                 self.assertFalse(coordinator.state["versions"][1]["replay_result"]["passed"])
-                self.assertEqual(coordinator.state["terminal_status"], "PARTIAL")
-                self.assertEqual(coordinator.state["terminal_reason"], "HARD_CANDIDATE_TIME_CAP")
+                self.assertEqual(coordinator.state["campaign_stop_reason"], "CAMPAIGN_BUDGET_EXPIRED")
                 child = coordinator.state["versions"][1]
                 self.assertEqual(child["terminal_reason"], "CANDIDATE_BUDGET_EXPIRED")
                 replay = child["replay_result"]
@@ -8463,7 +8394,7 @@ function fixture_callback() {
     def test_deadline_spent_verifying_baseline_does_not_admit_a_late_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator = self.make_coordinator(Path(tmp), [])
-            coordinator.hard_seconds = coordinator.max_seconds
+            coordinator.campaign_deadline = float(coordinator.max_seconds)
             original = coordinator._baseline_identity_complete
             def verify(request, zend, version):
                 result = original(request, zend, version)
@@ -9059,7 +8990,6 @@ function fixture_callback() {
             with patch("online_linked.coordinator.time.time", return_value=original["budget"]["saved_at"]):
                 restored._load_checkpoint()
             self.assertEqual(restored._deadline, 1000 + original["budget"]["remaining_seconds"])
-            self.assertIsNone(restored._hard_deadline)
             self.assertEqual(restored.state["pending_runtime_candidates"], original["pending_runtime_candidates"])
             self.assertEqual(restored.state["queued_candidate_context_keys"], original["queued_candidate_context_keys"])
             self.assertEqual(restored.state["pending_runtime_candidates"][0]["parameter"]["payload"], "probe")
@@ -9223,7 +9153,6 @@ function fixture_callback() {
             coordinator, parent, evidence, convergence = self.make_probe_context(
                 Path(tmp), log, names=("a", "b", "c"), accepted=("a", "b", "c"))
             coordinator.max_seconds = coordinator.state["max_seconds"] = 10
-            coordinator.hard_seconds = coordinator.state["hard_seconds"] = 30
             coordinator._candidate_deadline()
             old_sender = coordinator.probe_sender
             def slow_sender(*args, **kwargs):

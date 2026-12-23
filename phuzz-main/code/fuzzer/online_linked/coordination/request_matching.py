@@ -329,7 +329,7 @@ def admission_complete(
 
 def probe_admission_complete(
     parameter: Mapping[str, Any], evidence: Mapping[str, Any], parent: Mapping[str, Any],
-    *, plugin_slug: str, registry: Mapping[str, Any], runtime_cookie_probes: bool, ajax: bool,
+    *, plugin_slug: str, registry: Mapping[str, Any], ajax: bool,
 ) -> bool:
     if not admission_complete(parameter, evidence, parent, plugin_slug=plugin_slug, registry=registry):
         return False
@@ -355,9 +355,7 @@ def probe_admission_complete(
         isinstance(request, Mapping)
         and isinstance(zend, Mapping)
         and request.get("target_plugin") == plugin_slug
-        and (source, location) in ({("GET", "query"), ("POST", "form")} | (
-            {("COOKIE", "cookie")} if runtime_cookie_probes else set()
-        ))
+        and (source, location) in {("GET", "query"), ("POST", "form"), ("COOKIE", "cookie")}
         and artifact_method == request_method
         and runtime_parameter_is_accepted(
             parameter,
@@ -366,7 +364,6 @@ def probe_admission_complete(
             canonical_callback=_canonical_callback_name(_expected_callback(parent, plugin_slug=plugin_slug, registry=registry)),
             request_method=str(parent.get("resolved_method") or ""),
             operations=operations,
-            runtime_cookie_probes=runtime_cookie_probes,
             accept_absent_key=ajax,
         )
     )

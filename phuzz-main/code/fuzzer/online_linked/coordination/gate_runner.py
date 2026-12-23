@@ -59,7 +59,6 @@ class GateHost(Protocol):
     static_params_zip: Path | None
     plugin_slug: str
     legacy_run_id: str
-    runtime_cookie_probes: bool
     suggested_seeds: Path
     bootstrap_config: Path | None
     _reports: dict[str, dict[str, Any]]
@@ -173,7 +172,6 @@ class GateRunner:
                 pass_artifacts_dir=request_dir, zend_events_dir=zend_dir, registry=self._host.registry,
                 plugin_slug=self._host.plugin_slug, legacy_run_id=version["worker_run_id"],
                 known_state={"known_parameters": version.get("known_parameters", [])}, candidate_key=self._host._target_key,
-                runtime_cookie_probes=self._host.runtime_cookie_probes,
             )
             readiness["convergence"] = observation
             if observation.get("runtime_block_reason") or (observation.get("status") == "REPLAY_FAILED" and not observation.get("missing_parameters")):
@@ -270,7 +268,6 @@ class GateRunner:
                     legacy_run_id=replay_run_id,
                     known_state={"known_parameters": current.get("known_parameters", [])},
                     candidate_key=None,
-                    runtime_cookie_probes=self._host.runtime_cookie_probes,
                     probe_unsent_guards=True,
                     # A 4xx GET child did not prove GET; a passed one keeps its method.
                     method_unverified=current.get("status") == "guard_unverified",
@@ -431,9 +428,7 @@ class GateRunner:
         ]
         if not candidates:
             return None, []
-        return _materialize_ajax_runtime_probes(
-            raw_report, candidates, runtime_cookie_probes=self._host.runtime_cookie_probes,
-        )
+        return _materialize_ajax_runtime_probes(raw_report, candidates)
 
     def function_guard_probes(
         self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],
@@ -481,9 +476,7 @@ class GateRunner:
         """One probe seed per field; each candidate's value is applied to the probe config on its own."""
         if not candidates:
             return None, []
-        merged, rows = _materialize_ajax_runtime_probes(
-            raw_report, candidates, runtime_cookie_probes=self._host.runtime_cookie_probes,
-        )
+        merged, rows = _materialize_ajax_runtime_probes(raw_report, candidates)
         # One probe seed per field; each value is applied to the probe config on its own.
         by_field = {(str(row.get("source") or "").upper(), str(row.get("name"))): row for row in rows}
         probes = [

@@ -1155,7 +1155,7 @@ class ZendDiscoveryTests(unittest.TestCase):
             [None, "probe"],
         )
 
-    def test_runtime_cookie_evidence_is_opt_in_and_uses_names_only_membership(self) -> None:
+    def test_runtime_cookie_evidence_uses_names_only_membership(self) -> None:
         candidate = self.pass1_candidate()
         request = self.pass1_artifact(
             candidate,
@@ -1191,9 +1191,8 @@ class ZendDiscoveryTests(unittest.TestCase):
             }],
         }
 
-        self.assertEqual(normalize_runtime_evidence(candidate, request, zend, registry), [])
         evidence = normalize_runtime_evidence(
-            candidate, request, zend, registry, runtime_cookie_probes=True,
+            candidate, request, zend, registry,
         )
         self.assertEqual(len(evidence), 1)
         self.assertEqual(evidence[0]["source"], "COOKIE")
@@ -1202,7 +1201,7 @@ class ZendDiscoveryTests(unittest.TestCase):
 
         request["request_params"]["cookies"] = []
         pending = normalize_runtime_evidence(
-            candidate, request, zend, registry, runtime_cookie_probes=True,
+            candidate, request, zend, registry,
         )
         self.assertEqual(pending[0]["candidate_status"], "pending_probe")
         self.assertFalse(pending[0]["fuzzable"])
@@ -1212,12 +1211,35 @@ class ZendDiscoveryTests(unittest.TestCase):
         guard["events"][0]["operation"] = "isset"
         request["request_params"]["cookies"] = ["fixture_cookie"]
         guard_only = normalize_runtime_evidence(
-            candidate, request, guard, registry, runtime_cookie_probes=True,
+            candidate, request, guard, registry,
         )
         self.assertTrue(guard_only[0]["fuzzable"])
         self.assertNotIn("candidate_reason", guard_only[0])
 
-    def test_ajax_cookie_probe_is_materialized_only_when_enabled(self) -> None:
+    def test_wordpress_login_cookies_are_never_runtime_params(self) -> None:
+        # WordPress core reads them inside plugin callbacks (seen in ad-inserter's ai_ajax_backend). Probing or
+        # fuzzing one replaces the login value, so every later request would run logged out.
+        candidate = self.pass1_candidate()
+        registry = {"schema_version": 1, "callback_map": {"ajax-public": "Demo::fetch"}}
+        names = ["wordpress_logged_in_0a1b", "wordpress_sec_0a1b", "wordpress_test_cookie", "plugin_choice"]
+        zend = {
+            "schema_version": 3, "run_id": "legacy-1", "request_id": "pass1-1", "request_method": "POST",
+            "target_loading": {"load_status": "loaded", "file_target_count": 1},
+            "callback_summaries": [{"callback": "Demo::fetch", "unique_parameters": [
+                {"source": "COOKIE", "path": [name], "helper_depth": 0, "observed_count": 1, "access_forms": ["empty"]}
+                for name in names]}],
+            "events": [
+                {"source": "COOKIE", "path": [name], "operation": "empty", "callback_context": {
+                    "attributed": True, "root_callback": "Demo::fetch", "depth": 0}} for name in names],
+        }
+        for sent in (names, []):  # logged in, and a guest whose login cookie would become a probe
+            with self.subTest(sent=sent):
+                request = self.pass1_artifact(candidate, request_params={
+                    "query_params": {}, "body_params": {"action": "demo_fetch_items"}, "cookies": sent})
+                rows = normalize_runtime_evidence(candidate, request, zend, registry)
+                self.assertEqual([row["name"] for row in rows], ["plugin_choice", "wordpress_test_cookie"])
+
+    def test_ajax_cookie_probe_is_materialized(self) -> None:
         report = {"suggested_seeds": [{
             "hook_name": "wp_ajax_nopriv_demo_fetch_items",
             "callback_id": "ajax-public",
@@ -1235,12 +1257,6 @@ class ZendDiscoveryTests(unittest.TestCase):
         }
 
         merged, probes = _materialize_ajax_runtime_probes(report, [candidate])
-        self.assertEqual(probes, [])
-        self.assertEqual(merged["suggested_seeds"], [])
-
-        merged, probes = _materialize_ajax_runtime_probes(
-            report, [candidate], runtime_cookie_probes=True,
-        )
         self.assertEqual(len(probes), 1)
         seed = merged["suggested_seeds"][0]["seed"]
         self.assertEqual(seed["cookies"], {"fixture_cookie": "HOOKPHUZZ_COOKIE_PROBE"})
@@ -1277,7 +1293,7 @@ class ZendDiscoveryTests(unittest.TestCase):
                 raw_report={"suggested_seeds": [item]}, pass_run_summary=summary,
                 pass_artifacts_dir=uopz_dir, zend_events_dir=zend_dir,
                 registry=registry, plugin_slug="demo-plugin", legacy_run_id="legacy-1",
-                known_state={"known_parameters": []}, runtime_cookie_probes=True,
+                known_state={"known_parameters": []},
             )
             self.assertEqual(first["new_parameters"][0]["source"], "COOKIE")
             self.assertEqual(first["new_parameters"][0]["location"], "cookie")
@@ -1287,7 +1303,6 @@ class ZendDiscoveryTests(unittest.TestCase):
                 pass_artifacts_dir=uopz_dir, zend_events_dir=zend_dir,
                 registry=registry, plugin_slug="demo-plugin", legacy_run_id="legacy-1",
                 known_state={"known_parameters": first["new_parameters"]},
-                runtime_cookie_probes=True,
             )
             seed = second["merged_suggested_seeds"]["suggested_seeds"][0]["seed"]
             self.assertEqual(seed["cookies"], {"fixture_cookie": "FUZZ"})

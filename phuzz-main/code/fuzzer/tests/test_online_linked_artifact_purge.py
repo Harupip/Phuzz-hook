@@ -29,6 +29,13 @@ from online_linked.evidence import RUNTIME_PURGE_SCRIPT, purge_runtime_artifacts
 PREFIX = "run-candidate-001-wp_ajax_x"
 
 
+def setUpModule():
+    """Every campaign reloads the registry into the web container; no test may reach the real Docker."""
+    sync = patch("online_linked.coordination.campaign._sync_callback_registry_to_web")
+    sync.start()
+    unittest.addModuleCleanup(sync.stop)
+
+
 def _artifact(run_id, request_id, plugin="fixture", field="run_id"):
     return {"request_id": request_id, field: run_id, "target_plugin": plugin}
 
@@ -141,7 +148,7 @@ class CampaignPurgeTests(unittest.TestCase):
     STATUSES = ("BOUNDED_ONLINE_COMPLETE", "NOT_VERIFIED", "VULN_FOUND", "PARTIAL")
 
     def run_batch(self, root, *, keep, purge, statuses=None, resume=False, item_count=None, clock=None,
-                  purge_only=False, sync_registry=False, collect=None, on_run=None, run_id="run"):
+                  purge_only=False, collect=None, on_run=None, run_id="run"):
         statuses = self.STATUSES if statuses is None else statuses
         items = [{"hook_name": f"wp_ajax_fixture_{i}", "callback_id": f"cb-{i}", "seed": {"method": "GET"}}
                  for i in range(len(statuses) if item_count is None else item_count)]
@@ -172,7 +179,7 @@ class CampaignPurgeTests(unittest.TestCase):
             output_root=str(root / "output"), plugin_slug="fixture", legacy_run_id=run_id, max_seconds=2,
             max_versions=2, max_candidates=8, campaign_seconds=60, callback_registry=str(registry),
             service="fixture", keep_runtime_artifacts=keep, resume=resume, purge_only=purge_only,
-            sync_registry=sync_registry, collect_findings=collect is not None,
+            collect_findings=collect is not None,
         )
         tokens = self.tokens
 
@@ -355,7 +362,7 @@ class CampaignPurgeTests(unittest.TestCase):
             with patch("online_linked.coordination.campaign._sync_callback_registry_to_web", sync):
                 state = self.run_batch(root, keep=False, purge=lambda **kw: calls.append(kw) or {
                     "deleted_requests": 1, "deleted_zend": 0, "failed": 0, "freed_bytes": 1},
-                    statuses=(), resume=True, item_count=3, purge_only=True, sync_registry=True)
+                    statuses=(), resume=True, item_count=3, purge_only=True)
             sync.assert_not_called()
             self.assertEqual(len(calls), 2)
             self.assertEqual([row["runtime_artifact_purge"]["status"] for row in state["candidates"]],

@@ -118,19 +118,6 @@ ConfigBuilder = Callable[..., tuple[str, dict[str, Any]]]
 RuntimeBatchReader = Callable[..., dict[str, Any]]
 
 
-def _budget_pair(name: str, initial: int, hard: int | None, default: int,
-                 maximum: int | None = None) -> tuple[int, int]:
-    hard = default if hard is None else hard
-    for value in (initial, hard):
-        if type(value) is not int or value < 1:
-            raise ValueError(f"{name} budgets must be positive integers")
-    if maximum is not None and initial > maximum:
-        raise ValueError(f"initial {name} budget must not exceed {maximum}")
-    if hard < initial:
-        raise ValueError(f"hard {name} cap must cover initial budget")
-    return initial, hard
-
-
 _VULN_VERDICT = {"terminal_status": "VULN_FOUND", "terminal_reason": "VULN_FOUND"}
 _PARENT_CHECK_MIN_SECONDS = 5.0
 
@@ -159,7 +146,6 @@ class OnlineLinkedCoordinator:
         legacy_run_id: str,
         max_seconds: int,
         max_versions: int,
-        runtime_cookie_probes: bool = False,
         registry: Mapping[str, Any] | None = None,
         registry_path: Path | None = None,
         service: str = "fuzzer-wordpress-plugin",
@@ -183,8 +169,6 @@ class OnlineLinkedCoordinator:
         sleeper: Callable[[float], None] = time.sleep,
         campaign_deadline: float | None = None,
         campaign_dir: Path | None = None,
-        hard_seconds: int | None = None,
-        hard_versions: int | None = None,
         progress_callback: Callable[[str, str], float | None] | None = None,
         registry_checkpoint_callback: Callable[[Mapping[str, Any]], None] | None = None,
         resume: bool = False,
@@ -203,11 +187,8 @@ class OnlineLinkedCoordinator:
             raise ValueError("initial candidate budgets must be positive integers")
         if max_seconds < 1:
             raise ValueError("candidate seconds must be a positive integer")
-        if hard_seconds is not None:
-            max_seconds, hard_seconds = _budget_pair("candidate seconds", max_seconds, hard_seconds,
-                                                    max_seconds, max_seconds)
-        max_versions, hard_versions = _budget_pair("versions", max_versions, hard_versions,
-                                                   max(20, max_versions * 4), 20)
+        if not 1 <= max_versions <= 20:
+            raise ValueError("initial versions budget must be between 1 and 20")
         self.suggested_seeds = Path(suggested_seeds)
         self.bootstrap_config = Path(bootstrap_config) if bootstrap_config else None
         self.config_root = Path(config_root)
@@ -222,8 +203,7 @@ class OnlineLinkedCoordinator:
         # The acknowledged pause of the running worker during one handoff.
         self._pause: dict[str, str] | None = None
         self.max_versions = max_versions
-        self.hard_seconds = hard_seconds
-        self.hard_versions = hard_versions
+        self.hard_versions = max(20, max_versions * 4)
         self.progress_callback = progress_callback
         self.registry_checkpoint_callback = registry_checkpoint_callback
         # Fixed by the batch checkpoint; the worker of each verified handoff receives it.
@@ -238,13 +218,11 @@ class OnlineLinkedCoordinator:
         # Nodes 2..N of the active version while the parallel phase runs (ParallelRunner owns it).
         self._parallel_group: dict[str, Any] | None = None
         self._deadline: float | None = None
-        self._hard_deadline: float | None = None
         self._progress_keys: set[tuple[str, str]] = set()
         self.resume = resume
         self.resume_cleanup_confirmed = False
         self._budget_started_at: float | None = None
         self._elapsed_seconds = 0.0
-        self.runtime_cookie_probes = bool(runtime_cookie_probes)
         # The plugin ZIP whose callback source proposes branch values; None leaves discovery unchanged.
         self.static_params_zip = Path(static_params_zip) if static_params_zip is not None else None
         # Phase 1 (--experiment / --static-primary-configs): state["reach"] and redacted evidence copies.
@@ -301,10 +279,8 @@ class OnlineLinkedCoordinator:
             "max_seconds": max_seconds,
             "max_versions": max_versions,
             "initial_max_versions": max_versions,
-            "hard_seconds": self.hard_seconds,
             "hard_versions": self.hard_versions,
             "budget_progress": [],
-            "runtime_cookie_probes": self.runtime_cookie_probes,
             "priority_energy_mode": self.priority_energy_mode,
             "campaign_deadline": self.campaign_deadline,
             "campaign_status": "running" if self.campaign_deadline is not None else None,
@@ -744,10 +720,7 @@ class OnlineLinkedCoordinator:
             if self.state["terminal_status"] is None:
                 self.state["terminal_status"] = "BOUNDED_ONLINE_COMPLETE"
                 self.state["terminal_reason"] = "NO_NEW_PROGRESS"
-            if (self.state["terminal_status"] == "BOUNDED_ONLINE_COMPLETE" and self._hard_deadline is not None
-                    and self.clock() >= self._hard_deadline and not self._ran_parallel()):
-                self.state.update(terminal_status="PARTIAL", terminal_reason="HARD_CANDIDATE_TIME_CAP")
-            elif self.state["terminal_status"] == "BOUNDED_ONLINE_COMPLETE" and self.state.get("pending_runtime_candidates"):
+            if self.state["terminal_status"] == "BOUNDED_ONLINE_COMPLETE" and self.state.get("pending_runtime_candidates"):
                 self.state["terminal_status"] = "PARTIAL"
             self._write_state()
             return 1 if self._failure else 0
@@ -765,7 +738,7 @@ class OnlineLinkedCoordinator:
         return ParallelRunner(self)
 
     def _ran_parallel(self) -> bool:
-        """The candidate hard cap does not apply to a version that ran the parallel phase."""
+        """Whether the active version ran the parallel phase."""
         return "parallel" in (self._version(self._active_version) or {})
 
     @property
@@ -857,7 +830,6 @@ class OnlineLinkedCoordinator:
         if self._deadline is None:
             now = self.clock()
             self._budget_started_at = now
-            self._hard_deadline = now + self.hard_seconds if self.hard_seconds is not None else None
             self._deadline = now + self.max_seconds
             if self.campaign_deadline is not None:
                 self._deadline = min(self._deadline, self.campaign_deadline)
@@ -933,16 +905,12 @@ class OnlineLinkedCoordinator:
         if group is not None:
             if kind == "verified_parameter":
                 discovery = now + self.max_seconds + reserve
-                if self._hard_deadline is not None:
-                    discovery = min(self._hard_deadline, discovery)
                 if self.campaign_deadline is not None:
                     discovery = min(discovery, self.campaign_deadline)
                 group["discovery_deadline"] = discovery
             self._deadline = deadline
         else:
             self._deadline = max(deadline, now + self.max_seconds + reserve) if kind == "verified_parameter" else deadline
-            if self._hard_deadline is not None:
-                self._deadline = min(self._hard_deadline, self._deadline)
         if self.campaign_deadline is not None:
             self._deadline = min(self._deadline, self.campaign_deadline)
         self.max_versions = min(self.hard_versions, self.max_versions + 1)
@@ -1036,7 +1004,6 @@ class OnlineLinkedCoordinator:
                     *parent.get("known_parameters", []), *parent.get("duplicate_parameters", []),
                 ]},
                 candidate_key=self._target_key,
-                runtime_cookie_probes=self.runtime_cookie_probes,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             self._record_event({
@@ -1660,9 +1627,7 @@ class OnlineLinkedCoordinator:
 
     def _write_state(self) -> None:
         if self.state.get("terminal_status") == "BOUNDED_ONLINE_COMPLETE":
-            if self._hard_deadline is not None and self.clock() >= self._hard_deadline and not self._ran_parallel():
-                self.state.update(terminal_status="PARTIAL", terminal_reason="HARD_CANDIDATE_TIME_CAP")
-            elif self.state.get("pending_runtime_candidates") or self.state.get("pending_probe_queue"):
+            if self.state.get("pending_runtime_candidates") or self.state.get("pending_probe_queue"):
                 self.state["terminal_status"] = "PARTIAL"
                 if self.state.get("terminal_reason") != "NO_NEW_PROGRESS":
                     self.state["terminal_reason"] = "PENDING_RUNTIME_VERIFICATION"
@@ -1678,7 +1643,6 @@ class OnlineLinkedCoordinator:
             self.state["budget"] = {
                 "elapsed_seconds": self._elapsed_seconds + max(0.0, now - self._budget_started_at),
                 "remaining_seconds": max(0.0, deadline - now),
-                "hard_remaining_seconds": max(0.0, self._hard_deadline - now) if self._hard_deadline is not None else None,
                 "progress_keys": sorted(self._progress_keys),
                 "saved_at": time.time(),
             }
@@ -1772,14 +1736,7 @@ class OnlineLinkedCoordinator:
         offline_seconds = max(0.0, time.time() - budget["saved_at"])
         self._elapsed_seconds = budget["elapsed_seconds"] + offline_seconds
         self._budget_started_at = self.clock()
-        self._hard_deadline = None
-        if self.hard_seconds is not None:
-            self._hard_deadline = self._budget_started_at + min(
-                max(0.0, budget["hard_remaining_seconds"] - offline_seconds),
-                max(0.0, self.hard_seconds - self._elapsed_seconds))
         self._deadline = self._budget_started_at + max(0.0, budget["remaining_seconds"] - offline_seconds)
-        if self._hard_deadline is not None:
-            self._deadline = min(self._deadline, self._hard_deadline)
         if self.campaign_deadline is not None:
             self._deadline = min(self._deadline, self.campaign_deadline)
         self._progress_keys = {tuple(key) for key in budget["progress_keys"]}
@@ -1828,7 +1785,7 @@ class OnlineLinkedCoordinator:
     ) -> bool:
         return probe_admission_complete(
             parameter, evidence, parent, plugin_slug=self.plugin_slug, registry=self.registry,
-            runtime_cookie_probes=self.runtime_cookie_probes, ajax=_is_ajax(parent),
+            ajax=_is_ajax(parent),
         )
 
 

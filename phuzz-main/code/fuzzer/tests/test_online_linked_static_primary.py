@@ -476,7 +476,8 @@ class CampaignMergeTests(unittest.TestCase):
 
     def test_over_cap_records_dropped_identities(self):
         from online_linked.coordination.candidate_identity import _batch_candidate_identity as identity
-        state, _ = self.run_campaign(self.good_dir(), max_candidates=1, hard_max_candidates=2)
+        with patch("online_linked.coordination.campaign.HARD_MAX_CANDIDATES", 2):
+            state, _ = self.run_campaign(self.good_dir(), max_candidates=1)
         self.assertEqual(len(state["candidates"]), 2)
         self.assertEqual(state["candidate_cap"]["cap"], 2)
         self.assertEqual(state["candidate_cap"]["queued"], 2)

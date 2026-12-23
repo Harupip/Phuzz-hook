@@ -15,7 +15,7 @@ pwsh -NoProfile -NonInteractive -File ./phuzz.ps1 -AllPlugins
 
 Prepare `<slug>.zip` in `PLUGIN_ZIP_DIR` from [phuzz.env](phuzz.env), or `web/applications/wordpress/_plugins/`. Paths in the setting are absolute or relative to this directory. A single-plugin run falls back per archive to `_plugins`; batch reads only the selected directory, sorts direct ZIP files by name and runs them sequentially. No matching manual plugin config is required. Dry-run only prints the delegated command.
 
-Flags override `phuzz.env`, then loader defaults. `Online*` flags set initial budgets; verified progress can extend them to separate hard caps. Python coordinator exposes hard-cap and resume flags; PowerShell does not. See the [run guide](docs/guides/run-wordpress-plugins.md) for ZIP names, prerequisites, prompts, batch failures and bounded automation.
+Flags override `phuzz.env`, then loader defaults. `Online*` flags set initial budgets; verified progress can extend them to separate hard caps. The hard caps are fixed; only the Python coordinator exposes resume flags. See the [run guide](docs/guides/run-wordpress-plugins.md) for ZIP names, prerequisites, prompts, batch failures and bounded automation.
 
 ## Documentation
 

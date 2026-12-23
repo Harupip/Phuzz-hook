@@ -12,11 +12,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from seed_generation.config.config_exporter import export_seed_configs
     from seed_generation.convergence.convergence import advance_convergence_state, canonical_runtime_parameter_identity, materialize_convergence_seeds, merge_enriched_seeds
-    from zend_discovery.engine import _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
+    from zend_discovery.engine import _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, is_wordpress_auth_cookie, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
 else:
     from seed_generation.config.config_exporter import export_seed_configs
     from seed_generation.convergence.convergence import advance_convergence_state, canonical_runtime_parameter_identity, materialize_convergence_seeds, merge_enriched_seeds
-    from zend_discovery.engine import _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
+    from zend_discovery.engine import _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, is_wordpress_auth_cookie, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
 
 
 from filesystem_paths import filesystem_path
@@ -150,7 +150,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--targets-output")
     parser.add_argument("--final-seed-report", action="append", default=[])
     parser.add_argument("--expected-count", type=int)
-    parser.add_argument("--runtime-cookie-probes", action="store_true")
     return parser
 
 
@@ -180,7 +179,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 legacy_run_id=args.legacy_run_id,
                 known_state=_read_json(Path(args.convergence_state)),
                 candidate_key=args.candidate_key,
-                runtime_cookie_probes=args.runtime_cookie_probes,
             )
             _write_json(Path(args.convergence_state_output), result)
             _write_json(Path(args.convergence_merged_seeds), _redacted_probe_seed_report(result["merged_suggested_seeds"]))
@@ -295,7 +293,6 @@ def converge_iteration(
     legacy_run_id: str,
     known_state: Mapping[str, Any],
     candidate_key: str | None = None,
-    runtime_cookie_probes: bool = False,
     probe_unsent_guards: bool = False,
     method_unverified: bool = False,
 ) -> dict[str, Any]:
@@ -360,7 +357,6 @@ def converge_iteration(
         zend,
         canonical_callback,
         fixed_parameters=(candidate.get("fixed_bootstrap") if isinstance(candidate.get("fixed_bootstrap"), Mapping) else {}),
-        runtime_cookie_probes=runtime_cookie_probes,
     )
     # The referer override passes any nonce: on a 2xx its _ajax_nonce/_wpnonce reads are not inputs.
     # Other codes keep them, so a redirect handler still sends the field its gate matches.
@@ -373,8 +369,7 @@ def converge_iteration(
     except (TypeError, ValueError):
         skip_override_nonce_reads = False
     observed = normalize_runtime_evidence(
-        candidate, uopz, zend, registry, runtime_cookie_probes=runtime_cookie_probes,
-        skip_override_nonce_reads=skip_override_nonce_reads,
+        candidate, uopz, zend, registry, skip_override_nonce_reads=skip_override_nonce_reads,
     )
     prior = known_state.get("known_parameters", [])
     if not isinstance(prior, list):
@@ -454,15 +449,14 @@ def converge_iteration(
         merged = _materialize_rest_get_param_probe(merged, probe_parameter_names)
     elif pending_candidates and candidate.get("entrypoint_type") == "ajax":
         merged, pending_probes = _materialize_ajax_runtime_probes(
-            raw_for_iteration, pending_candidates, runtime_cookie_probes=runtime_cookie_probes,
-            method_unverified=method_unverified,
+            raw_for_iteration, pending_candidates, method_unverified=method_unverified,
         )
         query = seed.get("query_params") if isinstance(seed, Mapping) else None
         if isinstance(query, Mapping) and "action" in query and "action" in candidate.get("fixed_bootstrap", {}):
             # Fixed selectors remain fixed, but a POST guard needs their value in the body.
             selector_reads = normalize_runtime_evidence(
                 {**candidate, "fixed_bootstrap": {}}, uopz, zend, registry,
-                runtime_cookie_probes=runtime_cookie_probes, skip_override_nonce_reads=skip_override_nonce_reads,
+                skip_override_nonce_reads=skip_override_nonce_reads,
             )
             if any(parameter.get("name") == "action" and parameter.get("source") == "POST"
                    and parameter.get("helper_depth") == 0 for parameter in selector_reads):
@@ -643,7 +637,6 @@ def _materialize_ajax_runtime_probes(
     report: Mapping[str, Any],
     candidates: Sequence[Mapping[str, Any]],
     *,
-    runtime_cookie_probes: bool = False,
     method_unverified: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Create one replay-only probe seed per flat runtime candidate."""
@@ -667,7 +660,6 @@ def _materialize_ajax_runtime_probes(
         method_probe = candidate.get("method_probe") is True
         if (
             source not in {"GET", "POST", "COOKIE"}
-            or (source == "COOKIE" and not runtime_cookie_probes)
             or location not in {"query", "form", "cookie"}
             or (not name and not method_probe)
         ):
@@ -818,7 +810,6 @@ def _runtime_candidate_diagnostics(
     canonical_callback: str,
     *,
     fixed_parameters: Mapping[str, Any],
-    runtime_cookie_probes: bool = False,
 ) -> tuple[int, dict[str, int]]:
     """Count valid direct candidates and classify simple pre-normalization rejects."""
     summaries = zend.get("callback_summaries")
@@ -843,11 +834,11 @@ def _runtime_candidate_diagnostics(
             continue
         if (
             source not in {"GET", "POST", "REQUEST", "COOKIE"}
-            or (source == "COOKIE" and not runtime_cookie_probes)
             or not isinstance(path, list)
             or len(path) != 1
             or not isinstance(path[0], str)
             or not path[0]
+            or (source == "COOKIE" and is_wordpress_auth_cookie(path[0]))
             or observed_count < 1
         ):
             continue

@@ -20,7 +20,7 @@ from core.online_handoff import DEFAULT_PRIORITY_ENERGY_MODE, priority_energy_mo
 from filesystem_paths import check_directory_io, filesystem_path
 from hook_energy.seed_generation.generated_config_runner import load_finding_artifact
 from hook_energy.seed_generation.online_common import _write_json
-from online_linked.coordinator import OnlineLinkedCoordinator, _budget_pair
+from online_linked.coordinator import OnlineLinkedCoordinator
 from online_linked.coordination.candidate_identity import (
     _CANDIDATE_CONTEXT_KEY_VERSION,
     _batch_candidate_identity,
@@ -40,6 +40,11 @@ from online_linked.static_params import write_static_params_report
 from online_linked.evaluation import read_run_environment, run_validity, write_evaluation
 from online_linked.static_primary import export_static_fallback, load_static_result, merge_sources, static_configs_hash
 from online_linked.summary import write_run_summary
+
+
+# Verified progress can extend the initial budgets up to these.
+HARD_MAX_CANDIDATES = 128
+HARD_CAMPAIGN_SECONDS = 86400
 
 
 def _sync_callback_registry_to_web(registry_path: Path) -> None:
@@ -101,18 +106,12 @@ def run_online_linked(args: argparse.Namespace) -> int:
         value = getattr(args, name, 1)
         if type(value) is not int or value < 1:
             raise ValueError(f"{name} must be a positive integer")
-    max_seconds, hard_seconds = args.max_seconds, getattr(args, "hard_candidate_seconds", None)
-    if hard_seconds is not None:
-        max_seconds, hard_seconds = _budget_pair("candidate seconds", max_seconds,
-            hard_seconds, max_seconds, max_seconds)
-    max_versions, hard_versions = _budget_pair("versions", args.max_versions,
-        getattr(args, "hard_max_versions", None), max(20, args.max_versions * 4), 20)
-    initial_candidates = getattr(args, "max_candidates", 32)
-    initial_campaign_seconds = getattr(args, "campaign_seconds", 3600)
-    max_candidates, hard_max_candidates = _budget_pair("candidates", initial_candidates,
-        getattr(args, "hard_max_candidates", None), max(128, initial_candidates), 128)
-    campaign_seconds, hard_campaign_seconds = _budget_pair("campaign seconds", initial_campaign_seconds,
-        getattr(args, "hard_campaign_seconds", None), max(86400, initial_campaign_seconds), 86400)
+    initial_candidates = max_candidates = getattr(args, "max_candidates", 32)
+    campaign_seconds = getattr(args, "campaign_seconds", 3600)
+    for name, value, cap in (("versions", args.max_versions, 20), ("candidates", max_candidates, HARD_MAX_CANDIDATES),
+                             ("campaign seconds", campaign_seconds, HARD_CAMPAIGN_SECONDS)):
+        if value > cap:
+            raise ValueError(f"initial {name} budget must not exceed {cap}")
     suggested_path = Path(args.suggested_seeds)
     payload = json.loads(filesystem_path(suggested_path).read_text(encoding="utf-8-sig"))
     items = payload.get("suggested_seeds") if isinstance(payload, Mapping) else None
@@ -160,9 +159,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
         "bootstrap_hash": hashlib.sha256(filesystem_path(Path(args.bootstrap_config)).read_bytes()).hexdigest()
                           if args.bootstrap_config else None,
         "config_root": str(Path(args.config_root).resolve()),
-        "runtime_cookie_probes": bool(getattr(args, "runtime_cookie_probes", False)),
-        "budgets": [max_seconds, hard_seconds, max_versions, hard_versions,
-                    max_candidates, hard_max_candidates, campaign_seconds, hard_campaign_seconds],
+        "budgets": [args.max_seconds, args.max_versions, max_candidates, campaign_seconds],
     }
     if static_params_zip is not None:
         # Only when on, so checkpoints from before the option still resume with it off.
@@ -193,8 +190,8 @@ def run_online_linked(args: argparse.Namespace) -> int:
         "max_versions_per_candidate": args.max_versions,
         "max_candidates": max_candidates,
         "campaign_seconds": campaign_seconds,
-        "hard_max_candidates": hard_max_candidates,
-        "hard_campaign_seconds": hard_campaign_seconds,
+        "hard_max_candidates": HARD_MAX_CANDIDATES,
+        "hard_campaign_seconds": HARD_CAMPAIGN_SECONDS,
         "campaign_status": "running",
         "candidates": [],
         # tmpfs is shared by every output root of this Compose project and a run ID may be reused, so
@@ -251,13 +248,13 @@ def run_online_linked(args: argparse.Namespace) -> int:
         static_primary["lost_runtime_candidates"] = sorted(baseline_ids - kept)
     if not resume and (static_primary is not None or getattr(args, "experiment", False)):
         queue.sort(key=queue_order)
-        dropped = queue[hard_max_candidates:]
-        del queue[hard_max_candidates:]
+        dropped = queue[HARD_MAX_CANDIDATES:]
+        del queue[HARD_MAX_CANDIDATES:]
         for _, item, _ in dropped:
             queued_ids.discard(_batch_candidate_identity(item, args.plugin_slug))
             queued_context_keys.discard(_candidate_context_key(item, args.plugin_slug))
         batch_state["candidate_cap"] = {
-            "cap": hard_max_candidates, "queued": len(queue),
+            "cap": HARD_MAX_CANDIDATES, "queued": len(queue),
             "dropped": [_batch_candidate_identity(item, args.plugin_slug) for _, item, _ in dropped],
         }
         if static_primary is not None and dropped:
@@ -267,10 +264,10 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 | {str(item.get("runtime_identity")) for _, item, _ in dropped
                    if item.get("runtime_identity") and str(item.get("runtime_identity")) not in kept})
     # Known input needs slots, not progress credit or extra campaign time.
-    max_candidates = min(hard_max_candidates, max(initial_candidates, len(queue)))
+    max_candidates = min(HARD_MAX_CANDIDATES, max(initial_candidates, len(queue)))
     started_at = time.monotonic()
     campaign_deadline = started_at + campaign_seconds
-    hard_campaign_deadline = campaign_deadline + hard_campaign_seconds - campaign_seconds
+    hard_campaign_deadline = campaign_deadline + HARD_CAMPAIGN_SECONDS - campaign_seconds
     progress_keys: set[tuple[str, str]] = set()
     blocked_pending: list[tuple[int, Mapping[str, Any], str]] = []
     active_entry: tuple[int, Mapping[str, Any], str] | None = None
@@ -347,7 +344,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
             raise ValueError("resume campaign registry snapshot changed")
         _write_json(batch_registry, json.loads(snapshot))
     # --purge-only runs no candidate, so it has no reason to write the registry into the container.
-    if resume and bool(getattr(args, "sync_registry", False)) and queue and not purge_only:
+    if resume and queue and not purge_only:
         _sync_callback_registry_to_web(batch_registry)
 
     initial_context_keys = {_candidate_context_key(item, args.plugin_slug)
@@ -365,7 +362,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
             campaign_deadline = min(hard_campaign_deadline,
                                     campaign_deadline + args.max_seconds)
             if kind == "runtime_callback":
-                max_candidates = min(hard_max_candidates, max_candidates + 1)
+                max_candidates = min(HARD_MAX_CANDIDATES, max_candidates + 1)
             checkpoint()
         return campaign_deadline
 
@@ -497,7 +494,7 @@ def run_online_linked(args: argparse.Namespace) -> int:
         queue.sort(key=queue_order)
         previous = next((row for row in batch_state["candidates"] if row["index"] == queue[0][0]), None)
         if previous is None and len(batch_state["candidates"]) >= max_candidates:
-            reason = "HARD_CANDIDATE_COUNT_CAP" if max_candidates >= hard_max_candidates else "CANDIDATE_BUDGET_EXPIRED"
+            reason = "HARD_CANDIDATE_COUNT_CAP" if max_candidates >= HARD_MAX_CANDIDATES else "CANDIDATE_BUDGET_EXPIRED"
             batch_state["campaign_status"] = reason
             batch_state["expansion_events"].append({"reason": reason})
             break
@@ -529,14 +526,13 @@ def run_online_linked(args: argparse.Namespace) -> int:
                     "registration_detail": {key: outcome.get(key) for key in ("version", "request_id", "phase")},
                 }
                 checkpoint(registry)
-                if bool(getattr(args, "sync_registry", False)):
-                    try:
-                        _sync_callback_registry_to_web(batch_registry)
-                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                        skipped = True
-                        batch_state["expansion_events"].append({
-                            "reason": "CALLBACK_REGISTRY_REFRESH_FAILED", "hook_name": raw_item.get("hook_name"),
-                            "callback_id": raw_item["callback_id"], "detail": str(exc)})
+                try:
+                    _sync_callback_registry_to_web(batch_registry)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    skipped = True
+                    batch_state["expansion_events"].append({
+                        "reason": "CALLBACK_REGISTRY_REFRESH_FAILED", "hook_name": raw_item.get("hook_name"),
+                        "callback_id": raw_item["callback_id"], "detail": str(exc)})
                 identity = _batch_candidate_identity(raw_item, args.plugin_slug)
                 # Review Focus 4: one candidate per endpoint and handler. A runtime candidate of this handler was
                 # queued first (static items sort last), so it keeps the slot. Its AJAX method is only a default,
@@ -619,14 +615,11 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 legacy_run_id=candidate_run_id,
                 max_seconds=args.max_seconds,
                 max_versions=args.max_versions,
-                runtime_cookie_probes=bool(getattr(args, "runtime_cookie_probes", False)),
                 registry_path=batch_registry,
                 service=args.service,
                 load_finding_artifact=load_finding_artifact,
                 campaign_deadline=campaign_deadline,
                 campaign_dir=batch_dir,
-                hard_seconds=hard_seconds,
-                hard_versions=hard_versions,
                 resume=resume_candidate,
                 progress_callback=lambda kind, key, identity=candidate_record["identity"]:
                     credit_progress(kind, key if kind == "runtime_callback" else identity + ":" + key),
@@ -688,30 +681,29 @@ def run_online_linked(args: argparse.Namespace) -> int:
                 # The coordinator already credited real discoveries. This also
                 # supports stored/fake queues without granting duplicate credit.
                 credit_progress("runtime_callback", child_context_key)
-                if bool(getattr(args, "sync_registry", False)):
-                    try:
-                        _sync_callback_registry_to_web(batch_registry)
-                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                        batch_state["expansion_events"].append({
-                            "reason": "CALLBACK_REGISTRY_REFRESH_FAILED",
-                            "identity": child_identity,
-                            "context_key": child_context_key,
-                            "detail": str(exc),
-                            "lineage": dict(child.get("lineage") or {}),
-                        })
-                        skipped = True
-                        blocked_pending.append(child_entry)
-                        continue
-                    if time.monotonic() >= campaign_deadline:
-                        batch_state["campaign_status"] = "CAMPAIGN_BUDGET_EXPIRED"
-                        batch_state["expansion_events"].append({
-                            "reason": "CAMPAIGN_BUDGET_EXPIRED",
-                            "identity": child_identity,
-                            "context_key": child_context_key,
-                            "lineage": dict(child.get("lineage") or {}),
-                        })
-                        queue.append(child_entry)
-                        continue
+                try:
+                    _sync_callback_registry_to_web(batch_registry)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    batch_state["expansion_events"].append({
+                        "reason": "CALLBACK_REGISTRY_REFRESH_FAILED",
+                        "identity": child_identity,
+                        "context_key": child_context_key,
+                        "detail": str(exc),
+                        "lineage": dict(child.get("lineage") or {}),
+                    })
+                    skipped = True
+                    blocked_pending.append(child_entry)
+                    continue
+                if time.monotonic() >= campaign_deadline:
+                    batch_state["campaign_status"] = "CAMPAIGN_BUDGET_EXPIRED"
+                    batch_state["expansion_events"].append({
+                        "reason": "CAMPAIGN_BUDGET_EXPIRED",
+                        "identity": child_identity,
+                        "context_key": child_context_key,
+                        "lineage": dict(child.get("lineage") or {}),
+                    })
+                    queue.append(child_entry)
+                    continue
                 queue.append(child_entry)
         except Exception as exc:
             # Candidate-local failures must not discard the remaining batch.
@@ -863,10 +855,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-versions", type=int, choices=range(1, 21), default=2, help="Initial versions including v0 (default 2)")
     parser.add_argument("--max-candidates", type=int, choices=range(1, 129), default=32, help="Initial candidate slots (default 32)")
     parser.add_argument("--campaign-seconds", type=int, choices=range(1, 86401), default=3600, help="Initial campaign seconds (default 3600)")
-    parser.add_argument("--hard-max-candidates", type=int, help="Absolute candidate cap (default max(128, initial))")
-    parser.add_argument("--hard-campaign-seconds", type=int, help="Absolute campaign seconds (default max(86400, initial))")
-    parser.add_argument("--hard-candidate-seconds", type=int, help="Absolute candidate seconds (default: no candidate hard cap)")
-    parser.add_argument("--hard-max-versions", type=int, help="Absolute versions including v0 (default max(20, 4 * initial))")
     parser.add_argument("--parallel", action="store_true",
                         help="After the quiet window, fuzz the current config with several nodes (default off)")
     parser.add_argument("--parallel-nodes", type=int, choices=range(2, 51), default=10,
@@ -879,8 +867,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume", action="store_true", help="Reload this run's checkpoint; retain caps and credits, recheck gates")
     parser.add_argument("--purge-only", action="store_true",
                         help="With --resume: retry pending/failed tmpfs purges (60 s each, outside the campaign budget), then exit")
-    parser.add_argument("--sync-registry", action="store_true")
-    parser.add_argument("--runtime-cookie-probes", action="store_true")
     parser.add_argument("--static-params-zip", default="",
                         help="Plugin ZIP whose AJAX callback source proposes branch values Zend then verifies (default: off)")
     parser.add_argument("--static-primary-configs", default="",

@@ -63,7 +63,6 @@ class ProbeHost(Protocol):
     plugin_slug: str
     legacy_run_id: str
     registry: dict[str, Any]
-    runtime_cookie_probes: bool
     max_seconds: int
     probe_sender: Callable[..., dict[str, Any]]
     process_factory: Callable[..., Any]
@@ -748,7 +747,6 @@ class ProbeRunner:
                 pass_artifacts_dir=request_dir, zend_events_dir=zend_dir, registry=self._host.registry,
                 plugin_slug=self._host.plugin_slug, legacy_run_id=probe_run_id,
                 known_state={"known_parameters": [] if method_transition else parent.get("known_parameters", [])}, candidate_key=None,
-                runtime_cookie_probes=self._host.runtime_cookie_probes,
                 # A guard first reached by a field probe on a field it did not send gets its own
                 # probe. A method probe stays one batch: like the worker trace it is the first
                 # request of its method, and only its POST fields may prove that method.

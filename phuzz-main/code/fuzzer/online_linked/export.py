@@ -117,8 +117,7 @@ def parameter_replay_failures(fields: list, request: dict, zend: dict) -> list:
             }
             parameter = {"name": name, "source": source, "path": [name], "helper_depth": 0, "observed_count": 1}
             if runtime_parameter_is_accepted(parameter, request, zend, canonical_callback=callback,
-                                             request_method=method, operations=operations,
-                                             runtime_cookie_probes=True):
+                                             request_method=method, operations=operations):
                 proven = True
                 break
         if not proven:

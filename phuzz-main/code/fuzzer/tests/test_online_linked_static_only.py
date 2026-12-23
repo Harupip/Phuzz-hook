@@ -23,6 +23,13 @@ from online_linked.static_primary import StaticEndpoint, merge_sources
 AJAX = "/wp-admin/admin-ajax.php"
 
 
+def setUpModule():
+    """Every campaign reloads the registry into the web container; no test may reach the real Docker."""
+    sync = patch("online_linked.coordination.campaign._sync_callback_registry_to_web")
+    sync.start()
+    unittest.addModuleCleanup(sync.stop)
+
+
 def static_item(hook="wp_ajax_x"):
     endpoint = StaticEndpoint(hook, AJAX, "POST", "inferred", (("body", "a", False),), ("F",))
     [item] = merge_sources([endpoint], [], {"registrations": []}, plugin_slug="p").items

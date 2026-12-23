@@ -22,8 +22,8 @@ Runtime contract:
 Current admission can use helper-attributed reads and correlated `isset`/`empty`
 presence when exact request/callback/source/transport evidence supports them.
 A guard without the request key remains pending; raw guards are not renamed reads.
-COOKIE discovery is opt-in via Python `--runtime-cookie-probes`; PowerShell does
-not enable it. REST provenance retains query/form/JSON/path distinctions.
+COOKIE discovery is always on, except WordPress login cookies (`wordpress_*` other
+than `wordpress_test_cookie`), which are never probed or fuzzed. REST provenance retains query/form/JSON/path distinctions.
 Pending probe discovery can consume correlated HTTP 400–599 reads, without
 relaxing final readiness/replay/Pass 2 gates.
 

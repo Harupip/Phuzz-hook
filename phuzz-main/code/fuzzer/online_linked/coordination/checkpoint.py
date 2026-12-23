@@ -20,8 +20,7 @@ def validate_resume_checkpoint(saved: Mapping[str, Any], *, expected: Mapping[st
         raise ValueError("resume candidate context-key checkpoint is missing")
     if saved.get("terminal_status") not in {None, "PARTIAL"}:
         raise ValueError("resume requires a PARTIAL candidate")
-    for field in ("plugin_slug", "legacy_run_id", "max_seconds", "hard_seconds", "hard_versions",
-                  "runtime_cookie_probes"):
+    for field in ("plugin_slug", "legacy_run_id", "max_seconds", "hard_versions"):
         if saved.get(field) != expected[field]:
             raise ValueError(f"resume candidate context changed: {field}")
     if saved.get("initial_max_versions") != expected["initial_max_versions"]:

@@ -133,6 +133,11 @@ def resolve_request_transport(
     return None
 
 
+def is_wordpress_auth_cookie(name: str) -> bool:
+    """A login cookie WordPress core reads inside callbacks; same rule as fuzzer.py's _without_auth_cookies."""
+    return name.startswith("wordpress_") and name != "wordpress_test_cookie"
+
+
 OVERRIDE_FILE = "99-wordpress.php"
 # Fields the referer override reads by its own name; `nonce` (a plugin's query_arg) is not dropped yet.
 OVERRIDE_NONCE_FIELDS = frozenset({"_ajax_nonce", "_wpnonce"})
@@ -256,7 +261,6 @@ def runtime_parameter_is_accepted(
     request_method: str,
     operations: set[str] | None = None,
     request_has_key: bool | None = None,
-    runtime_cookie_probes: bool = False,
     accept_absent_key: bool = False,
 ) -> bool:
     """Require a correlated read/guard access and its key in the matching request bucket.
@@ -274,7 +278,7 @@ def runtime_parameter_is_accepted(
     name = _direct_parameter_name(path)
     if (
         source not in _DIRECT_RUNTIME_SOURCES
-        or (source == "COOKIE" and (not runtime_cookie_probes or len(path) != 1))
+        or (source == "COOKIE" and len(path) != 1)
         or not name
     ):
         return False
@@ -381,7 +385,6 @@ def normalize_runtime_evidence(
     zend_artifact: Mapping[str, Any],
     registry: Mapping[str, Any],
     *,
-    runtime_cookie_probes: bool = False,
     skip_override_nonce_reads: bool = False,
 ) -> list[dict[str, Any]]:
     """Return direct, value-free runtime evidence with complete Pass 1 correlation."""
@@ -448,7 +451,7 @@ def normalize_runtime_evidence(
         if (
             not name
             or source not in _DIRECT_RUNTIME_SOURCES
-            or (source == "COOKIE" and (not runtime_cookie_probes or len(path) != 1))
+            or (source == "COOKIE" and (len(path) != 1 or is_wordpress_auth_cookie(name)))
             or observed_count < 1
             or path[0] in fixed
         ):
@@ -507,7 +510,6 @@ def normalize_runtime_evidence(
             request_method=zend_method or str(identity["resolved_method"]),
             operations=operations,
             request_has_key=request_has_key,
-            runtime_cookie_probes=runtime_cookie_probes,
             accept_absent_key=accept_absent_key,
         )
         row = {

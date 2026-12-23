@@ -94,7 +94,6 @@ function Invoke-OnlineLinked {
         "--campaign-seconds", "$OnlineCampaignTimeoutSeconds",
         "--parallel-nodes", "$OnlineParallelNodes",
         "--parallel-seconds", "$OnlineParallelSeconds",
-        "--sync-registry",
         "--service", $Service
     )
     if ($OnlineParallel -eq 1) {

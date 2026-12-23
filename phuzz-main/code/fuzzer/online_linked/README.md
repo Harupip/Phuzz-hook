@@ -50,7 +50,7 @@ A GET bootstrap whose trace touches POST fields gets one POST method probe, and
 the POST trace is then accepted as a whole. An absent POST key is accepted only
 from a form-encoded request: under a JSON body PHP leaves `$_POST` empty, so such
 names are reported as `form_transport_required` and are neither admitted nor
-probed. Cookies keep the existing opt-in and key-presence rule; REST keeps its
+probed. Cookies keep the existing key-presence rule; REST keeps its
 own normalizer.
 
 The known set is the union across traces in the same candidate/context. A known
@@ -182,4 +182,4 @@ if short 8.3 names interfere with path-sensitive comparison tests. These tests
 cover offline export/comparison behavior; they do not establish a
 fresh WordPress runtime or fuzzing PASS.
 
-Candidate time uses `progress_idle_v1`: initial window W; each newly admitted parameter renews to max(deadline, now + W + 2 * measured sender cost), bounded by campaign and any explicit `--hard-candidate-seconds`. No implicit candidate hard cap. Pending names buy no time; new callbacks only extend campaign work. Bounded probes hand off early, then service remaining probes in the same run, revalidating ancestor parents. Idle ends with `NO_NEW_PROGRESS`; pending work remains PARTIAL and exports unverified drafts. Resume retains credits/time, subtracts offline time, stores null hard remaining when uncapped, and rejects old-policy checkpoints. One callback baseline replaces trial/Pass 2; version/count caps remain unchanged. The standalone verify-pass2 CLI and trial proposal module were removed; CMPLOG mutations in the fuzzer remain active.
+Candidate time uses `progress_idle_v1`: initial window W; each newly admitted parameter renews to max(deadline, now + W + 2 * measured sender cost), bounded by the campaign. There is no candidate hard cap. Pending names buy no time; new callbacks only extend campaign work. Bounded probes hand off early, then service remaining probes in the same run, revalidating ancestor parents. Idle ends with `NO_NEW_PROGRESS`; pending work remains PARTIAL and exports unverified drafts. Resume retains credits/time, subtracts offline time, and rejects old-policy checkpoints. One callback baseline replaces trial/Pass 2; version/count caps remain unchanged. The standalone verify-pass2 CLI and trial proposal module were removed; CMPLOG mutations in the fuzzer remain active.
