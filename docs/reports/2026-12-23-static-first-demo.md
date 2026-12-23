@@ -1,0 +1,151 @@
+# Demo static-first và cách Zend theo vết param
+
+Ngày: 2026-12-23. Thiết kế: [2026-12-18-phase1-static-primary-design.md](../superpowers/specs/2026-12-18-phase1-static-primary-design.md).
+
+"Bản cũ" trong tài liệu này là online-linked trước Phase 1, không phải PHUZZ gốc. Thư mục `output/` bị git bỏ qua, nên các run ID dưới đây chỉ mở được trên máy đã chạy.
+
+## 1. Thay đổi so với bản cũ
+
+Trước đây tool bắt đầu từ config rỗng và phải tự dò param. Giờ nó bắt đầu từ config phân tích tĩnh; runtime dùng để kiểm chứng và bổ sung.
+
+```text
+CŨ :  runtime thấy hook → v0 rỗng (GET) → dò từng param → fuzz
+MỚI:  ZIP → config tĩnh → v0 đủ param → fuzz ngay
+      runtime (AGT+DHRM, Zend) → xác nhận param + thêm hook static không có
+```
+
+## 2. Kịch bản demo (khoảng 10 phút)
+
+1. **Vấn đề (1 phút):** cho xem sơ đồ ở mục 1.
+2. **Một hook, `cn_api_request` của Cookie Notice (3 phút):** mở config v0 của hai bên cạnh nhau.
+
+   | | Cũ (`cookie-notice-20261218T091958Z`) | Mới (`cookie-notice-20261222T085716Z`) |
+   | --- | --- | --- |
+   | v0 | GET, 0 param | POST, 10 param fuzz |
+   | Config cuối | 3 param fuzz | 10 param fuzz |
+
+3. **Kết quả tổng (3 phút):**
+
+   | | Cũ | Mới |
+   | --- | ---: | ---: |
+   | Cookie Notice: tổng param fuzz | 9 | 17 |
+   | Cookie Notice: số version phải tạo | 25 | 11 |
+   | Cookie Notice: thời gian | ~23 phút | ~23 phút |
+   | SiteOrigin: hook có config | 9 | 15 (10 đã kiểm chứng, 5 lấy nguyên từ static) |
+
+   Run SiteOrigin: cũ `so-widgets-bundle-20261209T092828Z`, mới `so-widgets-bundle-20261223T133820Z`.
+4. **Runtime vẫn cần (2 phút):** ở Ad Inserter (`ad-inserter-20261222T120308Z`), static không có config cho `dst_ajax_ad-inserter`. Runtime tìm ra hook này cùng các param như `dst_check`, `slug`, `click`.
+5. **Mở `summary.md` (1 phút):** bảng "Static so với Zend" cho thấy param nào đã được xác nhận.
+
+### Giới hạn cần nói trước
+
+- **Chưa nhanh hơn:** lợi ích là phủ nhiều param hơn trong cùng thời gian.
+- **Param tĩnh chưa chắc được đọc:** trong 8 param tăng thêm ở Cookie Notice, Zend mới xác nhận 3 (`subscriptionID`, `plan`, `method`).
+- **5 config static của SiteOrigin chưa được kiểm chứng:** 4 hook đã fuzz nhưng request thử bị trả lỗi, 1 hook không được plugin bật.
+- **Không dùng số finding làm kết quả:** các finding chưa được xác minh.
+- **Chưa phải A/B sạch:** các run khác commit. Bản mới của Cookie Notice còn chạy song song 4 node; SiteOrigin cũ chạy 120 giây mỗi hook, mới 60 giây.
+
+### Chạy cặp A/B cùng commit
+
+Chỉ đổi static, giữ nguyên AGT. Mỗi lượt khoảng 25 phút. Chạy từ `phuzz-main/code`.
+
+> **Cảnh báo:** `-OnlineStaticPrimary 1` xóa toàn bộ DB WordPress của môi trường test, không sao lưu. Lượt `0` không reset môi trường.
+
+Bản mới:
+
+```powershell
+.\phuzz.ps1 -PluginSlug cookie-notice -OnlineStaticPrimary 1 -OnlineAgtAllGateways 1
+```
+
+Bản cũ (có thể hỏi so sánh config, bỏ qua được):
+
+```powershell
+.\phuzz.ps1 -PluginSlug cookie-notice -OnlineStaticPrimary 0 -OnlineAgtAllGateways 1
+```
+
+Khi demo nên mở kết quả đã chạy sẵn. Nếu chạy live, đặt `$env:HOOKPHUZZ_ONLY_HOOK="wp_ajax_cn_api_request"` trước lệnh để chỉ chạy một hook (khoảng 5 phút, chưa tính khởi động).
+
+## 3. Cột "Chỉ static (Zend không thấy PHP đọc)" có được fuzz không
+
+**Có.** Param vẫn nằm trong config và được đổi giá trị như các param khác. Ngoại lệ là nonce, luôn được giữ cố định.
+
+Ở `cn_api_request`, `pass`, `pass2`, `language`, `cn_payment_identifier` thuộc nhóm này. Kiểm tra 265 request của run `cookie-notice-20261222T085716Z`: mỗi param tĩnh ngoài `request` có 16–30 giá trị khác nhau được gửi đi.
+
+**Được gửi đi chưa có nghĩa là có tác dụng.** Code có thể dừng ở một nhánh trước chỗ đọc param:
+
+```text
+request=register → email hợp lệ? ──không──> dừng, chưa đọc pass
+                         └──có──> đọc pass, pass2
+```
+
+Lợi ích của việc giữ param là nếu fuzzer qua được nhánh, param đã có sẵn để fuzz ngay. Bản cũ phải thấy PHP đọc param rồi mới thêm vào.
+
+- **"Zend không thấy" nghĩa là chưa thấy trong run này**, không phải plugin không đọc. `cn_param` ở run trên bị ghi là chỉ static thấy, dù bản cũ đã tự tìm ra lúc chạy.
+- **Hook không được plugin bật thì khác:** code của `sowb_vc_widget_render_form` chưa từng chạy, nên không tính là đã fuzz.
+
+## 4. Zend theo vết param thế nào
+
+Đây là theo dõi nguồn gốc dữ liệu lúc chạy (dynamic provenance tracking) ở mức opcode của PHP. Nó gần giống taint tracking nhưng hẹp hơn: chỉ trả lời "param nào được đọc hoặc so sánh, ở dòng nào, thuộc callback nào", không chứng minh dữ liệu đi tới SQL hay lệnh hệ thống. Code: [hookphuzz_opcode.c](../../phuzz-main/code/fuzzer/zend_discovery/extension/hookphuzz_opcode.c).
+
+**Biết param nào được đọc:** `zend_set_user_opcode_handler` chen vào từng lệnh PHP.
+
+```php
+$data = $_POST;       // ghi nhớ: (lần gọi này, $data) = POST
+$x = $data['email'];  // $data có dấu POST → ghi "đọc POST[email]"
+```
+
+Dấu vết đi theo phép gán, `foreach`, `??`, ép kiểu và `return`.
+
+**Biết lần đọc thuộc callback nào:** Zend Observer (`zend_observer_fcall_register`) báo lúc hàm bắt đầu và kết thúc.
+
+- DHRM ghi danh sách callback của plugin vào file registry, extension đọc danh sách đó.
+- Khi callback trong danh sách chạy, extension đánh dấu nó là gốc.
+- Khi có lần đọc, extension đi ngược call stack tới gốc gần nhất rồi gán lần đọc cho callback đó.
+
+### Chỗ bị sót
+
+Extension nhớ "biến nào, trong lần gọi hàm nào, đang chứa `$_POST`", không nhận ra "đây chính là mảng `$_POST` trong bộ nhớ". Bảng này dựa trên đọc code, chưa chạy fixture để kiểm.
+
+| Code | Bắt được | Lý do |
+| --- | --- | --- |
+| Helper tự đọc `$_POST['x']` | Có | Đọc thẳng `$_POST`, gán qua call stack |
+| `helper($_POST)`, bên trong đọc `$d['x']` | Không | `$d` là biến mới của lần gọi mới, dấu không được chuyển qua tham số |
+| `$this->d = $_POST`, sau đó đọc `$this->d['x']` | Không | Không theo dõi phép gán vào thuộc tính, kể cả trong cùng method |
+| `$d = wp_unslash($_POST); $d['x']` | Không | Dấu không được chuyển qua tham số nên giá trị trả về cũng không có |
+| `$d = $_POST; isset($d['x'])` | Không | Phần xử lý `isset`/`empty` bỏ qua biến thường (`IS_CV`) |
+
+Vì vậy param ở cột "Chỉ static" có thể đã được plugin đọc, chỉ là Zend không theo được dấu vết.
+
+### So `HashTable*` bổ sung được gì
+
+`HashTable*` là địa chỉ của mảng trong bộ nhớ PHP. Khi truyền hoặc gán mảng, PHP chưa copy ngay mà cho các biến dùng chung một địa chỉ:
+
+```text
+$_POST ───┐
+$d ───────┼──> HashTable 0x7f…
+$this->d ─┘
+```
+
+| | Cách hiện tại | So `HashTable*` |
+| --- | --- | --- |
+| Nhớ cái gì | (lần gọi hàm, biến) → `POST[email]` | Địa chỉ mảng → `$_POST` |
+| Mạnh ở | Theo được từng giá trị đã lấy ra | Theo được cả mảng qua tham số và thuộc tính |
+| Yếu ở | Mất dấu khi mảng sang hàm khác | Mất dấu khi mảng bị sửa hoặc đi qua `wp_unslash()`, `array_merge()` |
+
+Do đó nên thêm vào cách hiện tại, không thay thế. Hiện code đã so `HashTable*` cho một trường hợp hẹp: `$arr['a'] = $_POST['x']` rồi đọc lại `$arr['a']`. Phần còn thiếu là so cả mảng `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`.
+
+## 5. Tốc độ
+
+Đo ngày 2026-12-23 trong container `web`, PHP 8.2.10 CLI, `php -n` chỉ nạp extension này (thêm `mysqli` cho WordPress). Trang chủ WordPress chạy 11 lần mỗi cột, vòng lặp chạy 5 lần; ba chế độ chạy xen kẽ, số ghi là trung vị.
+
+| | Không nạp extension | Nạp nhưng tắt | Bật theo vết |
+| --- | ---: | ---: | ---: |
+| Trang chủ WordPress | 150 ms | 156 ms (+4%) | 223 ms (+49%) |
+| Vòng lặp 300.000 lượt, 0 biến mang dấu POST | 11 ms | 19 ms | 34 ms |
+| Như trên, 20 biến | 11 ms | 19 ms | 164 ms |
+| Như trên, 200 biến | 11 ms | 19 ms | 903 ms |
+
+- Theo vết chỉ bật khi request có header `X-Fuzzer-Covid`. Con số +49% gồm cả ghi file trace.
+- **Điểm chậm là cách tra cứu:** `hookphuzz_find_provenance` dò tuần tự danh sách biến mang dấu, nên càng nhiều biến càng chậm. Vòng lặp trên cố tình làm nặng, code plugin thường không đến mức đó.
+- Phép đo không có uopz, Xdebug, pcov, OPcache và không có callback đích ở trang chủ, nên đây là chi phí riêng của extension, **không phải tốc độ fuzz thực tế**.
+- **So `HashTable*` chưa được cài nên chưa có số đo.** Về nguyên lý, mỗi lần đọc mảng chỉ so thêm tối đa 4 địa chỉ và không tăng theo số biến; theo cả mảng con thì cần thêm một bảng tra. Nó giúp bắt nhiều chỗ đọc hơn, không làm phần hiện tại nhanh lên. Muốn nhanh hơn thì đổi danh sách dò tuần tự sang bảng băm.
