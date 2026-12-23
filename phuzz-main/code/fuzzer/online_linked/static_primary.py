@@ -434,7 +434,4 @@ def export_static_fallback(batch_state_path: Path, static_dir: Path) -> list[dic
                      "configs": configs})
     summary["static_fallback"] = rows
     filesystem_path(summary_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    if rows:
-        print(f"Static fallback configs (PHUZZ old, not proven by this run): {folder} "
-              f"({sum(len(row['configs']) for row in rows)} files, {len(rows)} hooks)")
     return rows

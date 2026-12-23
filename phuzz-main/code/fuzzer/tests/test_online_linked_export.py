@@ -5,7 +5,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -710,6 +710,21 @@ class OnlineLinkedExportTests(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(export_online_linked_batch(self.batch([first, second])), 0)
         self.assertIn("RUN_MISMATCH", errors.getvalue())
+
+    def test_only_a_broken_hook_is_reported_on_the_console(self):
+        # summary.md lists every hook without a final config, so the console keeps real read errors only.
+        version = self.version("v0")
+        Path(version["config_path"]).write_text("{}")
+        unverified, _ = self.write_state(versions=[version])
+        never_registered = {"identity": "static-only", "hook_name": "static_hook"}
+        broken, _ = self.write_state(identity="broken", filename="broken.json", versions=[version])
+        broken["run_id"] = "another-run"
+        with redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+            export_online_linked_batch(self.batch([unverified, never_registered, broken]))
+        self.assertEqual(errors.getvalue(), "Config skipped broken: RUN_MISMATCH\n")
+        self.assertEqual(output.getvalue(), "")
+        rows = json.loads((self.root / "final-config-summary.json").read_text())["candidates"]
+        self.assertTrue(rows[0]["skipped_versions"][0]["reason"])
 
     def test_same_hook_distinct_identities_and_existing_output(self):
         version = self.version("v0")

@@ -167,7 +167,9 @@ def export_online_linked_batch(batch_state_path: Path, destination: Path | None 
             )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             summary.update(discovery_status="PARTIAL", reason=str(exc))
-            print(f"Config skipped {identity}: {exc}", file=sys.stderr)
+            # A static hook that never registered has no state to read; summary.md already says so.
+            if candidate.get("state_path"):
+                print(f"Config skipped {identity}: {exc}", file=sys.stderr)
             continue
         exported = {}
         representatives = []
@@ -192,7 +194,6 @@ def export_online_linked_batch(batch_state_path: Path, destination: Path | None 
                         "pass2_verification": gate.get("pass2_verification"),
                     }
                 summary["skipped_versions"].append(skipped)
-                print(f"Config skipped {identity}/{version['version']}: {exc}", file=sys.stderr)
                 continue
             # Per-request evidence changes across equivalent replays; retain it
             # in the copied bytes, but do not create another identical request.
@@ -243,11 +244,6 @@ def export_online_linked_batch(batch_state_path: Path, destination: Path | None 
         summary["partial_configs"] = _export_partial_config(state, versions, summary, destination)
     _archive_superseded_exports(previous, summaries, destination)
     filesystem_path(summary_path).write_text(json.dumps({"schema_version": 1, "candidates": summaries}, indent=2) + "\n", encoding="utf-8")
-    skipped = sum(row["selected_version"] is None for row in summaries)
-    print(f"Final configs: {destination} ({count} files, {skipped} skipped)")
-    partial_count = sum(len(row.get("partial_configs", [])) for row in summaries)
-    if partial_count:
-        print(f"Partial configs (unverified): {destination.parent / 'partial-configs'} ({partial_count} files)")
     return count
 
 

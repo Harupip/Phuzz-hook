@@ -123,6 +123,13 @@ class RunSummaryTests(unittest.TestCase):
             "Chưa chạy", "[static](fallback-configs/fuzzer-config.wp_ajax_never.json)", "2", "—"])
         self.assertIn("2 hook đã chạy · 1 final config · 2 config static", text)
 
+    def test_header_counts_partial_configs(self):
+        # The console no longer names partial-configs/, so this page is the only place that mentions it.
+        self.hook("wp_ajax_save", config=config("a"), static={"a": True})
+        self.assertNotIn("partial-configs", self.render())
+        self.entries[-1]["partial_configs"] = [{"config_path": "partial-configs/x.partial.json"}]
+        self.assertIn("0 config static · 1 config chưa kiểm chứng (`partial-configs/`) · 0 phát hiện", self.render())
+
     def test_hook_found_only_at_runtime_lists_all_its_params_as_added(self):
         self.hook("wp_ajax_save", config=config("a"), static={"a": True})
         self.hook("wp_ajax_late", config=config("x"))

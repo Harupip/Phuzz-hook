@@ -156,9 +156,11 @@ def write_run_summary(batch_dir: Path) -> Path:
     if kept_count:
         attention.append("Config ghi `static` là config PHUZZ cũ (`fallback-configs/`), run này chưa kiểm chứng.")
 
+    partial_count = sum(len(entry.get("partial_configs") or []) for entry in entries.values())
+    partial = f" · {partial_count} config chưa kiểm chứng (`partial-configs/`)" if partial_count else ""
     lines = [f"# Tóm tắt run {batch_dir.name}", "",
              f"{validity} · {len(candidates)} hook đã chạy · {final_count} final config · "
-             f"{kept_count} config static · {found} phát hiện", "",
+             f"{kept_count} config static{partial} · {found} phát hiện", "",
              "## Kết quả từng hook", "",
              *_table(["Hook", "Kết thúc", "Config", "Số param fuzz", "Phát hiện"], results)]
     if compare:
