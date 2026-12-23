@@ -14,7 +14,102 @@ MỚI:  ZIP → config tĩnh → v0 đủ param → fuzz ngay
       runtime (AGT+DHRM, Zend) → xác nhận param + thêm hook static không có
 ```
 
-## 2. Kịch bản demo (khoảng 10 phút)
+## 2. Luồng chạy hiện tại
+
+Mô tả khi `ONLINE_STATIC_PRIMARY=1` và `ONLINE_AGT_ALL_GATEWAYS=1`, đúng như `phuzz.env` hiện tại. Bản chi tiết: [online-linked-flow.md](../../phuzz-main/code/docs/guides/online-linked-flow.md).
+
+```mermaid
+flowchart TD
+    A["phuzz.ps1: chọn plugin ZIP"] --> B["Phân tích tĩnh ZIP, sinh config PHUZZ cũ"]
+    B --> C["Xóa DB WordPress và shared-tmpfs"]
+    C --> D["Khởi động WordPress, cài plugin"]
+    D --> E["AGT gửi request tới các gateway, DHRM ghi hook được đăng ký"]
+    E --> F["Xuất seed và danh sách callback cho Zend"]
+    F --> G["Gộp hai nguồn thành hàng đợi hook"]
+    G --> H["Lấy hook tiếp theo, tạo v0 đủ param tĩnh"]
+    H --> I{"Request thử vào đúng callback?"}
+    I -->|Có| J["Worker fuzz v0"]
+    I -->|Không| R
+    J --> K{"Zend thấy param mới?"}
+    K -->|Có| L["Tạo config con, gửi lại để kiểm chứng"]
+    L -->|Đạt| M["Worker chuyển sang config con"]
+    L -->|Trượt| J
+    M --> K
+    K -->|"Không, hết giờ"| R["Thu finding, ghi kết quả của hook"]
+    R -->|Còn hook| H
+    R -->|Hết hook hoặc hết giờ| S["Xuất config, evaluation.json, summary.md"]
+```
+
+### Chuẩn bị (wrapper PowerShell)
+
+| Bước | Việc làm | Kết quả |
+| --- | --- | --- |
+| 1 | Phân tích tĩnh ZIP plugin | `output/phuzz-old-configs/<run-id>/` |
+| 2 | Xóa container `db` cùng volume và dữ liệu trong `shared-tmpfs`. Lỗi thì dừng run (`ENVIRONMENT_RESET_FAILED`) | Môi trường sạch |
+| 3 | Khởi động WordPress, cài plugin, theme và plugin phụ thuộc | Web sẵn sàng |
+| 4 | Container bootstrap gọi trang chủ. AGT gửi 9 request tới các gateway (trang chủ, `admin-post`, REST, `wp-login`, `wp-admin`, XML-RPC, `wp-cron`), sau đó một bước riêng POST tới `admin-ajax.php` | Hook được đăng ký, `agt-report.json` |
+| 5 | Xuất hook thành seed, chép danh sách callback vào container cho Zend | `suggested_seeds.json`, `hookphuzz-callback-registry.json` |
+| 6 | Ghi điều kiện run rồi gọi `python -m online_linked` | `run_conditions.json` |
+
+### Gộp hai nguồn và xếp hàng đợi
+
+Hai nguồn được gộp theo endpoint và handler. Mỗi hook có một nhãn `discovery_source`:
+
+| Nhãn | Nghĩa | v0 |
+| --- | --- | --- |
+| `static+runtime` | Cả hai nguồn cùng thấy | Method và param từ config tĩnh |
+| `runtime` | Chỉ AGT+DHRM thấy | Rỗng, dò param như bản cũ |
+| `static` | Chỉ phân tích tĩnh thấy | Param tĩnh; worker chạy để chờ hook được đăng ký |
+
+Hook AJAX chạy trước, hook chỉ có từ static chạy cuối. Tối đa 128 hook mỗi run.
+
+### Xử lý từng hook
+
+1. **Request thử (gate v0):** gửi v0 một lần, kiểm tra request có vào đúng callback không.
+2. **Fuzz:** một worker chạy v0. Coordinator liên tục đọc cặp file request/Zend của worker.
+3. **Dò thêm:** khi Zend thấy phép so sánh hoặc chỗ đọc chưa tới, coordinator gửi probe với giá trị có thể mở nhánh. Ví dụ `request=payment`.
+4. **Chuyển config:** Zend xác nhận param mới thì tạo config con, tạm dừng worker và gửi lại một request để kiểm chứng. Đạt và có thêm field để fuzz thì chuyển sang config con; trượt thì worker cũ chạy tiếp. Param tĩnh luôn giữ vai trò fuzz ở config con.
+5. **Kết thúc:** dừng khi hết cửa sổ thời gian mà không có param mới. Mỗi param mới được xác nhận sẽ gia hạn cửa sổ. Nếu `ONLINE_PARALLEL=1` thì chạy thêm pha nhiều node trước khi dừng.
+
+**Khi request thử vào đúng callback nhưng plugin chuyển hướng hoặc trả lỗi (3xx, 4xx, 5xx) và chưa đủ bằng chứng:** hook có config tĩnh vẫn được fuzz, nhưng config không được tính là đã kiểm chứng. Hook không có config tĩnh thì dừng ở đây.
+
+### Ngân sách theo `phuzz.env`
+
+| Biến | Giá trị | Nghĩa |
+| --- | ---: | --- |
+| `ONLINE_TIMEOUT_SECONDS` | 60 | Cửa sổ của mỗi hook, được gia hạn khi có param mới |
+| `ONLINE_MAX_VERSIONS` | 9 | Số version khởi đầu của mỗi hook, gồm v0 |
+| `ONLINE_CAMPAIGN_TIMEOUT_SECONDS` | 7200 | Tổng thời gian khởi đầu của campaign |
+| `ONLINE_PARALLEL` | 0 | Pha nhiều node đang tắt |
+
+### Ví dụ thật: `cn_api_request`
+
+Lấy từ `timeline.md` của run `cookie-notice-20261222T085716Z`. Run này bật pha song song 4 node.
+
+| Lúc | Việc | Kết quả |
+| --- | --- | --- |
+| 09:08:06 | Tạo v0 và gửi request thử | Đạt sau 7,3 giây |
+| 09:08:14 | Khởi động worker, bắt đầu fuzz v0 | |
+| 09:08:16 | Gửi 18 probe trên `request`, `email`, `subscriptionID`, `method`, `plan` | 3 probe của `request` có ích |
+| 09:09:05 | Chuyển từ v0 sang v4 | Thêm 2 param |
+| 09:09:50 | Pha song song 4 node | 188,8 giây |
+| 09:13:00 | Thu finding, dọn dữ liệu tạm | 0 finding, tổng 293,7 giây |
+
+### Kết quả nằm ở đâu
+
+Trong `phuzz-main/code/fuzzer/output/online-linked/<run-id>/`:
+
+| File | Dùng để |
+| --- | --- |
+| `summary.md` | Đọc trước: kết quả từng hook, param static so với Zend |
+| `final-configs/` | Config đã kiểm chứng trong run |
+| `fallback-configs/` | Config PHUZZ cũ giữ lại cho hook không có final config, chưa được kiểm chứng |
+| `partial-configs/` | Config nháp của hook chưa xong |
+| `findings/` | Các finding, chưa xác minh |
+| `timeline.md` | Từng bước, thời gian và lý do dừng |
+| `static-params.json`, `evaluation.json` | Bằng chứng từng param và số liệu đo |
+
+## 3. Kịch bản demo (khoảng 10 phút)
 
 1. **Vấn đề (1 phút):** cho xem sơ đồ ở mục 1.
 2. **Một hook, `cn_api_request` của Cookie Notice (3 phút):** mở config v0 của hai bên cạnh nhau.
@@ -65,7 +160,7 @@ Bản cũ (có thể hỏi so sánh config, bỏ qua được):
 
 Khi demo nên mở kết quả đã chạy sẵn. Nếu chạy live, đặt `$env:HOOKPHUZZ_ONLY_HOOK="wp_ajax_cn_api_request"` trước lệnh để chỉ chạy một hook (khoảng 5 phút, chưa tính khởi động).
 
-## 3. Cột "Chỉ static (Zend không thấy PHP đọc)" có được fuzz không
+## 4. Cột "Chỉ static (Zend không thấy PHP đọc)" có được fuzz không
 
 **Có.** Param vẫn nằm trong config và được đổi giá trị như các param khác. Ngoại lệ là nonce, luôn được giữ cố định.
 
@@ -83,7 +178,7 @@ Lợi ích của việc giữ param là nếu fuzzer qua được nhánh, param 
 - **"Zend không thấy" nghĩa là chưa thấy trong run này**, không phải plugin không đọc. `cn_param` ở run trên bị ghi là chỉ static thấy, dù bản cũ đã tự tìm ra lúc chạy.
 - **Hook không được plugin bật thì khác:** code của `sowb_vc_widget_render_form` chưa từng chạy, nên không tính là đã fuzz.
 
-## 4. Zend theo vết param thế nào
+## 5. Zend theo vết param thế nào
 
 Đây là theo dõi nguồn gốc dữ liệu lúc chạy (dynamic provenance tracking) ở mức opcode của PHP. Nó gần giống taint tracking nhưng hẹp hơn: chỉ trả lời "param nào được đọc hoặc so sánh, ở dòng nào, thuộc callback nào", không chứng minh dữ liệu đi tới SQL hay lệnh hệ thống. Code: [hookphuzz_opcode.c](../../phuzz-main/code/fuzzer/zend_discovery/extension/hookphuzz_opcode.c).
 
@@ -134,7 +229,7 @@ $this->d ─┘
 
 Do đó nên thêm vào cách hiện tại, không thay thế. Hiện code đã so `HashTable*` cho một trường hợp hẹp: `$arr['a'] = $_POST['x']` rồi đọc lại `$arr['a']`. Phần còn thiếu là so cả mảng `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`.
 
-## 5. Tốc độ
+## 6. Tốc độ
 
 Đo ngày 2026-12-23 trong container `web`, PHP 8.2.10 CLI, `php -n` chỉ nạp extension này (thêm `mysqli` cho WordPress). Trang chủ WordPress chạy 11 lần mỗi cột, vòng lặp chạy 5 lần; ba chế độ chạy xen kẽ, số ghi là trung vị.
 
