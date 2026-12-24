@@ -181,6 +181,7 @@ FUNCTION_GUARD_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-function
 FUNCTION_GUARD_CALLBACK = "hookphuzz_function_guard_fixture"
 NAMESPACED_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-function-guard-namespaced-fixture.php"
 NAMESPACED_CALLBACK = "HP\\hookphuzz_function_guard_ns_fixture"
+SUPERGLOBAL_IDENTITY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-superglobal-identity-fixture.php"
 
 
 @unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
@@ -331,6 +332,88 @@ class FunctionGuardRuntimeTests(unittest.TestCase):
         for event in events:
             self.assertNotIn(event["line"], pre_lines)
             self.assertEqual(event["callback"], FUNCTION_GUARD_CALLBACK)
+
+
+IDENTITY_CALLBACK = "hookphuzz_identity_fixture"
+POSITIVE_INPUT = {
+    "case": "hp_positive", "get": {"g_read": "1", "g_direct": "1", "p_each": {"p_item": "1"},
+                              "p_co": {"k_co": "1"}, "p_te": {"k_te": "1"}}, "cookie": {"c_read": "1"},
+    "post": {"p_read": "1", "p_coalesce": "1", "p_empty": "1", "p_compare": "x", "rows": {"leaf": "1", "leaf2": "1"},
+             "p_prop": "1", "p_prop_isset": "1", "p_same": "1", "p_same_isset": "1", "p_after_get": "1",
+             "p_alias_isset": "1", "p_after_write": "1", "p_ref": "1", "p_mark_read": "1", "p_after_mark_read": "1",
+             "p_mark_isset": "1", "p_after_mark_isset": "1", "p_mark_foreach": "1"},
+}
+
+
+@unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
+class SuperglobalIdentityRuntimeTests(unittest.TestCase):
+    """A request array passed as an argument, property or alias is still request input."""
+
+    run_fixture = BoolNotRuntimeTests.run_fixture
+
+    def run_identity_fixture(self, params, opcache):
+        _, artifact = self.run_fixture(params, opcache, SUPERGLOBAL_IDENTITY_FIXTURE, IDENTITY_CALLBACK)
+        return artifact
+
+    def reads(self, artifact):
+        # Set of (source, dotted path, operation) attributed to the target callback.
+        return {(e["source"], ".".join(map(str, e["path"])), e["operation"]) for e in artifact["events"]
+                if e["callback_context"]["root_callback"] == IDENTITY_CALLBACK}
+
+    def assert_reads(self, params, expected):
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                self.assertEqual(self.reads(self.run_identity_fixture(params, opcache)), expected)
+
+    def test_whole_array_is_followed_through_arguments_properties_and_aliases(self):
+        # A plugin that reads input through a helper must expose the same parameters as a direct read.
+        self.assert_reads(POSITIVE_INPUT, {
+            ("POST", "p_read", "read"), ("POST", "p_coalesce", "null_coalesce"),
+            ("POST", "p_unsent", "isset"), ("POST", "p_empty", "empty"),
+            ("POST", "p_compare", "read"), ("POST", "rows.leaf", "read"),
+            ("GET", "g_read", "read"), ("GET", "g_direct", "read"), ("COOKIE", "c_read", "read"),
+            ("POST", "p_prop", "read"), ("POST", "p_prop_isset", "isset"),
+            ("POST", "p_same", "null_coalesce"), ("POST", "p_same_isset", "isset"), ("POST", "p_after_get", "isset"),
+            ("POST", "p_alias_isset", "isset"), ("POST", "p_after_write", "read"), ("POST", "p_ref", "read"),
+            # The address of the array being read wins over an older mark left in the same slot.
+            ("POST", "p_mark_read", "read"), ("POST", "p_after_mark_read", "null_coalesce"),
+            ("POST", "p_mark_isset", "read"), ("POST", "p_after_mark_isset", "isset"),
+            ("POST", "p_mark_foreach", "read"), ("POST", "rows.leaf2", "null_coalesce"),
+            ("GET", "p_each", "read"), ("GET", "p_each.p_item", "read"),
+            ("GET", "p_co", "null_coalesce"), ("GET", "p_co.k_co", "read"),
+            ("GET", "p_te", "isset"), ("GET", "p_te", "read"), ("GET", "p_te.k_te", "read"),
+        })
+
+    def test_comparison_inside_helper_is_recorded(self):
+        # Branch hints need the value the helper compares against.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                artifact = self.run_identity_fixture(POSITIVE_INPUT, opcache)
+                comparisons = [(e["source"], e["path"], e["comparison_value"])
+                               for e in artifact.get("comparison_events", [])]
+                self.assertIn(("POST", ["p_compare"], "pay"), comparisons)
+                self.assertIn(("GET", ["p_co", "k_co"], "zz"), comparisons)
+
+    def test_unrelated_arrays_are_not_reported_as_input(self):
+        # A false parameter costs probes and versions. real_helper comes from a helper that PHP first saw
+        # outside the callback, and must still be attributed to it.
+        self.assert_reads({"case": "hp_negative", "post": {"real": "1", "real_helper": "1"}},
+                          {("POST", "real", "read"), ("POST", "real_helper", "read")})
+
+    def test_empty_post_array_is_still_followed_into_a_helper(self):
+        # On a GET request $_POST is empty; a helper's isset/empty must still expose the POST parameters.
+        self.assert_reads({"case": "hp_empty_post"},
+                          {("POST", "p_blank_isset", "isset"), ("POST", "p_blank_empty", "empty")})
+
+    def test_request_sharing_the_post_array_is_reported_as_post(self):
+        # $_GET is empty, so array_merge() hands $_REQUEST the $_POST array itself.
+        self.assert_reads({"case": "hp_request", "post": {"r_helper": "1", "r_direct": "1"}},
+                          {("POST", "r_helper", "read"), ("REQUEST", "r_direct", "read")})
+
+    def test_request_with_its_own_array_is_reported_as_request(self):
+        self.assert_reads({"case": "hp_request", "get": {"action": "a"},
+                           "post": {"r_helper": "1", "r_direct": "1"}},
+                          {("REQUEST", "r_helper", "read"), ("REQUEST", "r_direct", "read")})
 
 
 if __name__ == "__main__":

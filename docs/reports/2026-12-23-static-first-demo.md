@@ -201,19 +201,28 @@ Dấu vết đi theo phép gán, `foreach`, `??`, ép kiểu và `return`.
 
 ### Chỗ bị sót
 
-Extension nhớ "biến nào, trong lần gọi hàm nào, đang chứa `$_POST`", không nhận ra "đây chính là mảng `$_POST` trong bộ nhớ". Bảng này dựa trên đọc code, chưa chạy fixture để kiểm.
+Từ extension 0.10.0 (2026-12-24), Zend còn nhận ra chính mảng `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE` khi nó nằm trong biến khác. Các dòng dưới đã chạy fixture trên cả hai bản, tắt và bật OPcache.
 
-| Code | Bắt được | Lý do |
+| Code | 0.9.0 | 0.10.0 |
 | --- | --- | --- |
-| Helper tự đọc `$_POST['x']` | Có | Đọc thẳng `$_POST`, gán qua call stack |
-| `helper($_POST)`, bên trong đọc `$d['x']` | Không | `$d` là biến mới của lần gọi mới, dấu không được chuyển qua tham số |
-| `$this->d = $_POST`, sau đó đọc `$this->d['x']` | Không | Không theo dõi phép gán vào thuộc tính, kể cả trong cùng method |
-| `$d = wp_unslash($_POST); $d['x']` | Không | Dấu không được chuyển qua tham số nên giá trị trả về cũng không có |
-| `$d = $_POST; isset($d['x'])` | Không | Phần xử lý `isset`/`empty` bỏ qua biến thường (`IS_CV`) |
+| Helper tự đọc `$_POST['x']` | Có | Có |
+| `helper($_POST)`, bên trong đọc `$d['x']` | Không | Có |
+| `$this->d = $_POST`, sau đó đọc `$this->d['x']` | Không | Có |
+| `$d = $_POST; isset($d['x'])` | Không | Có |
+| `$d = wp_unslash($_POST); $d['x']` | Chỉ khi bật OPcache | Chỉ khi bật OPcache: mảng đã bị copy, bắt được nhờ ô nhớ tình cờ được dùng lại nên không chắc chắn |
+| `helper($_POST['rows'])`, bên trong đọc `$d['id']` | Không | Không: mảng con |
+| `$_POST['x'] ?? ''` | Chỉ có trong trace | Chỉ có trong trace, chưa thành param |
 
-Vì vậy param ở cột "Chỉ static" có thể đã được plugin đọc, chỉ là Zend không theo được dấu vết.
+Vì vậy param ở cột "Chỉ static" vẫn có thể đã được plugin đọc, chỉ là Zend không theo được dấu vết.
 
-### So `HashTable*` bổ sung được gì
+**Chạy thử plugin thật (2026-12-24, cùng tùy chọn, chỉ khác extension):**
+
+| Plugin | Kết quả |
+| --- | --- |
+| Email Subscribers, 3 hook dùng helper | Thấy thêm `template_id`, `data`, `campaign_id`, `campaign_type`. Config cuối 2 → 3, probe 3 → 14, thời gian fuzz 160 → 213 giây |
+| Cookie Notice, 6 hook | 5 hook giống hệt. `cn-deactivate-plugin` lúc có lúc không thấy `other`, vì phải gửi đúng `option_id = 8`: trong khoảng 50 request đầu, bản cũ chạm 2/8 run, bản mới 1/5 |
+
+### So `HashTable*` hoạt động thế nào
 
 `HashTable*` là địa chỉ của mảng trong bộ nhớ PHP. Khi truyền hoặc gán mảng, PHP chưa copy ngay mà cho các biến dùng chung một địa chỉ:
 
@@ -223,17 +232,13 @@ $d ───────┼──> HashTable 0x7f…
 $this->d ─┘
 ```
 
-| | Cách hiện tại | So `HashTable*` |
-| --- | --- | --- |
-| Nhớ cái gì | (lần gọi hàm, biến) → `POST[email]` | Địa chỉ mảng → `$_POST` |
-| Mạnh ở | Theo được từng giá trị đã lấy ra | Theo được cả mảng qua tham số và thuộc tính |
-| Yếu ở | Mất dấu khi mảng sang hàm khác | Mất dấu khi mảng bị sửa hoặc đi qua `wp_unslash()`, `array_merge()` |
+Mỗi lần code đọc, `isset`, `empty` hoặc `foreach` một mảng, extension so địa chỉ của nó với bốn mảng request đang sống. Trùng thì ghi như đọc thẳng `$_POST['x']`; không trùng thì dùng cách theo dấu ở trên. Địa chỉ không được lưu lại.
 
-Do đó nên thêm vào cách hiện tại, không thay thế. Hiện code đã so `HashTable*` cho một trường hợp hẹp: `$arr['a'] = $_POST['x']` rồi đọc lại `$arr['a']`. Phần còn thiếu là so cả mảng `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`.
+Bản 0.10.0 cũng bớt ghi nhầm: ở trang chủ WordPress, 29 trong 236 event của bản cũ là sai (ví dụ khóa cache `options.notoptions`) và đã hết. Ghi nhầm vẫn còn và **thường gặp khi bật OPcache**: sau `trim($_POST['a'])`, đoạn `$o = get_option('x'); $o['k']` có thể bị ghi thành param `k`. Bản cũ cũng vậy; bản mới có thêm trường hợp đọc input qua helper hoặc thuộc tính. Giới hạn đầy đủ: [bản thiết kế](../superpowers/specs/2026-12-24-zend-superglobal-identity-design.md#sửa-khi-thực-hiện).
 
 ## 6. Tốc độ
 
-Đo ngày 2026-12-23 trong container `web`, PHP 8.2.10 CLI, `php -n` chỉ nạp extension này (thêm `mysqli` cho WordPress). Trang chủ WordPress chạy 11 lần mỗi cột, vòng lặp chạy 5 lần; ba chế độ chạy xen kẽ, số ghi là trung vị.
+Đo ngày 2026-12-23 với extension 0.9.0 trong container `web`, PHP 8.2.10 CLI, `php -n` chỉ nạp extension này (thêm `mysqli` cho WordPress). Trang chủ WordPress chạy 11 lần mỗi cột, vòng lặp chạy 5 lần; ba chế độ chạy xen kẽ, số ghi là trung vị.
 
 | | Không nạp extension | Nạp nhưng tắt | Bật theo vết |
 | --- | ---: | ---: | ---: |
@@ -245,4 +250,4 @@ Do đó nên thêm vào cách hiện tại, không thay thế. Hiện code đã 
 - Theo vết chỉ bật khi request có header `X-Fuzzer-Covid`. Con số +49% gồm cả ghi file trace.
 - **Điểm chậm là cách tra cứu:** `hookphuzz_find_provenance` dò tuần tự danh sách biến mang dấu, nên càng nhiều biến càng chậm. Vòng lặp trên cố tình làm nặng, code plugin thường không đến mức đó.
 - Phép đo không có uopz, Xdebug, pcov, OPcache và không có callback đích ở trang chủ, nên đây là chi phí riêng của extension, **không phải tốc độ fuzz thực tế**.
-- **So `HashTable*` chưa được cài nên chưa có số đo.** Về nguyên lý, mỗi lần đọc mảng chỉ so thêm tối đa 4 địa chỉ và không tăng theo số biến; theo cả mảng con thì cần thêm một bảng tra. Nó giúp bắt nhiều chỗ đọc hơn, không làm phần hiện tại nhanh lên. Muốn nhanh hơn thì đổi danh sách dò tuần tự sang bảng băm.
+- **Extension 0.10.0, đo ngày 2026-12-24** (15 lần mỗi bản, chạy xen kẽ): trang chủ từ 211 ms xuống 165 ms (nhanh hơn 22%). Riêng vòng lặp 300.000 lượt trên mảng thường thì chậm hơn: đọc từ 8,7 lên 16,8 ms, `isset` từ 5,8 lên 13,7 ms. Muốn nhanh hơn nữa thì đổi danh sách dò tuần tự sang bảng băm.

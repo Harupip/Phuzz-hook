@@ -4,7 +4,7 @@
 extern zend_module_entry hookphuzz_opcode_module_entry;
 #define phpext_hookphuzz_opcode_ptr &hookphuzz_opcode_module_entry
 
-#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.9.0"
+#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.10.0"
 #define HOOKPHUZZ_OPCODE_MAX_EVENTS 65536
 #define HOOKPHUZZ_CMPLOG_MAX_EVENTS 1024
 #define HOOKPHUZZ_CMPLOG_MAX_VALUE_BYTES 256
