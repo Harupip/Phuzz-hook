@@ -130,10 +130,10 @@ class ParamDiffPromptTests(unittest.TestCase):
         kept = {"target": "http://web/wp-admin/admin-ajax.php", "methods": ["POST"],
                 "query_params": {"weight": 1, "fixed": ["action"], "fuzz": [], "data": [{"name": "action", "value": "do-b"}]}}
         write_json(self.refs / "1000-alpha.1.0.zip" / "b" / "fuzzer-config.do-b.json", kept)
-        write_json(self.run_dir / "fallback-configs" / "fuzzer-config.do-b.json", kept)
+        write_json(self.run_dir / "static-fallback-configs" / "fuzzer-config.do-b.json", kept)
         summary = json.loads((self.run_dir / "final-config-summary.json").read_text(encoding="utf-8"))
         summary["static_fallback"] = [{"hook_name": "wp_ajax_do-b", "reason": "NOT_RUN",
-                                       "configs": [{"config_path": "fuzzer-config.do-b.json"}]}]
+                                       "configs": [{"config_path": "static-fallback-configs/fuzzer-config.do-b.json"}]}]
         write_json(self.run_dir / "final-config-summary.json", summary)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -180,7 +180,7 @@ class ParamDiffPromptTests(unittest.TestCase):
 
     def _generated(self) -> Path:
         """Configs PHUZZ's script made from this run's ZIP; `zip_only` tells them apart from the experiment's."""
-        generated = self.root / "phuzz-old-configs" / self.run_dir.name
+        generated = self.root / "static-configs" / self.run_dir.name
         source = self.refs / "1000-alpha.1.0.zip" / "a" / "fuzzer-config.do-a.json"
         write_json(generated / source.name, json.loads(source.read_text(encoding="utf-8").replace("old_only", "zip_only")))
         return generated

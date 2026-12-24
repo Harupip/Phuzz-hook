@@ -309,7 +309,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 'hook_name': c.state['versions'][0]['hook_name'],
             }]}))
             self.assertEqual(export_online_linked_batch(batch, destination), 1)
-            partials = list(destination.parent.glob('partial-configs/*.partial.json'))
+            partials = list(destination.parent.glob('runtime-draft-configs/*.partial.json'))
             self.assertEqual(len(partials), 1)
             partial = json.loads(partials[0].read_text())
             self.assertFalse(partial['metadata']['fuzzing_ready'])

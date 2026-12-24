@@ -56,7 +56,7 @@ class RunSummaryTests(unittest.TestCase):
 
     def keep_static(self, name, config, *, reason="NOT_RUN"):
         """The PHUZZ old config export_static_fallback keeps for a hook without a final config."""
-        path = self.batch / "fallback-configs" / f"fuzzer-config.{name}.json"
+        path = self.batch / "static-fallback-configs" / f"fuzzer-config.{name}.json"
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(config), encoding="utf-8")
         self.fallback.append({"hook_name": name, "reason": reason, "configs": [{"config_path": str(path)}]})
@@ -118,17 +118,17 @@ class RunSummaryTests(unittest.TestCase):
         self.assertEqual(self.row(text, "Kết quả", "save")[2], "[v1](final-configs/id-0.json)")
         self.assertEqual(self.row(text, "Kết quả", "popup")[1:4], [
             "Chưa xong: plugin không chấp nhận request thử",
-            "[static](fallback-configs/fuzzer-config.wp_ajax_popup.json)", "1"])
+            "[static](static-fallback-configs/fuzzer-config.wp_ajax_popup.json)", "1"])
         self.assertEqual(self.row(text, "Kết quả", "never")[1:], [
-            "Chưa chạy", "[static](fallback-configs/fuzzer-config.wp_ajax_never.json)", "2", "—"])
+            "Chưa chạy", "[static](static-fallback-configs/fuzzer-config.wp_ajax_never.json)", "2", "—"])
         self.assertIn("2 hook đã chạy · 1 final config · 2 config static", text)
 
     def test_header_counts_partial_configs(self):
-        # The console no longer names partial-configs/, so this page is the only place that mentions it.
+        # The console no longer names runtime-draft-configs/, so this page is the only place that mentions it.
         self.hook("wp_ajax_save", config=config("a"), static={"a": True})
-        self.assertNotIn("partial-configs", self.render())
-        self.entries[-1]["partial_configs"] = [{"config_path": "partial-configs/x.partial.json"}]
-        self.assertIn("0 config static · 1 config chưa kiểm chứng (`partial-configs/`) · 0 phát hiện", self.render())
+        self.assertNotIn("runtime-draft-configs", self.render())
+        self.entries[-1]["partial_configs"] = [{"config_path": "runtime-draft-configs/x.partial.json"}]
+        self.assertIn("0 config static · 1 config nháp runtime (`runtime-draft-configs/`) · 0 phát hiện", self.render())
 
     def test_hook_found_only_at_runtime_lists_all_its_params_as_added(self):
         self.hook("wp_ajax_save", config=config("a"), static={"a": True})
@@ -179,7 +179,7 @@ class RunSummaryTests(unittest.TestCase):
             self.keep_static(name, config("popup", fixed=("nonce",)))
         text = self.render()
         self.assertEqual(self.row(text, "Kết quả", "popup")[2:4],
-                         ["[static](fallback-configs/fuzzer-config.wp_ajax_popup.json)", "1"])
+                         ["[static](static-fallback-configs/fuzzer-config.wp_ajax_popup.json)", "1"])
         self.assertIn("- `popup` vẫn được fuzz, nhưng plugin trả lỗi cho request thử nên chỉ có config static.", text)
         state = Path(self.candidates[0]["state_path"])
         state.write_text(state.read_text(encoding="utf-8").replace(

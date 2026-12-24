@@ -381,7 +381,7 @@ def restore_static_params(child_config: dict, parent_config: Mapping, keys: Sequ
     return added
 
 
-FALLBACK_DIR = "fallback-configs"
+FALLBACK_DIR = "static-fallback-configs"
 
 
 def _static_config_files(config_dir: Path) -> dict[str, list[Path]]:
@@ -399,7 +399,7 @@ def _static_config_files(config_dir: Path) -> dict[str, list[Path]]:
 def export_static_fallback(batch_state_path: Path, static_dir: Path) -> list[dict]:
     """Copy, byte for byte, the PHUZZ old configs of each static hook the run exported no config for.
 
-    They go to fallback-configs/, never final-configs/: the run did not prove them. final-config-summary.json
+    They go to static-fallback-configs/, never final-configs/: the run did not prove them. final-config-summary.json
     lists them under static_fallback with why the run has no config of its own, so the result is never
     below PHUZZ old. A rerun rewrites the folder.
     """

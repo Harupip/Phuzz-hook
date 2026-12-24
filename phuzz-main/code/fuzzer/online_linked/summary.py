@@ -156,10 +156,11 @@ def write_run_summary(batch_dir: Path) -> Path:
             ("query_params", "action"), ("body_params", "action")}
         results.append([_hook(name), "Chưa chạy", ", ".join(_link("static", path) for path in configs), len(fuzzed), "—"])
     if kept_count:
-        attention.append("Config ghi `static` là config PHUZZ cũ (`fallback-configs/`), run này chưa kiểm chứng.")
+        folder = next(path.parent.name for paths in kept.values() for path in paths)
+        attention.append(f"Config ghi `static` là config PHUZZ cũ (`{folder}/`), run này chưa kiểm chứng.")
 
-    partial_count = sum(len(entry.get("partial_configs") or []) for entry in entries.values())
-    partial = f" · {partial_count} config chưa kiểm chứng (`partial-configs/`)" if partial_count else ""
+    drafts = [Path(draft["config_path"]) for entry in entries.values() for draft in entry.get("partial_configs") or []]
+    partial = f" · {len(drafts)} config nháp runtime (`{drafts[0].parent.name}/`)" if drafts else ""
     lines = [f"# Tóm tắt run {batch_dir.name}", "",
              f"{validity} · {len(candidates)} hook đã chạy · {final_count} final config · "
              f"{kept_count} config static{partial} · {found} phát hiện", "",

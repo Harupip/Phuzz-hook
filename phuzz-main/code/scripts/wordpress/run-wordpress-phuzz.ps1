@@ -955,7 +955,7 @@ try {
     $phuzzOldConfigsDir = ""
     # Static primary needs the static configs even though it never asks to compare.
     if ($comparePrompt -or $OnlineStaticPrimary -eq 1) {
-        $phuzzOldConfigsDir = Join-Path $scriptRoot ("fuzzer\output\phuzz-old-configs\{0}" -f $legacyRunId)
+        $phuzzOldConfigsDir = Join-Path $scriptRoot ("fuzzer\output\static-configs\{0}" -f $legacyRunId)
         New-PhuzzOldConfigs -ScriptRoot $scriptRoot -PluginZip $requiredPlugin -OutputDir $phuzzOldConfigsDir
     }
     # Static primary starts on an empty database and tmpfs (no backup); a normal run keeps the database.

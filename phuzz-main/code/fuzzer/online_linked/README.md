@@ -111,7 +111,7 @@ and replay-only configs remain excluded. A failed latest version does not preven
 older verified versions from being exported.
 
 When a candidate stops on a budget/time/limit with observed parameters, export
-also saves a draft in the sibling `partial-configs/` directory. Its filename ends
+also saves a draft in the sibling `runtime-draft-configs/` directory. Its filename ends
 in `.partial.json`, its `config_type` is `partial`, and `metadata.fuzzing_ready`
 is false. `metadata.partial_export` records the stop reason, verified and pending
 parameters, source state/config, and any parameters whose transport is unresolved.

@@ -44,7 +44,7 @@ flowchart TD
 
 | Bước | Việc làm | Kết quả |
 | --- | --- | --- |
-| 1 | Phân tích tĩnh ZIP plugin | `output/phuzz-old-configs/<run-id>/` |
+| 1 | Phân tích tĩnh ZIP plugin | `output/static-configs/<run-id>/` |
 | 2 | Xóa container `db` cùng volume và dữ liệu trong `shared-tmpfs`. Lỗi thì dừng run (`ENVIRONMENT_RESET_FAILED`) | Môi trường sạch |
 | 3 | Khởi động WordPress, cài plugin, theme và plugin phụ thuộc | Web sẵn sàng |
 | 4 | Container bootstrap gọi trang chủ. AGT gửi 9 request tới các gateway (trang chủ, `admin-post`, REST, `wp-login`, `wp-admin`, XML-RPC, `wp-cron`), sau đó một bước riêng POST tới `admin-ajax.php` | Hook được đăng ký, `agt-report.json` |
@@ -103,11 +103,13 @@ Trong `phuzz-main/code/fuzzer/output/online-linked/<run-id>/`:
 | --- | --- |
 | `summary.md` | Đọc trước: kết quả từng hook, param static so với Zend |
 | `final-configs/` | Config đã kiểm chứng trong run |
-| `fallback-configs/` | Config PHUZZ cũ giữ lại cho hook không có final config, chưa được kiểm chứng |
-| `partial-configs/` | Config nháp của hook chưa xong |
+| `static-fallback-configs/` | Config static (PHUZZ cũ) giữ lại cho hook không có final config, chưa được kiểm chứng |
+| `runtime-draft-configs/` | Config nháp của lượt chạy runtime khi hook chưa xong, không phải config static |
 | `findings/` | Các finding, chưa xác minh |
 | `timeline.md` | Từng bước, thời gian và lý do dừng |
 | `static-params.json`, `evaluation.json` | Bằng chứng từng param và số liệu đo |
+
+Các run trước ngày 2026-12-24, gồm mọi run nêu trong tài liệu này, dùng tên cũ: `fallback-configs/`, `partial-configs/` và `output/phuzz-old-configs/`.
 
 ## 3. Kịch bản demo (khoảng 10 phút)
 

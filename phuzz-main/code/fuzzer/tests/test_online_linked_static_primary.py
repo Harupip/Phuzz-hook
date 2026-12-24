@@ -575,7 +575,7 @@ class StaticFallbackTests(unittest.TestCase):
         for row in rows:
             for config in row["configs"]:
                 copied, source = Path(config["config_path"]), Path(config["source_config_path"])
-                self.assertEqual(copied.parent, self.batch / "fallback-configs")
+                self.assertEqual(copied.parent, self.batch / "static-fallback-configs")
                 self.assertEqual(copied.read_bytes(), source.read_bytes())
         # Never mixed with the configs the run proved.
         self.assertFalse((self.batch / "final-configs").exists())
@@ -588,7 +588,7 @@ class StaticFallbackTests(unittest.TestCase):
         self.run_fallback()
         rows = self.run_fallback(selected=("wp_ajax_a", "wp_ajax_b", "wp_ajax_nopriv_c"))
         self.assertEqual(rows, [])
-        self.assertEqual(list((self.batch / "fallback-configs").glob("*.json")), [])
+        self.assertEqual(list((self.batch / "static-fallback-configs").glob("*.json")), [])
 
     def test_run_folder_past_the_windows_path_limit_still_gets_its_fallback(self):
         # Batch export writes the summary with filesystem_path; the fallback must reach the same folder.
@@ -606,7 +606,7 @@ class StaticFallbackTests(unittest.TestCase):
         paths = [config["config_path"] for row in rows for config in row["configs"]]
         self.assertEqual(len(paths), 4)
         for path in paths:
-            self.assertEqual(Path(path).parent, batch / "fallback-configs")
+            self.assertEqual(Path(path).parent, batch / "static-fallback-configs")
             self.assertTrue(filesystem_path(path).is_file())
 
     def test_no_fallback_when_static_generation_did_not_succeed(self):

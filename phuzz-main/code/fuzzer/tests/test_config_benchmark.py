@@ -425,10 +425,10 @@ class PairingAndMetricsTests(BenchmarkFixture):
         write_reference(self.refs, "1000-phi.zip", "a", ajax_config("f-a", [], [], []))
         write_reference(self.refs, "1000-phi.zip", "b", config_b)
         run_dir = write_run(self.runs, "phi", "20261101T000000Z", "PARTIAL", {"wp_ajax_f-a": ajax_config("f-a", [], [], [])})
-        write_json(run_dir / "fallback-configs" / "fuzzer-config.f-b.json", config_b)
+        write_json(run_dir / "static-fallback-configs" / "fuzzer-config.f-b.json", config_b)
         summary = json.loads((run_dir / "final-config-summary.json").read_text(encoding="utf-8"))
         summary["static_fallback"] = [{"hook_name": "wp_ajax_f-b", "reason": "NOT_RUN", "configs": [
-            {"config_path": "C:/elsewhere/fallback-configs/fuzzer-config.f-b.json"}]}]
+            {"config_path": "C:/elsewhere/static-fallback-configs/fuzzer-config.f-b.json"}]}]
         write_json(run_dir / "final-config-summary.json", summary)
 
         plugin = benchmark.build_run_report(run_dir, self.refs / "1000-phi.zip")["plugins"]["phi"]
@@ -438,8 +438,25 @@ class PairingAndMetricsTests(BenchmarkFixture):
         self.assertEqual(plugin["fallback_hooks"], ["wp_ajax_f-b"])
         self.assertEqual(plugin["counts"]["fallback_reference_hooks"], 1)
         self.assertEqual(plugin["metrics"]["hook_recall"], 0.5)
-        self.assertIn("wp_ajax_f-b", benchmark.render_markdown(
+        # Some fallback hooks were fuzzed, so the label may only say the run verified no config for them.
+        self.assertIn("(static fallback, no verified config from this run):\n  - `wp_ajax_f-b`", benchmark.render_markdown(
             benchmark.build_run_report(run_dir, self.refs / "1000-phi.zip")))
+
+    def test_static_fallback_of_a_run_made_before_the_folder_rename_still_loads(self) -> None:
+        # Runs before 2026-12-24 keep fallback-configs/ on disk; they must stay comparable.
+        config = ajax_config("o-a", [], [], [])
+        write_reference(self.refs, "1000-psi.zip", "a", config)
+        run_dir = write_run(self.runs, "psi", "20261101T000000Z", "PARTIAL", {})
+        write_json(run_dir / "fallback-configs" / "fuzzer-config.o-a.json", config)
+        summary = json.loads((run_dir / "final-config-summary.json").read_text(encoding="utf-8"))
+        summary["static_fallback"] = [{"hook_name": "wp_ajax_o-a", "reason": "NOT_RUN", "configs": [
+            {"config_path": "C:\\elsewhere\\fallback-configs\\fuzzer-config.o-a.json"}]}]
+        write_json(run_dir / "final-config-summary.json", summary)
+
+        plugin = benchmark.build_run_report(run_dir, self.refs / "1000-psi.zip")["plugins"]["psi"]
+
+        self.assertEqual(plugin["errors"], [])
+        self.assertEqual(plugin["fallback_hooks"], ["wp_ajax_o-a"])
 
     def test_static_fallback_accepts_the_placeholder_action_its_reference_accepts(self) -> None:
         # PHUZZ old adds a second query action ("fuzz") when the plugin reads $_REQUEST['action']. The fallback
@@ -449,10 +466,10 @@ class PairingAndMetricsTests(BenchmarkFixture):
         config["query_params"]["fuzz"].append("action")
         write_reference(self.refs, "1000-chi.zip", "a", config)
         run_dir = write_run(self.runs, "chi", "20261101T000000Z", "PARTIAL", {})
-        write_json(run_dir / "fallback-configs" / "fuzzer-config.d-a.json", config)
+        write_json(run_dir / "static-fallback-configs" / "fuzzer-config.d-a.json", config)
         summary = json.loads((run_dir / "final-config-summary.json").read_text(encoding="utf-8"))
         summary["static_fallback"] = [{"hook_name": "wp_ajax_d-a", "reason": "NOT_RUN",
-                                       "configs": [{"config_path": "fuzzer-config.d-a.json"}]}]
+                                       "configs": [{"config_path": "static-fallback-configs/fuzzer-config.d-a.json"}]}]
         write_json(run_dir / "final-config-summary.json", summary)
 
         plugin = benchmark.build_run_report(run_dir, self.refs / "1000-chi.zip")["plugins"]["chi"]

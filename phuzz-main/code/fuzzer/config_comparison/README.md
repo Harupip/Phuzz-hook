@@ -95,7 +95,7 @@ to disabled). The checked-in env enables it.
 
 With the prompt enabled, a single-plugin run first generates PHUZZ old configs from
 its own ZIP (before Docker starts) into
-`fuzzer/output/phuzz-old-configs/<run-id>/`. `phuzz_generate.py` runs PHUZZ's
+`fuzzer/output/static-configs/<run-id>/`. `phuzz_generate.py` runs PHUZZ's
 `01-analyze-plugin.py`, kept in `vendor/` with one change: characters Windows
 forbids in file names become `_`, and names that then collide get a number. In an interactive terminal with exported final
 configs, the run then ends with:

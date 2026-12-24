@@ -245,7 +245,7 @@ def _load_exports(run_dir: Path, errors: list[str], counts: Counter) -> list[tup
 
 
 def _load_fallbacks(run_dir: Path, errors: list[str], adjustments: list[str]) -> list[tuple[str, NormalizedConfig]]:
-    """PHUZZ old configs static primary copied for hooks the run exported nothing for (fallback-configs/)."""
+    """PHUZZ old configs static primary copied for hooks the run exported nothing for (static-fallback-configs/)."""
     summary, error = _load_json(run_dir / "final-config-summary.json")
     rows = summary.get("static_fallback") if error is None and isinstance(summary, dict) else None
     fallbacks = []
@@ -254,7 +254,9 @@ def _load_fallbacks(run_dir: Path, errors: list[str], adjustments: list[str]) ->
             config_path = entry.get("config_path") if isinstance(entry, dict) else None
             if not isinstance(config_path, str) or not config_path:
                 continue
-            path = run_dir / "fallback-configs" / PureWindowsPath(config_path).name
+            # The recorded folder name, not a constant: runs before 2026-12-24 used fallback-configs/.
+            recorded = PureWindowsPath(config_path)
+            path = run_dir / recorded.parent.name / recorded.name
             _, config, load_error = _load_config(path, adjustments)
             if load_error is not None:
                 errors.append(f"{row.get('hook_name')}: {path}: {load_error}")
@@ -541,7 +543,7 @@ def render_markdown(report: dict) -> str:
                      for p in pairs if _pair_is_identical(p)]
         lines += ["", f"## {_cell(slug)} — run {_cell(plugin['run'])}", ""]
         lines += _bullets(f"Hooks only {OLD}", [_code(h) for h in plugin["missing_hooks"]])
-        lines += _bullets(f"Hooks kept from {OLD} (fallback, not run)",
+        lines += _bullets(f"Hooks kept from {OLD} (static fallback, no verified config from this run)",
                           [_code(h) for h in plugin.get("fallback_hooks", [])])
         lines += _bullets(f"Hooks only {NEW}", [_code(h) for h in plugin["unreferenced_exports"]])
         lines.append(f"- {NEW} candidates not exported: {plugin['counts'].get('unexported_candidates', 0)}")

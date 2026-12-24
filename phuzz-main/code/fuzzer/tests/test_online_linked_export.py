@@ -584,7 +584,7 @@ class OnlineLinkedExportTests(unittest.TestCase):
         self.assertEqual(row["exported_configs"], [])
         self.assertEqual(len(row["partial_configs"]), 1)
         draft = Path(row["partial_configs"][0]["config_path"])
-        self.assertEqual(draft.parent, self.root / "partial-configs")
+        self.assertEqual(draft.parent, self.root / "runtime-draft-configs")
         self.assertTrue(draft.name.endswith(".partial.json"))
         config = json.loads(draft.read_text())
         self.assertEqual(config["config_type"], "partial")
@@ -634,7 +634,7 @@ class OnlineLinkedExportTests(unittest.TestCase):
                 state["events"] = [{"kind": "PARAMETER_DISCOVERY", "parameters": fields}]
                 path.write_text(json.dumps(state))
                 self.assertEqual(export_online_linked_batch(self.batch([candidate])), 0)
-                self.assertFalse((self.root / "partial-configs").exists())
+                self.assertFalse((self.root / "runtime-draft-configs").exists())
 
     def test_parameter_superset_does_not_hide_request_context_changes(self):
         for change in ("method", "auth", "policy", "fixed_type", "bucket"):

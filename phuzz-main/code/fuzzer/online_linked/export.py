@@ -294,7 +294,7 @@ def _export_partial_config(state: dict, versions: list[dict], summary: dict, des
     digest = config_hash(config)
     hook = re.sub(r"[^A-Za-z0-9_-]+", "-", summary.get("hook_name") or "hook")[:40]
     identity = hashlib.sha256(summary["identity"].encode()).hexdigest()[:16]
-    folder = destination.parent / "partial-configs"
+    folder = destination.parent / "runtime-draft-configs"
     filesystem_path(folder).mkdir(parents=True, exist_ok=True)
     path = folder / f"fuzzer-config.{hook}.{identity}.{digest[:16]}.partial.json"
     content = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
