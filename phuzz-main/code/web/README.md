@@ -74,8 +74,7 @@ not automatic.
 
 Application `_overrides` contain lab auth/capability/nonce hooks. Callback
 reachability under overrides does not prove original plugin auth behavior.
-LearnPress has dedicated nonce-proof setup in the runner. Missing dependencies
-or data can prevent registration; inspect artifacts before extending timeouts.
+Missing dependencies or data can prevent registration; inspect artifacts before extending timeouts.
 
 ## Configs
 

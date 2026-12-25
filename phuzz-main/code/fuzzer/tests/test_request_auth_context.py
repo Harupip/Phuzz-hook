@@ -14,7 +14,7 @@ class RequestAuthContextTests(unittest.TestCase):
         php = shutil.which('php')
         self.assertIsNotNone(php, 'PHP CLI required for override test')
         path = Path(__file__).resolve().parents[2] / 'web/applications/wordpress/_overrides/99-wordpress.php'
-        source = path.read_text(encoding='utf-8').split("if ( getenv( 'HOOKPHUZZ_STRICT_NONCE_PROOF' ) === '1' )", 1)[0]
+        source = path.read_text(encoding='utf-8').split('?>', 1)[0]
         stub = '''
 function get_current_screen() {}
 class WP_User { public $ID; function __construct($id) { $this->ID = $id; } }

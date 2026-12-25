@@ -103,6 +103,30 @@ $fuzzerService = "fuzzer-wordpress-plugin"
             self.assertTrue(mounted["read_only"])
             self.assertFalse(any(target.endswith(".zip") for target in by_target))
 
+    def test_every_plugin_starts_with_the_same_wordpress_environment(self):
+        # A nonce check only LearnPress went through never passed, so no LearnPress run reached the fuzzer.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = (CODE_DIR / "scripts/wordpress/run-wordpress-phuzz.ps1").read_text(encoding="utf-8-sig")
+            function = "function New-PluginOverrideFile" + runner.split("function New-PluginOverrideFile", 1)[1].split("function Assert-PathExists", 1)[0]
+            probe = root / "probe.ps1"
+            probe.write_text(r'''
+param($Root)
+$ErrorActionPreference = "Stop"
+$env:TEMP = $Root
+$pluginZipDir = ""
+$fuzzerService = "fuzzer-wordpress-plugin"
+''' + function + '''
+foreach ($slug in "demo", "learnpress") {
+    New-PluginOverrideFile -PluginSlug $slug -BootstrapConfigSlug wordpress/bootstrap-generated -UseZendDiscovery
+}
+''', encoding="utf-8")
+            result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe), str(root)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            demo, learnpress = (Path(line).read_text(encoding="utf-8") for line in result.stdout.split("\n") if line.strip())
+            self.assertIn("WP_TARGET_PLUGIN: learnpress", learnpress)
+            self.assertEqual(learnpress.replace("learnpress", "demo"), demo)
+
     def test_install_recipe_uses_preferred_target_and_dependency_fallback(self):
         bash = str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe") if os.name == "nt" else shutil.which("bash")
         source = (CODE_DIR / "web/applications/wordpress/init.sh").read_text(encoding="utf-8")

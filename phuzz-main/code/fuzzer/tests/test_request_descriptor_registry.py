@@ -8,8 +8,6 @@ import sys
 import tempfile
 import unittest
 import base64
-import shutil
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -305,55 +303,6 @@ class DescriptorProducerTests(CompactPhpProducerTests):
 
 
 class DescriptorTransportTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('pwsh'), 'requires PowerShell 7')
-    def test_powershell_proof_archiver_handles_no_executed_callbacks(self):
-        self.check_powershell_proof('uopz-request-v5')
-
-    @unittest.skipUnless(shutil.which('pwsh'), 'requires PowerShell 7')
-    def test_powershell_proof_archiver_restores_v6_request_context(self):
-        self.check_powershell_proof('uopz-request-v6')
-
-    def check_powershell_proof(self, schema):
-        source = (FUZZER_DIR.parent / 'scripts/wordpress/run-wordpress-phuzz.ps1').read_text(encoding='utf-8')
-        function = source[source.index('function Copy-WebRequestArtifact {'):
-                          source.index('function Read-WebNonceProofArtifact {')]
-        request, digest, raw, descriptor = referenced_request()
-        descriptor['parent_callback'] = {'hook_name': 'wp_ajax_parent'}
-        record = ({'callback': descriptor, 'request_fields': ['request_id']}
-                  if schema == 'uopz-request-v6' else descriptor)
-        request['schema_version'] = schema
-        raw = json.dumps(record, separators=(',', ':'))
-        digest = hashlib.sha256(raw.encode()).hexdigest()
-        request['hook_coverage']['registered_callbacks']['child'].update(
-            descriptor_hash=digest, parent_callback={'runtime_id': 'parent-instance'})
-        request['hook_coverage']['executed_callbacks'] = []
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / 'callback-descriptors').mkdir()
-            (root / 'callback-descriptors' / f'{digest}.json').write_text(raw, encoding='utf-8')
-            encoded = base64.b64encode(json.dumps(request).encode()).decode()
-            script = "$ErrorActionPreference='Stop';\n" + function + f"\n$encoded='{encoded}';\n" + r'''
-function docker {
-    $global:LASTEXITCODE=0
-    $line=$args -join ' '
-    if ($line -like '*ps -q web*') { return 'mock-web' }
-    if ($line -like '*find *') { return 'r1.json' }
-    if ($line -like '* cat *') { return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)) }
-}
-$result = Copy-WebRequestArtifact -ComposeArgs @('docker','compose') -RequestId 'r1' -OutputPath $args[0]
-$result.hook_coverage.registered_callbacks.child | Select-Object request_id,parent_callback | ConvertTo-Json -Depth 10 -Compress
-'''
-            path = root / 'requests/r1.json'
-            script_file = root / 'check.ps1'
-            script_file.write_text(script, encoding='utf-8')
-            result = subprocess.run([shutil.which('pwsh'), '-NoProfile', '-File', str(script_file), str(path)],
-                                    capture_output=True, text=True, encoding='utf-8', timeout=20)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(json.loads(result.stdout.strip()),
-                             {'request_id': 'r1' if schema == 'uopz-request-v6' else None,
-                              'parent_callback': {'hook_name': 'wp_ajax_parent', 'runtime_id': 'parent-instance'}})
-            self.assertEqual(DescriptorReaderTests().codec().load_request_artifact_file(path)['request_id'], 'r1')
-
     def test_runtime_batch_restores_descriptors_and_preserves_large_integer(self):
         from online_linked.evidence import read_runtime_batch
         request, digest, raw, descriptor = referenced_request()
