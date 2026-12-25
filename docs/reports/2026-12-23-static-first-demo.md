@@ -211,7 +211,7 @@ Từ extension 0.10.0 (2026-12-24), Zend còn nhận ra chính mảng `$_GET`, `
 | `$d = $_POST; isset($d['x'])` | Không | Có |
 | `$d = wp_unslash($_POST); $d['x']` | Chỉ khi bật OPcache | Chỉ khi bật OPcache: mảng đã bị copy, bắt được nhờ ô nhớ tình cờ được dùng lại nên không chắc chắn |
 | `helper($_POST['rows'])`, bên trong đọc `$d['id']` | Không | Không: mảng con |
-| `$_POST['x'] ?? ''` | Chỉ có trong trace | Chỉ có trong trace, chưa thành param |
+| `$_POST['x'] ?? ''` | Chỉ có trong trace | Có, từ bản sửa Python ngày 2026-12-25 (trước đó chỉ có trong trace) |
 
 Vì vậy param ở cột "Chỉ static" vẫn có thể đã được plugin đọc, chỉ là Zend không theo được dấu vết.
 

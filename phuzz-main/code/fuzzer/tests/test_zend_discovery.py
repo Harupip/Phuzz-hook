@@ -400,6 +400,49 @@ class ZendDiscoveryTests(unittest.TestCase):
         self.assertEqual(result["missing_parameters"], [])
         self.assertNotEqual(result["status"], "REPLAY_FAILED")
 
+    def _coalesce_trace(self, *files: str, sent: bool = False) -> tuple[dict, dict, dict]:
+        # $_POST['plan'] ?? '' inside the callback: Zend reports null_coalesce, never read.
+        raw, request, zend = self._batch_trace()
+        if sent:
+            request["request_params"]["body_params"] = {**request["request_params"]["body_params"], "plan": "fuzz"}
+        zend["callback_summaries"][0]["unique_parameters"].append(
+            {"source": "POST", "path": ["plan"], "helper_depth": 0, "observed_count": 1,
+             "access_forms": ["null_coalesce"]})
+        zend["events"] += [
+            {"source": "POST", "path": ["plan"], "operation": "null_coalesce", "file": file, "line": 7,
+             "callback_context": {"attributed": True, "root_callback": "Demo::fetch", "depth": 0}} for file in files]
+        return raw, request, zend
+
+    def test_null_coalesce_read_is_a_parameter(self) -> None:
+        # LearnPress reads 55 fields only this way: without it Zend saw them and no config ever sent them.
+        plugin = "/var/www/html/wp-content/plugins/demo/demo.php"
+        for sent in (False, True):
+            with self.subTest(sent=sent):
+                result = self._converge_trace(*self._coalesce_trace(plugin, sent=sent))
+                [row] = [row for row in result["new_parameters"] if row["name"] == "plan"]
+                self.assertTrue(row["fuzzable"])
+                self.assertEqual(row["access_forms"], ["null_coalesce"])
+                self.assertNotIn("unsupported_access_operation", result["runtime_candidate_reasons"])
+
+    def test_unsent_null_coalesce_is_probed_like_isset(self) -> None:
+        # Like isset(), ?? on an absent key proves the access but not what a value would open.
+        plugin = "/var/www/html/wp-content/plugins/demo/demo.php"
+        for sent, expected in ((False, {"plan"}), (True, set())):
+            with self.subTest(sent=sent):
+                result = self._converge_trace(*self._coalesce_trace(plugin, sent=sent), probe_unsent_guards=True)
+                probed = {row["name"] for row in result["observed_parameters"]
+                          if row.get("candidate_reason") == "unsent_guard"}
+                self.assertEqual(probed & {"plan"}, expected)
+
+    def test_null_coalesce_in_the_harness_is_not_a_parameter(self) -> None:
+        # Cookie Law Info 2026-12-09: a stale mark made uopz_hook_wp.php's own $info['line'] ?? 0 look like $_GET['line'].
+        harness = "/var/www/fuzzer/hook_coverage/uopz_hook_wp.php"
+        plugin = "/var/www/html/wp-content/plugins/demo/demo.php"
+        for files, expected in (((harness,), False), ((harness, plugin), True)):
+            with self.subTest(files=files):
+                result = self._converge_trace(*self._coalesce_trace(*files))
+                self.assertEqual("plan" in {row["name"] for row in result["observed_parameters"]}, expected)
+
     def _converge_trace(self, raw: dict, request: dict, zend: dict, known: list | None = None,
                         **options) -> dict:
         with tempfile.TemporaryDirectory() as tmp:

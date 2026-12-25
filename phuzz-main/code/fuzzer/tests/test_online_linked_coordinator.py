@@ -9765,6 +9765,13 @@ class NumericRetryCandidateTests(unittest.TestCase):
             with self.subTest(observed=observed):
                 self.assertEqual(self.candidates([field], {"form_id": "fuzz"}, observed=observed), [])
 
+    def test_null_coalesce_reads_the_value_so_it_is_retried(self):
+        # absint($_POST['form_id'] ?? 0) stops on "fuzz" exactly like absint($_POST['form_id']).
+        field = self.parameter("form_id")
+        (candidate,) = self.candidates([field], {"form_id": "fuzz"},
+                                       observed=[{**field, "access_forms": ["null_coalesce"]}])
+        self.assertEqual(candidate["probe_value"], "1")
+
     def test_unsent_field_belongs_to_the_unsent_guard_probe(self):
         self.assertEqual(self.candidates([self.parameter("form_id")], {"other": "x"}), [])
 

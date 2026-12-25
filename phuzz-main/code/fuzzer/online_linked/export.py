@@ -10,7 +10,9 @@ from filesystem_paths import filesystem_path
 
 from hook_energy.seed_generation.online_common import config_hash
 from online_linked.redirect_gate import replay_http_admitted
-from zend_discovery.engine import _direct_parameter_name, resolve_request_transport, runtime_parameter_is_accepted
+from zend_discovery.engine import (
+    _direct_parameter_name, access_operation, resolve_request_transport, runtime_parameter_is_accepted,
+)
 
 PARAMETER_REPLAY_POLICY = "parameter_replay_v1"
 _BUCKET_TRANSPORT = {"query_params": "GET", "body_params": "POST", "cookies": "COOKIE"}
@@ -108,7 +110,7 @@ def parameter_replay_failures(fields: list, request: dict, zend: dict) -> list:
                     name, request_method=method, request_params=params, headers=headers) or ("",))[0] != transport:
                 continue
             operations = {
-                str(event.get("operation") or "").strip().lower() for event in events
+                access_operation(event) for event in events
                 if isinstance(event, dict) and str(event.get("source") or "").upper() == source
                 and _direct_parameter_name(event.get("path")) == name
                 and isinstance(event.get("callback_context"), dict)

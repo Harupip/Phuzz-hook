@@ -21,20 +21,21 @@ from online_linked.static_params import (
     _read_json,
 )
 from online_linked.static_primary import endpoint_key, in_static_scope
+from zend_discovery.engine import access_operation
 
-READ_OPERATIONS = frozenset({"read", "isset", "empty"})
+READ_OPERATIONS = frozenset({"read", "isset", "empty", "null_coalesce"})
 REACH_SOURCES = frozenset({"GET", "POST", "REQUEST", "COOKIE"})
 
 
 def reached_inputs(zend_payload: Mapping, handler: str) -> dict[tuple[str, str], int | None]:
-    """(SOURCE, root name) -> first line of each read, isset() or empty() the handler made.
+    """(SOURCE, root name) -> first line of each read, isset(), empty() or ?? the handler made.
 
     Comparison events are operands of a guard, not reads, so they never count.
     """
     callback = _canonical_callback_name(handler)
     reached: dict[tuple[str, str], int | None] = {}
     for event in zend_payload.get("events") or []:
-        if not isinstance(event, Mapping) or event.get("operation") not in READ_OPERATIONS:
+        if not isinstance(event, Mapping) or access_operation(event) not in READ_OPERATIONS:
             continue
         source = str(event.get("source") or "").upper()
         path = event.get("path")

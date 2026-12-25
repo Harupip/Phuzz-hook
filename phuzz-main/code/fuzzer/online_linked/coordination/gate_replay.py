@@ -126,7 +126,7 @@ def numeric_retry_candidates(
         for row in (observed_parameters if isinstance(observed_parameters, list) else [])
         if isinstance(row, Mapping) and row.get("fuzzable") is True and (
             not isinstance(row.get("access_forms"), list)
-            or "read" in {str(form).lower() for form in row["access_forms"]}
+            or {"read", "null_coalesce"} & {str(form).lower() for form in row["access_forms"]}
         )
     }
     request = evidence.get("request")

@@ -765,7 +765,7 @@ class OnlineLinkedExportTests(unittest.TestCase):
 class NestedParameterReplayProofTests(unittest.TestCase):
     """A nested form key such as ``wpforms[id]`` reaches PHP as ``$_POST['wpforms']['id']``."""
 
-    def replay(self, event_path):
+    def replay(self, event_path, operation="empty", file="/var/www/html/wp-content/plugins/demo/demo.php"):
         field = {"bucket": "body_params", "name": "wpforms[id]", "canonical_callback": "Demo::submit"}
         request = {
             "http_method": "POST",
@@ -776,7 +776,7 @@ class NestedParameterReplayProofTests(unittest.TestCase):
             },
         }
         zend = {"events": [{
-            "source": "POST", "path": event_path, "operation": "empty",
+            "source": "POST", "path": event_path, "operation": operation, "file": file,
             "callback_context": {"attributed": True, "root_callback": "Demo::submit", "depth": 0},
         }]}
         return parameter_replay_failures([field], request, zend), field
@@ -784,6 +784,12 @@ class NestedParameterReplayProofTests(unittest.TestCase):
     def test_leaf_guard_on_nested_path_proves_bracket_field(self):
         failures, _ = self.replay(["wpforms", "id"])
         self.assertEqual(failures, [])
+
+    def test_null_coalesce_in_the_plugin_proves_the_field(self):
+        # $_POST['wpforms']['id'] ?? '' is how the plugin reads it, so the config must not be refused.
+        self.assertEqual(self.replay(["wpforms", "id"], "null_coalesce")[0], [])
+        failures, field = self.replay(["wpforms", "id"], "null_coalesce", "/var/www/fuzzer/hook_coverage/uopz_hook_wp.php")
+        self.assertEqual(failures, [field])
 
     def test_parent_container_access_does_not_prove_leaf_field(self):
         # Only the guarded leaf proves the field; touching $_POST['wpforms'] says nothing about [id].

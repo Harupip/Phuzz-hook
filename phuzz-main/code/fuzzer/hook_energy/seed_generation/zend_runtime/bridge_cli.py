@@ -520,7 +520,7 @@ def _unsent_guards_as_probe_candidates(
             row.get("fuzzable") is True
             and source in {"GET", "POST"}
             and isinstance(forms, list) and forms
-            and {str(form).lower() for form in forms} <= {"isset", "empty"}
+            and {str(form).lower() for form in forms} <= {"isset", "empty", "null_coalesce"}
             and canonical_runtime_parameter_identity(row) not in known
             and not _runtime_request_contains(
                 str(row.get("name") or ""), source,
@@ -853,7 +853,8 @@ def _runtime_candidate_diagnostics(
                 for value in forms
                 if str(value).strip()
             } if isinstance(forms, list) else set()
-            reason = "unsupported_access_operation" if not operations.intersection({"empty", "isset", "read"}) else ""
+            reason = "unsupported_access_operation" if not operations.intersection(
+                {"empty", "isset", "null_coalesce", "read"}) else ""
         if reason:
             reasons[reason] = reasons.get(reason, 0) + 1
     return count, reasons

@@ -53,6 +53,13 @@ class ReachedInputsTests(unittest.TestCase):
                   ev("COOKIE", ["c"], "empty", "Demo::run", line=5), ev("SERVER", ["s"], "read", "Demo::run")])
         self.assertEqual(reached_inputs(z, "Demo::run"), {("GET", "a"): 4, ("COOKIE", "c"): 5})
 
+    def test_null_coalesce_counts_except_in_the_harness(self):
+        # $_POST['plan'] ?? '' reads the field; the tool's own files never read plugin input.
+        plugin = {**ev("POST", ["plan"], "null_coalesce", "Demo::run", line=7), "file": "/var/www/html/demo.php"}
+        harness = {**ev("GET", ["line"], "null_coalesce", "Demo::run"),
+                   "file": "/var/www/fuzzer/hook_coverage/uopz_hook_wp.php"}
+        self.assertEqual(reached_inputs(zend([plugin, harness]), "Demo::run"), {("POST", "plan"): 7})
+
     def test_unattributed_read_does_not_count(self):
         event = ev("POST", ["plan"], "read", "Demo::run")
         event["callback_context"]["attributed"] = False

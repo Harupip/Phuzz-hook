@@ -21,7 +21,7 @@ BLOCKED_NEEDS_RECIPE = "BLOCKED_NEEDS_RECIPE"
 READ_ACTION = re.compile(r"(?:get|list|fetch|search|load|view)", re.IGNORECASE)
 PERSISTENCE_FORBIDDEN_KEY = re.compile(r"(?:authorization|cookie|password|secret|token|pass2)", re.IGNORECASE)
 _DIRECT_RUNTIME_SOURCES = {"GET", "POST", "REQUEST", "COOKIE"}
-_VALUE_OR_GUARD_OPERATIONS = {"empty", "isset", "read"}
+_VALUE_OR_GUARD_OPERATIONS = {"empty", "isset", "null_coalesce", "read"}
 
 
 def _direct_parameter_name(path: Any) -> str:
@@ -151,6 +151,20 @@ def is_override_nonce_read(event: Mapping[str, Any]) -> bool:
     return _direct_parameter_name(event.get("path")) in OVERRIDE_NONCE_FIELDS
 
 
+HARNESS_ROOT = "/var/www/fuzzer/"
+
+
+def access_operation(event: Mapping[str, Any]) -> str:
+    """The event's operation, or "" for a `??` in the harness's own files.
+
+    uopz_hook_wp.php uses `??` on its own arrays, and a stale Zend mark can name them $_GET keys.
+    """
+    operation = str(event.get("operation") or "").strip().lower()
+    if operation == "null_coalesce" and str(event.get("file") or "").startswith(HARNESS_ROOT):
+        return ""
+    return operation
+
+
 def _runtime_parameter_operations(
     parameter: Mapping[str, Any],
     zend_artifact: Mapping[str, Any],
@@ -193,7 +207,7 @@ def _runtime_parameter_operations(
             continue
         if event_depth != helper_depth:
             continue
-        operation = str(event.get("operation") or "").strip().lower()
+        operation = access_operation(event)
         if operation:
             operations.add(operation)
     return operations
@@ -473,7 +487,7 @@ def normalize_runtime_evidence(
         )
         if operations is None:
             continue
-        if not operations.intersection({"empty", "isset", "read"}):
+        if not operations.intersection(_VALUE_OR_GUARD_OPERATIONS):
             continue
         location = {"GET": "query", "POST": "form", "COOKIE": "cookie"}.get(source)
         if source == "REQUEST":

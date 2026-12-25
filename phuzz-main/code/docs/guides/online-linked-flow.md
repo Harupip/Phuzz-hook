@@ -138,7 +138,7 @@ Code chính gồm [ParallelRunner](../../fuzzer/online_linked/coordination/paral
 
 Từ commit `350df27b` (2026-11-03). Contract đầy đủ ở [online_linked/README.md](../../fuzzer/online_linked/README.md#ajax-trace-batching).
 
-- Một cặp request/Zend artifact cùng request ID, run ID, callback, plugin và method cập nhật config candidate **một lần**, với mọi `read`, `isset()` và `empty()` được gán cho callback trên GET/POST, kể cả key request chưa gửi và guard trong helper. Trước đó mỗi tham số đi qua probe riêng.
+- Một cặp request/Zend artifact cùng request ID, run ID, callback, plugin và method cập nhật config candidate **một lần**, với mọi `read`, `isset()`, `empty()` và `$_POST['x'] ?? ''` được gán cho callback trên GET/POST, kể cả key request chưa gửi và guard trong helper. Trước đó mỗi tham số đi qua probe riêng.
 - Từ extension 0.10.0, `read`/`isset()`/`empty()` được ghi cả khi mảng request được truyền nguyên vào helper, gán vào thuộc tính hoặc biến khác (`helper($_POST)`, `$this->d = $_POST`). Mảng con truyền qua helper thì chưa; mảng đã bị copy (`wp_unslash($_POST)`) thì không chắc chắn bắt được. `helper($_REQUEST)` được ghi là `GET` khi `$_POST` rỗng và là `POST` khi `$_GET` rỗng (kể cả khi cả hai rỗng), vì khi đó `$_REQUEST` dùng chung mảng với nguồn kia. Khi bật OPcache, đọc một mảng ngay sau lời gọi hàm có thể bị ghi nhầm thành param; lỗi này có từ trước. Plugin dùng nhiều helper sẽ có nhiều param và probe hơn, nên không so trực tiếp số param với run cũ.
 - Tên đọc ở cả GET và POST giữ ở cả hai nơi. Selector cố định vẫn fixed; nonce được exporter đặt fixed.
 - GET bootstrap có trace chạm field POST được gửi **một POST method probe**. Probe này phải chứng minh ít nhất một field POST, sau đó trace POST được nhận nguyên batch.
@@ -154,7 +154,8 @@ Guard chỉ chứng minh có truy cập, không chứng minh nhánh đã chạy;
 
 Từ 2026-11-04: `coordinator.py` (`_discover_replay_guards`) và `bridge_cli.py` (`probe_unsent_guards`). Kế hoạch: [2026-11-04-online-linked-replay-guard-discovery.md](../../../../docs/superpowers/plans/2026-11-04-online-linked-replay-guard-discovery.md).
 
-- Với AJAX, `isset()`/`empty()` trên field GET/POST mới mà request **không gửi** trong một field probe hoặc child replay trở thành probe pending (`candidate_reason: unsent_guard`) thay vì input được nhận ngay. Method probe vẫn giữ nguyên một batch.
+- `??` trong file của chính tool (`/var/www/fuzzer/`) không được tính, vì Zend có thể ghi nhầm mảng của `uopz_hook_wp.php` thành `$_GET`. Đường REST vẫn chỉ nhận `read`.
+- Với AJAX, `isset()`/`empty()`/`??` trên field GET/POST mới mà request **không gửi** trong một field probe hoặc child replay trở thành probe pending (`candidate_reason: unsent_guard`) thay vì input được nhận ngay. Method probe vẫn giữ nguyên một batch.
 - Sau khi child AJAX qua callback baseline, coordinator đọc trace replay của child, probe các guard chưa gửi ngay trên parent đang chạy và tạo version con cháu. Version con cháu chỉ thay child (`not_started_superseded`, `SUPERSEDED_BY_vN`) sau khi baseline của chính nó đạt; vòng lặp bị chặn bởi deadline, version và probe caps.
 - Trong vòng này, child baseline lỗi hoặc chạm version cap chỉ ghi event `REPLAY_GUARD_DISCOVERY` (`REJECTED`/`DEFERRED`), không kết thúc candidate; worker được start một lần cho version cuối đã xác minh.
 
