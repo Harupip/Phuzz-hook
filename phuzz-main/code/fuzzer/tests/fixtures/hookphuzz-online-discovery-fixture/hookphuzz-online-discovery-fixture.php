@@ -58,6 +58,15 @@ function hookphuzz_online_discovery_json_probe(WP_REST_Request $request)
     ]);
 }
 
+function hookphuzz_online_discovery_guard_probe(WP_REST_Request $request)
+{
+    return rest_ensure_response([
+        'case' => 'rest_guard',
+        'rest_isset' => isset($request['rest_isset']) ? (string) $request['rest_isset'] : '',
+        'rest_coalesce' => (string) ($request['rest_coalesce'] ?? ''),
+    ]);
+}
+
 function hookphuzz_online_discovery_ajax(): void
 {
     $values = [
@@ -125,6 +134,11 @@ add_action('rest_api_init', static function (): void {
     register_rest_route('hookphuzz-online/v1', '/cases/json', [
         'methods' => 'POST',
         'callback' => 'hookphuzz_online_discovery_json_probe',
+        'permission_callback' => '__return_true',
+    ]);
+    register_rest_route('hookphuzz-online/v1', '/cases/guard', [
+        'methods' => 'POST',
+        'callback' => 'hookphuzz_online_discovery_guard_probe',
         'permission_callback' => '__return_true',
     ]);
 });

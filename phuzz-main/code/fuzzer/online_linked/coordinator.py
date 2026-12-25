@@ -36,6 +36,7 @@ from online_linked.redaction import plugin_literals, redact_request, redact_trac
 from online_linked.probe_sender import (
     run_in_container,
 )
+from instrumentation.zend.rest.schema import rest_schema_fields
 from hook_energy.seed_generation.online_common import (
     _load_zend_artifact,
     _write_exclusive_json,
@@ -58,6 +59,7 @@ from online_linked.coordination.probe_config import (
     flipped_guard_keys,
     publish_branch_values,
     published_numeric_retry_fields,
+    set_field_values,
 )
 from online_linked.coordination.probe_runner import ProbeRunner
 from online_linked.coordination.probe_results import (
@@ -1313,6 +1315,9 @@ class OnlineLinkedCoordinator:
                 parent_config = json.loads(filesystem_path(Path(parent["config_path"])).read_text(encoding="utf-8-sig"))
                 restore_static_params(child_config, parent_config, parent["static_params"])
             base_evidence = result.get("base_evidence") if isinstance(result.get("base_evidence"), Mapping) else evidence
+            # Also before the request values: a declared REST arg the request did not send still needs a valid value.
+            schema_fields = rest_schema_fields(proposed_parameters, evidence.get("request"), parent.get("callback_id"))
+            set_field_values(child_config, schema_fields)
             self._restore_request_values(child_config, base_evidence, parent)
             if isinstance(evidence_by_parameter, Mapping):
                 for parameter in new_parameters:
@@ -1372,6 +1377,7 @@ class OnlineLinkedCoordinator:
             _replace_fuzzable_values_with_placeholder(
                 child_config, frozenset((field["bucket"], field["name"]) for field in retry_fields),
             )
+            set_field_values(child_config, schema_fields)
             publish_branch_values(child_config, branches)
             child_path = self._write_config(next_version, child_config)
             child = self._new_version(

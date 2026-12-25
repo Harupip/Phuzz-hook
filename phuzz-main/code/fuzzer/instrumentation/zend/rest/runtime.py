@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import re
 from typing import Any
 
@@ -49,6 +49,56 @@ def canonical_rest_parameter_name(bucket: str, path: Any, parameter: Any) -> str
     return segments[0] + "".join(f"[{item}]" for item in segments[1:])
 
 
+def _guard_locations(
+    guard_events: Sequence[Mapping[str, Any]],
+    uopz_artifact: Mapping[str, Any],
+    method: str,
+) -> dict[str, set[str]]:
+    """Return where each key checked with isset/empty/`??` is taken from; defaults are not input."""
+    locations: dict[str, set[str]] = {}
+    for event in guard_events:
+        path = event.get("path")
+        if not isinstance(path, list) or len(path) < 2:
+            continue
+        bucket = str(path[0]).upper()
+        name = canonical_rest_parameter_name(bucket, path, str(path[1]))
+        location = _BUCKET_LOCATIONS.get(bucket, "")
+        if name and location != "defaults":
+            locations.setdefault(name, set()).add(location)
+
+    # isset($request['k']) names no bucket: like get_param, it proves a sent query key and never a body.
+    request_params = uopz_artifact.get("request_params")
+    query_params = request_params.get("query_params") if isinstance(request_params, Mapping) else None
+    events = uopz_artifact.get("rest_parameter_events")
+    if method not in {"GET", "HEAD"} or not isinstance(query_params, Mapping):
+        return locations
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, Mapping) or event.get("accessor") != "WP_REST_Request::offsetExists":
+            continue
+        name = event.get("name")
+        if isinstance(name, str) and "[" not in name and "]" not in name and name in query_params:
+            locations.setdefault(name, set()).add("query")
+    return locations
+
+
+def _unambiguous_guards(
+    guards: Mapping[str, set[str]],
+    read_locations: Mapping[str, set[str]],
+) -> list[tuple[str, str]]:
+    """Keep guards with one location that add to the reads without changing how those are sent."""
+    kept = [
+        (name, next(iter(locations))) for name, locations in guards.items()
+        if len(locations) == 1 and name not in read_locations
+    ]
+    # A request has one body type: a JSON parameter turns the whole body into JSON.
+    body = {"form", "json"}
+    body_types = set().union(*read_locations.values()) & body or {location for _, location in kept} & body
+    return [
+        (name, location) for name, location in kept
+        if location not in body or body_types == {location}
+    ]
+
+
 def normalize_rest_parameter_events(
     candidate: Mapping[str, Any],
     zend_artifact: Mapping[str, Any],
@@ -56,6 +106,7 @@ def normalize_rest_parameter_events(
     uopz_artifact: Mapping[str, Any],
     canonical_callback: str,
     fixed_bootstrap: Mapping[str, Any],
+    guard_events: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """Normalize only correlated, top-level REST transport observations."""
     method = str(candidate.get("resolved_method") or candidate.get("method") or "").upper()
@@ -139,6 +190,18 @@ def normalize_rest_parameter_events(
             locations_by_name.setdefault(name, set()).add(location)
     if any(len(locations) != 1 for locations in locations_by_name.values()):
         return []
+
+    guards = _guard_locations(guard_events, uopz_artifact, method)
+    accepted_events.extend(
+        {"name": name, "location": location, "observed_count": 1}
+        for name, location in _unambiguous_guards(
+            {
+                name: locations & allowed_locations for name, locations in guards.items()
+                if name not in fixed_bootstrap and not _FORBIDDEN_PARAMETER_NAME.search(name)
+            },
+            locations_by_name,
+        )
+    )
 
     normalized: list[dict[str, Any]] = []
     for event in accepted_events:

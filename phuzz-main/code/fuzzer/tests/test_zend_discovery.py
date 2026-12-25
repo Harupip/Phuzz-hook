@@ -46,6 +46,7 @@ from hook_energy.seed_generation.zend_runtime.bridge_cli import (
     list_convergence_targets,
     main,
     _materialize_ajax_runtime_probes,
+    _rest_get_param_probe_names,
     _runtime_candidate_diagnostics,
 )
 from seed_generation.pipeline.pipeline import _rest_parameter_policy
@@ -2123,6 +2124,121 @@ class ZendDiscoveryTests(unittest.TestCase):
 
         self.assertEqual(normalize_runtime_evidence(candidate, uopz, zend, registry), [])
 
+    REST_REGISTRY = {"schema_version": 1, "callback_map": {"rest-items": "Demo::list_items"}}
+
+    def rest_guard(self, path: list, *, operation: str = "null_coalesce", callback: str = "Demo::list_items",
+                   attributed: bool = True, file: str = "/var/www/html/wp-content/plugins/demo-plugin/demo.php") -> dict:
+        return {
+            "source": "REST", "path": path, "operation": operation, "file": file, "line": 7,
+            "callback_context": {"attributed": attributed, "root_callback": callback, "depth": 0},
+        }
+
+    def rest_read(self, bucket: str, name: str) -> dict:
+        return {
+            "source": "REST", "bucket": bucket, "parameter": name, "path": [bucket, name],
+            "callback": "Demo::list_items", "observed_count": 1,
+        }
+
+    def rest_rows(self, method: str, *, reads: list = (), guards: list = (), **uopz_updates) -> list[tuple[str, str]]:
+        candidate = self.rest_candidate(method=method)
+        uopz = self.pass1_artifact(
+            candidate,
+            hook_coverage={"executed_callbacks": {"rest-items": {"callback_id": "rest-items"}}},
+            **uopz_updates,
+        )
+        zend = {**self.rest_zend_artifact(candidate, list(reads)), "events": list(guards)}
+        evidence = normalize_runtime_evidence(candidate, uopz, zend, self.REST_REGISTRY)
+        self.assertTrue(all(row["fuzzable"] for row in evidence))
+        return [(row["name"], row["source"]) for row in evidence]
+
+    def test_rest_null_coalesce_on_a_request_array_is_a_parameter_of_that_array(self) -> None:
+        self.assertEqual(self.rest_rows("POST", guards=[
+            self.rest_guard(["JSON", "title"]), self.rest_guard(["JSON", "title"]),
+            self.rest_guard(["JSON", "meta", "color"]),
+        ]), [("meta[color]", "REST_JSON"), ("title", "REST_JSON")])
+        self.assertEqual(self.rest_rows("GET", guards=[self.rest_guard(["GET", "page"])]), [("page", "REST_QUERY")])
+
+    def test_rest_form_guard_is_kept_when_the_body_was_empty(self) -> None:
+        # With nothing sent, get_body_params() returns the empty $_POST itself and Zend names it POST.
+        unsent = {**self.rest_guard(["title"]), "source": "POST"}
+        self.assertEqual(self.rest_rows("POST", guards=[unsent]), [("title", "REST_FORM")])
+        self.assertEqual(self.rest_rows("GET", guards=[unsent]), [])
+        self.assertEqual(self.rest_rows("POST", guards=[{**unsent, "path": ["access_token"]}]), [])
+
+    def test_rest_guard_made_inside_wp_rest_request_does_not_prove_a_form_field(self) -> None:
+        # isset($request['id']) makes WordPress check $_POST itself; the plugin never said "form".
+        inside_wordpress = {
+            **self.rest_guard(["id"]), "source": "POST", "operation": "isset",
+            "file": "/var/www/html/wp-includes/rest-api/class-wp-rest-request.php",
+        }
+        self.assertEqual(self.rest_rows("POST", guards=[inside_wordpress]), [])
+
+    def test_rest_guard_is_ignored_unless_the_plugin_callback_made_it_on_request_input(self) -> None:
+        for guard in (
+            self.rest_guard(["JSON", "title"], attributed=False),
+            self.rest_guard(["JSON", "title"], callback="Other::callback"),
+            self.rest_guard(["JSON", "title"], file="/var/www/fuzzer/instrumentation/hook_coverage/uopz_hook_wp.php"),
+            self.rest_guard(["JSON", "title"], operation="silent_read"),
+            self.rest_guard(["defaults", "title"]),
+            self.rest_guard(["JSON", "access_token"]),
+            self.rest_guard(["JSON"]),
+        ):
+            with self.subTest(guard=guard):
+                self.assertEqual(self.rest_rows("POST", guards=[guard]), [])
+
+    def test_rest_guard_never_costs_a_parameter_that_was_read(self) -> None:
+        # `$body['term'] . ( $query['term'] ?? '' )`: two locations for reads would drop every parameter.
+        self.assertEqual(self.rest_rows(
+            "POST", reads=[self.rest_read("POST", "term")], guards=[self.rest_guard(["GET", "term"])],
+        ), [("term", "REST_FORM")])
+        # One JSON parameter switches the whole request to JSON, so get_body_params() would turn empty.
+        self.assertEqual(self.rest_rows(
+            "POST", reads=[self.rest_read("POST", "term")], guards=[self.rest_guard(["JSON", "title"])],
+        ), [("term", "REST_FORM")])
+
+    def test_rest_guards_that_disagree_on_where_the_value_goes_are_dropped(self) -> None:
+        self.assertEqual(self.rest_rows("POST", guards=[
+            self.rest_guard(["GET", "page"]), self.rest_guard(["JSON", "page"]), self.rest_guard(["GET", "sort"]),
+        ]), [("sort", "REST_QUERY")])
+        self.assertEqual(self.rest_rows("POST", guards=[
+            self.rest_guard(["POST", "a"]), self.rest_guard(["JSON", "b"]), self.rest_guard(["GET", "sort"]),
+        ]), [("sort", "REST_QUERY")])
+
+    def test_rest_isset_on_the_request_proves_only_a_sent_query_key(self) -> None:
+        isset = {"accessor": "WP_REST_Request::offsetExists", "name": "title"}
+        read = {"accessor": "WP_REST_Request::get_param", "name": "title"}
+        for method, params, expected in (
+            ("GET", {"query_params": {"title": "x"}}, [("title", "REST_QUERY")]),
+            # uopz sees a name, not the bucket: for a body it is only a reason to probe.
+            ("POST", {"query_params": {}, "body_params": {"title": "x"}}, []),
+            ("POST", {"query_params": [], "body_params": [], "json_params": {"title": "x"}}, []),
+            ("POST", {"query_params": {"title": "x"}}, []),
+            ("GET", {"query_params": {"other": "x"}}, []),
+        ):
+            with self.subTest(method=method, params=params):
+                self.assertEqual(self.rest_rows(
+                    method, request_params=params, rest_parameter_events=[isset, isset],
+                ), expected)
+        # isset( $request['title'] ) followed by $request['title'] is still one parameter.
+        self.assertEqual(self.rest_rows(
+            "GET", request_params={"query_params": {"title": "x"}}, rest_parameter_events=[isset, read],
+        ), [("title", "REST_QUERY")])
+
+    def test_rest_key_checked_with_isset_but_not_sent_is_probed(self) -> None:
+        events = [
+            {"accessor": "WP_REST_Request::offsetExists", "name": "title"},
+            {"accessor": "WP_REST_Request::get_param", "name": "page"},
+            {"accessor": "WP_REST_Request::offsetExists", "name": "page"},
+            {"accessor": "WP_REST_Request::offsetExists", "name": "sent"},
+            {"accessor": "WP_REST_Request::offsetExists", "name": "access_token"},
+        ]
+        for method, bucket in (("GET", "query_params"), ("POST", "body_params")):
+            with self.subTest(method=method):
+                self.assertEqual(_rest_get_param_probe_names(
+                    self.rest_candidate(method=method),
+                    {"request_params": {bucket: {"sent": "1"}}, "rest_parameter_events": events},
+                ), ["title", "page"])
+
     def test_callback_registry_uses_php_callable_type_for_zend_extension(self) -> None:
         registry = {
             "data": {
@@ -3666,7 +3782,12 @@ class ZendDiscoveryTests(unittest.TestCase):
                 "compat_request_id_matches": True,
                 "http_method": "GET",
                 "endpoint": "REST:/demo/v1/items",
-                "hook_coverage": {"executed_callbacks": {"rest-items": {"callback_id": "rest-items"}}},
+                "hook_coverage": {
+                    "executed_callbacks": {"rest-items": {"callback_id": "rest-items"}},
+                    "registered_callbacks": {"rest-items": {
+                        "callback_id": "rest-items", "argument_definitions": {"per_page": {"type": "integer"}},
+                    }},
+                },
                 "request_params": {"query_params": {"rest_route": "/demo/v1/items"}},
                 "rest_parameter_events": [
                     {"accessor": "WP_REST_Request::get_param", "name": "per_page"},
@@ -3711,8 +3832,115 @@ class ZendDiscoveryTests(unittest.TestCase):
             seed = result["merged_suggested_seeds"]["suggested_seeds"][0]["seed"]
             self.assertEqual(result["status"], "CONTINUE")
             self.assertEqual(result["probe_parameter_names"], ["per_page", "search"])
+            # The online-linked coordinator only sends what pending_probes lists. This one request carries
+            # every name, so a second row would only repeat it and take the campaign back to the parent.
+            self.assertEqual([
+                (row["name"], row["source"], row["location"], row["request_id"], row["canonical_callback"],
+                 row["request_method"]) for row in result["pending_probes"]
+            ], [("per_page", "REST_QUERY", "query", "request-rest", "Demo_REST::get_items", "GET")])
             self.assertTrue(seed["probe_variant"])
-            self.assertEqual(seed["query_params"], {"per_page": "probe", "search": "probe"})
+            self.assertEqual(seed["query_params"], {"per_page": "1", "search": "probe"})
+            self.assertEqual(seed["fuzzable_params"], [])
+
+    def test_convergence_iteration_still_probes_when_only_a_route_default_was_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            item = {
+                "plugin_slug": "demo-plugin",
+                "entrypoint_type": "rest_route",
+                "hook_name": "rest_route:demo/v1/items",
+                "callback_id": "rest-items",
+                "namespace": "demo/v1",
+                "route": "/demo/v1/items",
+                "seed": {
+                    "method": "GET",
+                    "resolved_method": "GET",
+                    "method_status": "resolved",
+                    "path": "/wp-json/demo/v1/items",
+                    "query_params": {},
+                    "body": {},
+                    "fixed_params": [],
+                    "fuzzable_params": [],
+                    "input_params": [],
+                    "auth_mode": "unauth-capable",
+                },
+            }
+            summary = {"legacy_run_id": "legacy-1", "runs": [{
+                "hook_name": item["hook_name"],
+                "callback_id": item["callback_id"],
+                "seed_variant_id": "",
+                "callback_reached": True,
+                "matched_artifact": "request-rest.json",
+            }]}
+            uopz = {
+                "legacy_run_id": "legacy-1",
+                "request_id": "request-rest",
+                "target_plugin": "demo-plugin",
+                "compat_request_id_matches": True,
+                "http_method": "GET",
+                "endpoint": "REST:/demo/v1/items",
+                "hook_coverage": {
+                    "executed_callbacks": {"rest-items": {"callback_id": "rest-items"}},
+                    "registered_callbacks": {"rest-items": {
+                        "callback_id": "rest-items", "argument_definitions": {"per_page": {"type": "integer"}},
+                    }},
+                },
+                "request_params": {"query_params": {"rest_route": "/demo/v1/items"}},
+                "rest_parameter_events": [
+                    {"accessor": "WP_REST_Request::get_param", "name": "per_page"},
+                    {"accessor": "WP_REST_Request::get_param", "name": "search"},
+                ],
+            }
+            zend = {
+                "schema_version": 4,
+                "run_id": "legacy-1",
+                "request_id": "request-rest",
+                "method": "GET",
+                "target_loading": {
+                    "load_status": "loaded",
+                    "file_target_count": 1,
+                    "loaded_callbacks": ["Demo_REST::get_items"],
+                    "rejected_count": 0,
+                    "capacity_exhausted_count": 0,
+                },
+                # The request sent nothing, so get_param("per_page") fell back to the route's own default.
+                "rest_parameter_events": [{
+                    "source": "REST", "bucket": "defaults", "parameter": "per_page", "path": ["defaults", "per_page"],
+                    "callback": "Demo_REST::get_items", "observed_count": 1,
+                }],
+            }
+            uopz_dir, zend_dir = root / "uopz", root / "zend"
+            uopz_dir.mkdir()
+            zend_dir.mkdir()
+            (uopz_dir / "request-rest.json").write_text(json.dumps(uopz), encoding="utf-8")
+            (zend_dir / "request-rest.json").write_text(json.dumps(zend), encoding="utf-8")
+
+            result = converge_iteration(
+                raw_report={"suggested_seeds": [item]},
+                pass_run_summary=summary,
+                pass_artifacts_dir=uopz_dir,
+                zend_events_dir=zend_dir,
+                registry={
+                    "schema_version": 1,
+                    "callback_map": {"rest-items": "Demo_REST::get_items"},
+                    "registrations": [],
+                },
+                plugin_slug="demo-plugin",
+                legacy_run_id="legacy-1",
+                known_state={"known_parameters": []},
+            )
+
+            seed = result["merged_suggested_seeds"]["suggested_seeds"][0]["seed"]
+            self.assertEqual(result["status"], "CONTINUE")
+            self.assertEqual(result["probe_parameter_names"], ["per_page", "search"])
+            # The online-linked coordinator only sends what pending_probes lists. This one request carries
+            # every name, so a second row would only repeat it and take the campaign back to the parent.
+            self.assertEqual([
+                (row["name"], row["source"], row["location"], row["request_id"], row["canonical_callback"],
+                 row["request_method"]) for row in result["pending_probes"]
+            ], [("per_page", "REST_QUERY", "query", "request-rest", "Demo_REST::get_items", "GET")])
+            self.assertTrue(seed["probe_variant"])
+            self.assertEqual(seed["query_params"], {"per_page": "1", "search": "probe"})
             self.assertEqual(seed["fuzzable_params"], [])
 
     def test_convergence_iteration_probes_correlated_post_get_param_names_before_converging(self) -> None:
@@ -3800,6 +4028,10 @@ class ZendDiscoveryTests(unittest.TestCase):
             seed = result["merged_suggested_seeds"]["suggested_seeds"][0]["seed"]
             self.assertEqual(result["status"], "CONTINUE")
             self.assertEqual(result["probe_parameter_names"], ["id", "context"])
+            self.assertEqual(
+                [(row["name"], row["source"], row["location"]) for row in result["pending_probes"]],
+                [("id", "REST_FORM", "form")],
+            )
             self.assertTrue(seed["probe_variant"])
             self.assertEqual(seed["body"], {"id": "probe", "context": "probe"})
             self.assertEqual(seed["content_type"], "application/x-www-form-urlencoded")

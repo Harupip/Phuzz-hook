@@ -22,7 +22,9 @@ from online_linked.export import (
     config_name_is_fuzzable as _config_name_is_fuzzable,
     handoff_new_fields,
 )
-from zend_discovery.engine import prepare_callback_registry, runtime_parameter_is_accepted
+from zend_discovery.engine import _bucket_has_key, prepare_callback_registry, runtime_parameter_is_accepted
+
+_REST_PROBE_BUCKETS = {("REST_QUERY", "query"): "query_params", ("REST_FORM", "form"): "body_params"}
 
 
 def _parameter_key(parameter: Any) -> tuple[str, str, str]:
@@ -351,6 +353,16 @@ def probe_admission_complete(
         or (zend.get("method") if isinstance(zend, Mapping) else "")
         or request_method
     ).upper()
+    rest_bucket = _REST_PROBE_BUCKETS.get((source, location))
+    if rest_bucket:
+        # The REST normalizer already tied the parameter to this callback and part of the request.
+        params = request.get("request_params") if isinstance(request, Mapping) else None
+        return (
+            isinstance(params, Mapping)
+            and request.get("target_plugin") == plugin_slug
+            and artifact_method == request_method
+            and _bucket_has_key(params.get(rest_bucket), str(parameter.get("name") or ""))
+        )
     return (
         isinstance(request, Mapping)
         and isinstance(zend, Mapping)

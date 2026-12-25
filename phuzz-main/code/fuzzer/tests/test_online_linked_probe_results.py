@@ -60,6 +60,12 @@ class MatchProbeParametersTests(unittest.TestCase):
         match = match_probe_parameters(param("t"), [target, other], [target, other], ajax=True)
         self.assertEqual(match.trace_parameters, [target, other])
 
+    def test_rest_trace_joins_the_other_keys_of_the_same_probe(self):
+        """One REST probe sends every unsent key at once, so one trace proves all of them."""
+        target, other = param("id", "REST_FORM"), param("answered", "REST_FORM")
+        match = match_probe_parameters(target, [target, other], [target, other], ajax=False)
+        self.assertEqual(match.trace_parameters, [target, other])
+
     def test_non_fuzzable_target_read_is_pending(self):
         pending = param("t", fuzzable=False)
         match = match_probe_parameters(param("t"), [pending], [pending], ajax=False)

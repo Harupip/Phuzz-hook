@@ -45,6 +45,9 @@ class OnlinePluginFixtureTests(unittest.TestCase):
             "register_rest_route('hookphuzz-online/v1', '/cases/get'",
             "register_rest_route('hookphuzz-online/v1', '/cases/form'",
             "register_rest_route('hookphuzz-online/v1', '/cases/json'",
+            "register_rest_route('hookphuzz-online/v1', '/cases/guard'",
+            "isset($request['rest_isset'])",
+            "$request['rest_coalesce'] ??",
             "wp_ajax_nopriv_hookphuzz_online_discovery_secondary",
             "$_POST['ajax_secondary']",
         ):

@@ -20,6 +20,7 @@ else:
 
 
 from filesystem_paths import filesystem_path
+from instrumentation.zend.rest.schema import rest_schema_values
 
 
 def _read_json(path: Path) -> Any:
@@ -407,7 +408,11 @@ def converge_iteration(
         }]
     probe_parameter_names = (
         _rest_get_param_probe_names(candidate, uopz)
-        if not prior and not observed and not runtime_block_reason
+        # A default comes from the route, not from the request, so it is not an input found yet.
+        if not runtime_block_reason and all(
+            isinstance(parameter, Mapping) and parameter.get("source") == "REST_DEFAULT"
+            for parameter in [*prior, *observed]
+        )
         else []
     )
     pending_probes: list[dict[str, Any]] = []
@@ -446,7 +451,26 @@ def converge_iteration(
         for_replay=status == "CONTINUE" and not is_probe_variant and not pending_candidates,
     )
     if probe_parameter_names:
-        merged = _materialize_rest_get_param_probe(merged, probe_parameter_names)
+        request_method = str(candidate.get("resolved_method") or candidate.get("method") or "").upper()
+        merged = _materialize_rest_get_param_probe(
+            merged, probe_parameter_names, rest_schema_values(uopz, candidate.get("callback_id"), request_method),
+        )
+        probe_item = merged["suggested_seeds"][0]
+        location = probe_item["probe_request"]["location"]
+        # One request sends every name, so it is one probe, listed under the name the callback asked for first.
+        pending_probes = [{
+            "name": probe_parameter_names[0],
+            "source": "REST_QUERY" if location == "query" else "REST_FORM",
+            "location": location,
+            "helper_depth": 0,
+            "seed_variant_id": str(probe_item["seed"].get("seed_variant_id") or ""),
+            "request_id": request_id,
+            "run_id": legacy_run_id,
+            "plugin_slug": plugin_slug,
+            "callback_id": candidate.get("callback_id"),
+            "canonical_callback": canonical_callback,
+            "request_method": request_method,
+        }]
     elif pending_candidates and candidate.get("entrypoint_type") == "ajax":
         merged, pending_probes = _materialize_ajax_runtime_probes(
             raw_for_iteration, pending_candidates, method_unverified=method_unverified,
@@ -572,7 +596,9 @@ def _rest_get_param_probe_names(candidate: Mapping[str, Any], uopz: Mapping[str,
         return []
     names: list[str] = []
     for event in events:
-        if not isinstance(event, Mapping) or event.get("accessor") != "WP_REST_Request::get_param":
+        if not isinstance(event, Mapping) or event.get("accessor") not in {
+            "WP_REST_Request::get_param", "WP_REST_Request::offsetExists",
+        }:
             continue
         name = str(event.get("name") or "")
         if not name or "[" in name or "]" in name or _security_name(name) or name in existing or name in names:
@@ -581,7 +607,9 @@ def _rest_get_param_probe_names(candidate: Mapping[str, Any], uopz: Mapping[str,
     return names
 
 
-def _materialize_rest_get_param_probe(report: Mapping[str, Any], names: list[str]) -> dict[str, Any]:
+def _materialize_rest_get_param_probe(
+    report: Mapping[str, Any], names: list[str], values: Mapping[str, str],
+) -> dict[str, Any]:
     merged = deepcopy(dict(report))
     items = merged.get("suggested_seeds")
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
@@ -611,7 +639,7 @@ def _materialize_rest_get_param_probe(report: Mapping[str, Any], names: list[str
     if not isinstance(target, dict):
         raise ValueError(f"REST {location} probe target must be an object")
     for name in names:
-        target[name] = "probe"
+        target[name] = values.get(name, "probe")
     fixed = seed.get("fixed_params") if isinstance(seed.get("fixed_params"), list) else []
     seed["fixed_params"] = list(dict.fromkeys([str(value) for value in fixed if str(value)] + names))
     seed["fuzzable_params"] = []

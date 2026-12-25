@@ -63,10 +63,11 @@ def match_probe_parameters(
     ]
     # The probe's target decides success; once it holds, every other
     # admitted access in the same AJAX trace joins the same proposal.
+    # A REST probe sends all its keys in one request, so they join too.
     trace_parameters = list({
         _parameter_key(parameter): parameter for parameter in all_parameters
         if isinstance(parameter, Mapping) and parameter.get("fuzzable") is True
-    }.values()) if matching and ajax else matching
+    }.values()) if matching and (ajax or target_key[1].startswith("REST_")) else matching
     pending_matching = [
         parameter for parameter in all_parameters
         if isinstance(parameter, Mapping)

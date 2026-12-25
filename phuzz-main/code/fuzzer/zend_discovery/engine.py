@@ -165,6 +165,35 @@ def access_operation(event: Mapping[str, Any]) -> str:
     return operation
 
 
+def _rest_guard_events(zend_artifact: Mapping[str, Any], canonical_callback: str) -> list[Mapping[str, Any]]:
+    """Attributed isset/empty/`??` on REST input; the extension exports only plain reads for REST."""
+    events = zend_artifact.get("events")
+    guards: list[Mapping[str, Any]] = []
+    for event in events if isinstance(events, list) else []:
+        source = str(event.get("source") or "").upper() if isinstance(event, Mapping) else ""
+        if (
+            source not in {"REST", "POST"}
+            or str(event.get("operation") or "").lower() not in _VALUE_OR_GUARD_OPERATIONS - {"read"}
+            # A stale Zend mark can name the harness's own arrays REST input.
+            or str(event.get("file") or "").startswith(HARNESS_ROOT)
+            # isset($request['k']) makes WordPress check its own arrays; that says nothing about where k is sent.
+            or str(event.get("file") or "").endswith("/class-wp-rest-request.php")
+        ):
+            continue
+        context = event.get("callback_context")
+        if (
+            isinstance(context, Mapping)
+            and context.get("attributed") is True
+            and context.get("root_callback") == canonical_callback
+        ):
+            # get_body_params() of an empty body is the empty $_POST itself, so Zend names it POST.
+            path = event.get("path")
+            guards.append(event if source == "REST" else {
+                **event, "path": ["POST", *(path if isinstance(path, list) else [])],
+            })
+    return guards
+
+
 def _runtime_parameter_operations(
     parameter: Mapping[str, Any],
     zend_artifact: Mapping[str, Any],
@@ -438,6 +467,7 @@ def normalize_runtime_evidence(
             uopz_artifact=uopz_artifact,
             canonical_callback=canonical_callback,
             fixed_bootstrap=fixed,
+            guard_events=_rest_guard_events(zend_artifact, canonical_callback),
         )
     summaries = zend_artifact.get("callback_summaries")
     if not isinstance(summaries, list):

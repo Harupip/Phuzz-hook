@@ -64,6 +64,15 @@ def apply_probe_value(config: dict[str, Any], probe: Mapping[str, Any]) -> None:
     row.pop("seeds", None)
 
 
+def set_field_values(config: Mapping[str, Any], fields: Sequence[Mapping[str, str]]) -> None:
+    """Give each listed field its own value; a field the config does not send is left out."""
+    for field in fields:
+        section = config.get(field["bucket"])
+        for row in section.get("data") or [] if isinstance(section, Mapping) else []:
+            if isinstance(row, dict) and row.get("name") == field["name"]:
+                row["value"] = field["value"]
+
+
 def numeric_retry_fields(
     evidence: Mapping[str, Any], probe: Mapping[str, Any] | None = None,
 ) -> list[dict[str, str]]:

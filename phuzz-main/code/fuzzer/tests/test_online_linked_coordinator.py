@@ -6379,6 +6379,43 @@ function fixture_callback() {
             )
             self.assertEqual(parent["known_parameters"], [])
 
+    def test_rest_child_publishes_a_value_the_route_schema_accepts(self):
+        # "fuzz" for an integer arg makes WordPress answer 400 before the callback, on every fuzz request.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, parent, evidence, convergence = self.make_probe_context(Path(tmp), [])
+            original_sender, original_converge = coordinator.probe_sender, coordinator.converge_fn
+            for probe in convergence["pending_probes"]:
+                probe["source"] = "REST_FORM"
+
+            def sender(container, **kwargs):
+                result = original_sender(container, **kwargs)
+                if result.get("request"):
+                    result["request"].setdefault("hook_coverage", {})["registered_callbacks"] = {
+                        "cb-fixture": {"argument_definitions": {"a": {"type": "integer"}, "b": {"type": "string"}}},
+                    }
+                return result
+
+            def converge(**kwargs):
+                result = original_converge(**kwargs)
+                for parameter in result["new_parameters"]:
+                    parameter.update(source="REST_FORM", evidence_kind="zend_rest_runtime")
+                return result
+
+            coordinator.probe_sender, coordinator.converge_fn = sender, converge
+            child = coordinator._run_pending_probe(
+                parent=parent, evidence=evidence, raw_report=coordinator._reports["v0"],
+                convergence=convergence, probe=convergence["pending_probes"][0],
+                seed=parent["seed_item"], deadline=None,
+            )
+
+            self.assertIsNotNone(child, json.dumps(coordinator.state["events"], default=str))
+            values = {}
+            for key in ("config_path", "replay_config_path"):
+                rows = json.loads(Path(child[key]).read_text())["body_params"]["data"]
+                values[key] = {row["name"]: row["value"] for row in rows}
+            self.assertEqual((values["config_path"]["a"], values["config_path"]["b"]), ("1", "fuzz"))
+            self.assertEqual(values["replay_config_path"]["a"], "1")
+
     def test_error_probe_discovers_next_guard_before_strict_child_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator, parent, evidence, convergence = self.make_probe_context(
@@ -8000,6 +8037,31 @@ function fixture_callback() {
             }
 
             self.assertTrue(coordinator._probe_admission_complete(parameter, evidence, parent))
+
+    def test_probe_admission_accepts_rest_parameter_only_with_its_key_in_that_part_of_the_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator = self.make_coordinator(Path(tmp), [])
+            parent = {"canonical_callback": "Fixture->handle", "resolved_method": "POST"}
+            parameter = {
+                "name": "id", "path": ["id"], "source": "REST_FORM", "location": "form",
+                "helper_depth": 0, "observed_count": 1, "evidence_kind": "zend_rest_runtime",
+                "request_id": "probe-request", "run_id": "probe-run", "plugin_slug": "fixture",
+                "canonical_callback": "Fixture::handle", "request_method": "POST", "fuzzable": True,
+            }
+            request = {"target_plugin": "fixture", "http_method": "POST",
+                       "request_params": {"query_params": {"page": "1"}, "body_params": {"id": "probe"}}}
+            evidence = {"request_id": "probe-request", "worker_run_id": "probe-run", "request": request, "zend": {}}
+
+            self.assertTrue(coordinator._probe_admission_complete(parameter, evidence, parent))
+            for change in ({"name": "page"}, {"location": "query"}, {"source": "REST_DEFAULT", "location": "defaults"},
+                           {"canonical_callback": "Other::handle"}):
+                with self.subTest(change=change):
+                    self.assertFalse(coordinator._probe_admission_complete({**parameter, **change}, evidence, parent))
+            for change in ({"target_plugin": "other"}, {"http_method": "GET"}):
+                with self.subTest(change=change):
+                    self.assertFalse(coordinator._probe_admission_complete(
+                        parameter, {**evidence, "request": {**request, **change}}, parent,
+                    ))
 
     def test_probe_admission_uses_registry_callback_identity_and_registration(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1149,14 +1149,14 @@ function __uopz_try_hook_method(string $className, string $methodName, Closure $
     return (bool) $ok;
 }
 
-function __uopz_record_rest_parameter($key): void
+function __uopz_record_rest_parameter(string $accessor, $key): void
 {
     if (!is_scalar($key) || (string) $key === '') {
         return;
     }
 
     $GLOBALS['__uopz_request']['rest_parameter_events'][] = [
-        'accessor' => 'WP_REST_Request::get_param',
+        'accessor' => $accessor,
         'name' => (string) $key,
     ];
 }
@@ -1241,7 +1241,19 @@ function __uopz_install_wp_hooks(): void
             return;
         }
 
-        __uopz_record_rest_parameter($args[0]);
+        __uopz_record_rest_parameter('WP_REST_Request::get_param', $args[0]);
+    });
+
+    // isset($request['k']), and $request['k'] ?? '' for an unsent key, only reach offsetExists(). PHP calls it
+    // itself, which uopz hooks never see, so take the key from the method it calls first.
+    $installResults[] = __uopz_try_hook_method('WP_REST_Request', 'get_parameter_order', function () {
+        $caller = debug_backtrace(0, 2)[1] ?? [];
+        if (($caller['function'] ?? '') !== 'offsetExists' || !array_key_exists(0, $caller['args'] ?? [])
+            || !__is_target_app_code()) {
+            return;
+        }
+
+        __uopz_record_rest_parameter('WP_REST_Request::offsetExists', $caller['args'][0]);
     });
 
     $installResults[] = __uopz_try_hook_function('remove_filter', function (...$args) {
