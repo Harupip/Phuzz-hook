@@ -391,6 +391,7 @@ static void hookphuzz_context_begin(zend_execute_data *execute_data)
     HOOKPHUZZ_G(contexts) = erealloc(HOOKPHUZZ_G(contexts),
         sizeof(hookphuzz_context_frame) * (HOOKPHUZZ_G(context_count) + 1));
     frame = &HOOKPHUZZ_G(contexts)[HOOKPHUZZ_G(context_count)++];
+    if (parent != NULL) parent = frame - 1; /* erealloc() can move the table */
     frame->execute_data = execute_data;
     frame->current_function = name;
     if (hookphuzz_is_target(name)) {
@@ -482,6 +483,18 @@ static void hookphuzz_release_element_provenance(void)
     if (HOOKPHUZZ_PHASE5_G(element_provenance) != NULL) efree(HOOKPHUZZ_PHASE5_G(element_provenance));
     HOOKPHUZZ_PHASE5_G(element_provenance) = NULL;
     HOOKPHUZZ_PHASE5_G(element_provenance_count) = 0;
+}
+
+static void hookphuzz_release_request_copies(void)
+{
+    uint32_t index;
+
+    for (index = 0; index < HOOKPHUZZ_G(request_copy_count); index++) {
+        zend_array_release(HOOKPHUZZ_G(request_copies)[index].array);
+        hookphuzz_release_path(HOOKPHUZZ_G(request_copies)[index].path, HOOKPHUZZ_G(request_copies)[index].depth);
+    }
+    HOOKPHUZZ_G(request_copy_count) = 0;
+    HOOKPHUZZ_G(request_copy_bytes) = 0;
 }
 
 static void hookphuzz_release_request_metadata(void)
@@ -603,13 +616,17 @@ static hookphuzz_element_provenance *hookphuzz_find_element_provenance(HashTable
     return NULL;
 }
 
+/* Removes the mark of one key, or every mark of the array when key is NULL. */
 static void hookphuzz_clear_element_provenance(HashTable *array, const zval *key)
 {
-    uint32_t index;
+    uint32_t index = 0;
 
-    for (index = 0; index < HOOKPHUZZ_PHASE5_G(element_provenance_count); index++) {
+    while (index < HOOKPHUZZ_PHASE5_G(element_provenance_count)) {
         hookphuzz_element_provenance *item = &HOOKPHUZZ_PHASE5_G(element_provenance)[index];
-        if (item->array != array || !hookphuzz_element_key_matches(item, key)) continue;
+        if (item->array != array || (key != NULL && !hookphuzz_element_key_matches(item, key))) {
+            index++;
+            continue;
+        }
         if (item->string_key != NULL) zend_string_release(item->string_key);
         hookphuzz_release_path(item->path, item->depth);
         HOOKPHUZZ_PHASE5_G(element_provenance_count)--;
@@ -617,7 +634,7 @@ static void hookphuzz_clear_element_provenance(HashTable *array, const zval *key
             HOOKPHUZZ_PHASE5_G(element_provenance)[index] =
                 HOOKPHUZZ_PHASE5_G(element_provenance)[HOOKPHUZZ_PHASE5_G(element_provenance_count)];
         }
-        return;
+        if (key != NULL) return;
     }
 }
 
@@ -1589,18 +1606,31 @@ static zend_bool hookphuzz_foreach_key(zval *iterator, zval *key)
     return 0;
 }
 
+static const struct { const char *name; size_t length; hookphuzz_source source; } hookphuzz_request_globals[] = {
+    {"_GET", sizeof("_GET") - 1, HOOKPHUZZ_SOURCE_GET},
+    {"_POST", sizeof("_POST") - 1, HOOKPHUZZ_SOURCE_POST},
+    {"_COOKIE", sizeof("_COOKIE") - 1, HOOKPHUZZ_SOURCE_COOKIE},
+    {"_REQUEST", sizeof("_REQUEST") - 1, HOOKPHUZZ_SOURCE_REQUEST},
+};
+#define HOOKPHUZZ_REQUEST_GLOBAL_COUNT (sizeof(hookphuzz_request_globals) / sizeof(hookphuzz_request_globals[0]))
+
+/* The array a superglobal holds now, or NULL. */
+static HashTable *hookphuzz_live_request_array(size_t index)
+{
+    zval *array = zend_hash_str_find_ind(&EG(symbol_table), hookphuzz_request_globals[index].name,
+        hookphuzz_request_globals[index].length);
+
+    if (array == NULL) return NULL;
+    ZVAL_DEREF(array);
+    return Z_TYPE_P(array) == IS_ARRAY ? Z_ARRVAL_P(array) : NULL;
+}
+
 /* A request array keeps its HashTable when passed to an argument, property or
  * alias, so it is still recognisable where no opcode mark followed it. The
  * address is looked up on every call: no pointer is kept between calls. */
 static zend_bool hookphuzz_superglobal_identity(zval *container, const hookphuzz_provenance *mark,
     hookphuzz_source *source)
 {
-    static const struct { const char *name; size_t length; hookphuzz_source source; } globals[] = {
-        {"_GET", sizeof("_GET") - 1, HOOKPHUZZ_SOURCE_GET},
-        {"_POST", sizeof("_POST") - 1, HOOKPHUZZ_SOURCE_POST},
-        {"_COOKIE", sizeof("_COOKIE") - 1, HOOKPHUZZ_SOURCE_COOKIE},
-        {"_REQUEST", sizeof("_REQUEST") - 1, HOOKPHUZZ_SOURCE_REQUEST},
-    };
     zend_bool found = 0;
     size_t index;
 
@@ -1609,33 +1639,289 @@ static zend_bool hookphuzz_superglobal_identity(zval *container, const hookphuzz
     /* Every literal [] is one shared array; a run-time empty one, like $_POST on a GET, has its own address. */
     if (Z_TYPE_P(container) != IS_ARRAY
         || (zend_hash_num_elements(Z_ARRVAL_P(container)) == 0 && !Z_REFCOUNTED_P(container))) return 0;
-    for (index = 0; index < sizeof(globals) / sizeof(globals[0]); index++) {
-        zval *array = zend_hash_str_find_ind(&EG(symbol_table), globals[index].name, globals[index].length);
-        if (array == NULL) continue;
-        ZVAL_DEREF(array);
-        if (Z_TYPE_P(array) != IS_ARRAY || Z_ARRVAL_P(array) != Z_ARRVAL_P(container)) continue;
+    for (index = 0; index < HOOKPHUZZ_REQUEST_GLOBAL_COUNT; index++) {
+        if (hookphuzz_live_request_array(index) != Z_ARRVAL_P(container)) continue;
         /* $_REQUEST can share the $_POST array: a direct $_REQUEST read stays REQUEST. */
-        if (mark != NULL && mark->depth == 0 && mark->source == globals[index].source) {
+        if (mark != NULL && mark->depth == 0 && mark->source == hookphuzz_request_globals[index].source) {
             *source = mark->source;
             return 1;
         }
-        if (!found) *source = globals[index].source;
+        if (!found) *source = hookphuzz_request_globals[index].source;
         found = 1;
     }
     return found;
+}
+
+static const hookphuzz_request_copy *hookphuzz_find_request_copy(zval *container)
+{
+    uint32_t index;
+
+    if (container == NULL) return NULL;
+    ZVAL_DEREF(container);
+    if (Z_TYPE_P(container) != IS_ARRAY) return NULL;
+    for (index = 0; index < HOOKPHUZZ_G(request_copy_count); index++) {
+        if (HOOKPHUZZ_G(request_copies)[index].array == Z_ARRVAL_P(container)) return &HOOKPHUZZ_G(request_copies)[index];
+    }
+    return NULL;
+}
+
+/* Whole-array match: live superglobals first, then remembered copies.
+ * identity->path is borrowed. */
+static zend_bool hookphuzz_request_array(zval *container, const hookphuzz_provenance *mark,
+    hookphuzz_provenance *identity)
+{
+    const hookphuzz_request_copy *copy;
+
+    if (hookphuzz_superglobal_identity(container, mark, &identity->source)) {
+        identity->depth = 0;
+        identity->path = NULL;
+        return 1;
+    }
+    copy = hookphuzz_find_request_copy(container);
+    if (copy == NULL) return 0;
+    identity->source = copy->source;
+    identity->depth = copy->depth;
+    identity->path = copy->path;
+    return 1;
+}
+
+/* Depth of the array at address wanted inside array, or 0. Its path is left in
+ * stack, which borrows the keys; the first depth entries are already set. */
+static uint32_t hookphuzz_find_nested_array(HashTable *array, const HashTable *wanted,
+    hookphuzz_path_key *stack, uint32_t depth, uint32_t *budget)
+{
+    zend_ulong int_key;
+    zend_string *string_key;
+    zval *entry;
+
+    if (depth >= HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH) return 0;
+    ZEND_HASH_FOREACH_KEY_VAL_IND(array, int_key, string_key, entry) {
+        uint32_t found;
+
+        if (*budget == 0) return 0;
+        (*budget)--;
+        ZVAL_DEREF(entry);
+        if (Z_TYPE_P(entry) != IS_ARRAY) continue;
+        stack[depth].type = string_key != NULL ? IS_STRING : IS_LONG;
+        stack[depth].string_value = string_key;
+        stack[depth].int_value = string_key != NULL ? 0 : (zend_long) int_key;
+        if (Z_ARRVAL_P(entry) == wanted) return depth + 1;
+        found = hookphuzz_find_nested_array(Z_ARRVAL_P(entry), wanted, stack, depth + 1, budget);
+        if (found != 0) return found;
+    } ZEND_HASH_FOREACH_END();
+    return 0;
+}
+
+/* Whole-array match, then nested arrays by address, inside live superglobals and
+ * copies marked deep only: other copies can hold arrays of the plugin itself, and
+ * deep is cleared when value is one of those. found->path is owned by the caller. */
+static zend_bool hookphuzz_locate_request_array(zval *value, hookphuzz_provenance *found, zend_bool *deep,
+    uint32_t *budget)
+{
+    hookphuzz_path_key stack[HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH];
+    const hookphuzz_request_copy *whole;
+    uint32_t depth;
+    size_t index;
+
+    *deep = 1;
+    if (hookphuzz_superglobal_identity(value, NULL, &found->source)) return 1;
+    whole = hookphuzz_find_request_copy(value);
+    if (whole != NULL) {
+        *deep = whole->deep;
+        found->source = whole->source;
+        found->depth = whole->depth;
+        found->path = hookphuzz_copy_path(whole->path, whole->depth);
+        return 1;
+    }
+    ZVAL_DEREF(value);
+    /* PHP shares literal arrays, so the address of one does not tell where it came from. */
+    if (Z_TYPE_P(value) != IS_ARRAY || !Z_REFCOUNTED_P(value)) return 0;
+    for (index = 0; index < HOOKPHUZZ_REQUEST_GLOBAL_COUNT; index++) {
+        HashTable *array = hookphuzz_live_request_array(index);
+        if (array == NULL) continue;
+        depth = hookphuzz_find_nested_array(array, Z_ARRVAL_P(value), stack, 0, budget);
+        if (depth == 0) continue;
+        found->source = hookphuzz_request_globals[index].source;
+        found->depth = depth;
+        found->path = hookphuzz_copy_path(stack, depth);
+        return 1;
+    }
+    for (index = 0; index < HOOKPHUZZ_G(request_copy_count); index++) {
+        const hookphuzz_request_copy *copy = &HOOKPHUZZ_G(request_copies)[index];
+        if (!copy->deep || copy->depth >= HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH) continue;
+        if (copy->depth > 0) memcpy(stack, copy->path, copy->depth * sizeof(*stack));
+        depth = hookphuzz_find_nested_array(copy->array, Z_ARRVAL_P(value), stack, copy->depth, budget);
+        if (depth == 0) continue;
+        found->source = copy->source;
+        found->depth = depth;
+        found->path = hookphuzz_copy_path(stack, depth);
+        return 1;
+    }
+    return 0;
+}
+
+/* Holding an object or resource would delay its release; holding a reference would
+ * keep it shared after the plugin dropped its other holders. An array too deep or
+ * too large to check to the end does not qualify. Adds the memory of the arrays and
+ * the string lengths to bytes. */
+static zend_bool hookphuzz_can_be_held(HashTable *array, uint32_t depth, uint32_t *budget, size_t *bytes)
+{
+    zend_string *key;
+    zval *entry;
+
+    if (depth >= HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH) return 0;
+    *bytes += sizeof(zend_array) + (HT_IS_PACKED(array) ? HT_PACKED_SIZE(array) : HT_SIZE(array));
+    ZEND_HASH_FOREACH_STR_KEY_VAL(array, key, entry) {
+        if (*budget == 0) return 0;
+        (*budget)--;
+        if (key != NULL) *bytes += ZSTR_LEN(key);
+        if (Z_TYPE_P(entry) == IS_STRING) *bytes += Z_STRLEN_P(entry);
+        if (Z_TYPE_P(entry) == IS_OBJECT || Z_TYPE_P(entry) == IS_RESOURCE || Z_ISREF_P(entry)) return 0;
+        if (Z_TYPE_P(entry) == IS_ARRAY && !hookphuzz_can_be_held(Z_ARRVAL_P(entry), depth + 1, budget, bytes)) return 0;
+    } ZEND_HASH_FOREACH_END();
+    return 1;
+}
+
+/* The reference held here keeps PHP from reusing the address for another array. */
+static void hookphuzz_remember_request_copy(zval *result, const hookphuzz_provenance *origin, zend_bool deep,
+    uint32_t *budget)
+{
+    zend_array *array = Z_ARRVAL_P(result);
+    hookphuzz_request_copy *copy;
+    hookphuzz_path_key *path;
+    size_t bytes = 0;
+
+    if (HOOKPHUZZ_G(request_copy_count) == HOOKPHUZZ_MAX_REQUEST_COPIES
+        || hookphuzz_find_request_copy(result) != NULL
+        || !hookphuzz_can_be_held(array, 0, budget, &bytes)
+        || HOOKPHUZZ_G(request_copy_bytes) + bytes > HOOKPHUZZ_MAX_REQUEST_COPY_BYTES) return;
+    path = hookphuzz_copy_path(origin->path, origin->depth);
+    copy = &HOOKPHUZZ_G(request_copies)[HOOKPHUZZ_G(request_copy_count)];
+    copy->array = array;
+    copy->source = origin->source;
+    copy->depth = origin->depth;
+    copy->path = path;
+    copy->deep = deep;
+    /* Counted last: running out of memory above must not leave a half-filled entry for shutdown to release. */
+    GC_ADDREF(array);
+    HOOKPHUZZ_G(request_copy_bytes) += bytes;
+    HOOKPHUZZ_G(request_copy_count)++;
+    /* Element marks are checked before copies. Any at this address were left by a freed array. */
+    hookphuzz_clear_element_provenance(array, NULL);
+}
+
+typedef enum {
+    HOOKPHUZZ_COPY_NONE,
+    HOOKPHUZZ_COPY_STRIPSLASHES_DEEP,
+    HOOKPHUZZ_COPY_ARRAY_MAP,
+    HOOKPHUZZ_COPY_ARRAY_FILTER,
+    HOOKPHUZZ_COPY_ARRAY_MERGE
+} hookphuzz_copy_function;
+
+static hookphuzz_copy_function hookphuzz_copy_function_for(const zend_function *function)
+{
+    const zend_string *name = function->common.function_name;
+
+    if (function->common.scope != NULL || name == NULL) return HOOKPHUZZ_COPY_NONE;
+    if (function->type != ZEND_INTERNAL_FUNCTION) {
+        /* Without a declared parameter there is no slot to read argument 1 from. */
+        return function->common.num_args > 0 && zend_string_equals_literal_ci(name, "stripslashes_deep")
+            ? HOOKPHUZZ_COPY_STRIPSLASHES_DEEP : HOOKPHUZZ_COPY_NONE;
+    }
+    if (zend_string_equals_literal(name, "array_map")) return HOOKPHUZZ_COPY_ARRAY_MAP;
+    if (zend_string_equals_literal(name, "array_filter")) return HOOKPHUZZ_COPY_ARRAY_FILTER;
+    if (zend_string_equals_literal(name, "array_merge")) return HOOKPHUZZ_COPY_ARRAY_MERGE;
+    return HOOKPHUZZ_COPY_NONE;
+}
+
+static zend_bool hookphuzz_is_method_of(const zend_execute_data *frame, const char *class_name)
+{
+    return frame != NULL && frame->func != NULL && frame->func->common.scope != NULL
+        && strcmp(ZSTR_VAL(frame->func->common.scope->name), class_name) == 0;
+}
+
+/* WordPress fills WP_REST_Request with wp_unslash($_GET) and wp_unslash($_POST).
+ * Those reads are reported as REST; as GET or POST the REST exporter would drop them. */
+static zend_bool hookphuzz_called_by_rest_server(const zend_execute_data *call)
+{
+    const zend_execute_data *unslash = call->prev_execute_data;
+
+    if (unslash == NULL || unslash->func == NULL || unslash->func->common.scope != NULL
+        || unslash->func->common.function_name == NULL
+        || !zend_string_equals_literal_ci(unslash->func->common.function_name, "wp_unslash")) return 0;
+    return hookphuzz_is_method_of(unslash->prev_execute_data, "WP_REST_Server");
+}
+
+static zend_bool hookphuzz_is_request_source(hookphuzz_source source)
+{
+    return source == HOOKPHUZZ_SOURCE_GET || source == HOOKPHUZZ_SOURCE_POST || source == HOOKPHUZZ_SOURCE_REQUEST;
+}
+
+/* Not limited to a callback: plugins also copy input in constructors, before it runs. */
+static void hookphuzz_copy_end_handler(zend_execute_data *call, zval *retval)
+{
+    hookphuzz_copy_function function;
+    hookphuzz_provenance origin = {0}, other = {0};
+    uint32_t arg_count = ZEND_CALL_NUM_ARGS(call), input_arg = 1, budget = HOOKPHUZZ_VALUE_MATCH_BUDGET, index;
+    zend_bool deep;
+
+    if (!HOOKPHUZZ_PHASE5_G(artifact_enabled) || retval == NULL || arg_count == 0
+        || HOOKPHUZZ_G(request_copy_count) == HOOKPHUZZ_MAX_REQUEST_COPIES) return;
+    ZVAL_DEREF(retval);
+    if (Z_TYPE_P(retval) != IS_ARRAY || !Z_REFCOUNTED_P(retval)) return;
+    function = hookphuzz_copy_function_for(call->func);
+    switch (function) {
+        case HOOKPHUZZ_COPY_NONE:
+            return;
+        case HOOKPHUZZ_COPY_STRIPSLASHES_DEEP:
+            if (hookphuzz_called_by_rest_server(call)) return;
+            /* PHP stores arguments beyond the declared ones elsewhere in a user frame. */
+            if (arg_count > call->func->common.num_args) arg_count = call->func->common.num_args;
+            break;
+        case HOOKPHUZZ_COPY_ARRAY_MAP:
+            if (arg_count != 2) return;
+            input_arg = 2;
+            break;
+        case HOOKPHUZZ_COPY_ARRAY_FILTER:
+            break;
+        case HOOKPHUZZ_COPY_ARRAY_MERGE:
+            /* parse_body_params() merges a PUT body with the empty $_POST: also REST input. */
+            if (hookphuzz_is_method_of(call->prev_execute_data, "WP_REST_Request")) return;
+            input_arg = arg_count; /* later arrays overwrite earlier ones */
+            break;
+    }
+    /* The function can return an argument itself, such as the defaults merged with an empty $_POST. */
+    for (index = 1; index <= arg_count; index++) {
+        zval *argument = ZEND_CALL_ARG(call, index);
+        ZVAL_DEREF(argument);
+        if (Z_TYPE_P(argument) == IS_ARRAY && Z_ARRVAL_P(argument) == Z_ARRVAL_P(retval)) return;
+    }
+    if (!hookphuzz_locate_request_array(ZEND_CALL_ARG(call, input_arg), &origin, &deep, &budget)) return;
+    if (function == HOOKPHUZZ_COPY_ARRAY_MERGE && origin.depth == 0 && hookphuzz_is_request_source(origin.source)) {
+        for (index = 1; index < arg_count; index++) {
+            if (hookphuzz_request_array(ZEND_CALL_ARG(call, index), NULL, &other) && other.depth == 0
+                && other.source != origin.source && hookphuzz_is_request_source(other.source)) {
+                origin.source = HOOKPHUZZ_SOURCE_REQUEST;
+                break;
+            }
+        }
+    }
+    hookphuzz_remember_request_copy(retval, &origin, deep && function == HOOKPHUZZ_COPY_STRIPSLASHES_DEEP, &budget);
+    hookphuzz_release_path(origin.path, origin.depth);
 }
 
 static int hookphuzz_fe_reset_r_handler(zend_execute_data *execute_data)
 {
     const zend_op *opline = execute_data->opline;
     hookphuzz_provenance *provenance;
-    hookphuzz_source source;
+    hookphuzz_provenance identity = {0};
 
     if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
     provenance = hookphuzz_find_operand_provenance(execute_data, opline->op1_type, &opline->op1);
-    if (opline->result_type == IS_VAR && hookphuzz_superglobal_identity(
-            hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1), provenance, &source)) {
-        hookphuzz_set_provenance_for_result(execute_data, opline->result.var, source, NULL, 0);
+    if (opline->result_type == IS_VAR && hookphuzz_request_array(
+            hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1), provenance, &identity)) {
+        hookphuzz_set_provenance_for_result(execute_data, opline->result.var, identity.source,
+            hookphuzz_copy_path(identity.path, identity.depth), identity.depth);
     } else if (provenance != NULL && opline->result_type == IS_VAR) {
         hookphuzz_set_provenance_for_result(execute_data, opline->result.var, provenance->source,
             hookphuzz_copy_path(provenance->path, provenance->depth), provenance->depth);
@@ -1674,6 +1960,7 @@ static int hookphuzz_assign_dim_handler(zend_execute_data *execute_data)
     zval *container;
     zval *key;
     hookphuzz_provenance *provenance;
+    hookphuzz_provenance identity = {0};
     const zend_op *data_opline = opline + 1;
 
     if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
@@ -1683,6 +1970,16 @@ static int hookphuzz_assign_dim_handler(zend_execute_data *execute_data)
     if (container == NULL || key == NULL) return ZEND_USER_OPCODE_DISPATCH;
     while (Z_TYPE_P(container) == IS_REFERENCE) container = Z_REFVAL_P(container);
     if (Z_TYPE_P(container) != IS_ARRAY) return ZEND_USER_OPCODE_DISPATCH;
+    if (opline->op1_type == IS_CV && GC_REFCOUNT(Z_ARRVAL_P(container)) > 1) {
+        zend_bool input = hookphuzz_find_provenance(execute_data, opline->op1.var) != NULL
+            || hookphuzz_request_array(container, NULL, &identity);
+        /* PHP separates a shared array first thing in this opcode, so do it here to reach the array that is
+         * written. Marks at its new address were left by a freed array. Only input gets a mark: marks outlive
+         * the array, and one on a copy of, say, a literal would show on whatever reuses the address. */
+        SEPARATE_ARRAY(container);
+        hookphuzz_clear_element_provenance(Z_ARRVAL_P(container), NULL);
+        if (!input) return ZEND_USER_OPCODE_DISPATCH;
+    }
     provenance = hookphuzz_find_operand_provenance(execute_data, data_opline->op1_type, &data_opline->op1);
     if (provenance != NULL) {
         hookphuzz_set_element_provenance(Z_ARRVAL_P(container), key, provenance->source,
@@ -1731,7 +2028,7 @@ static int hookphuzz_fetch_dim_handler(zend_execute_data *execute_data, const ch
         return ZEND_USER_OPCODE_DISPATCH;
     }
     provenance = hookphuzz_find_provenance(execute_data, opline->op1.var);
-    if (hookphuzz_superglobal_identity(container, provenance, &identity.source)) provenance = &identity;
+    if (hookphuzz_request_array(container, provenance, &identity)) provenance = &identity;
     if (provenance == NULL) {
         hookphuzz_clear_provenance_for_opline_result(execute_data, opline);
         return ZEND_USER_OPCODE_DISPATCH;
@@ -1770,8 +2067,8 @@ static int hookphuzz_isempty_dim_obj_handler(zend_execute_data *execute_data)
     }
     /* A CV is matched by address only: OPcache reuses slots, so its mark may be stale. */
     if (opline->op1_type != IS_CV) provenance = hookphuzz_find_provenance(execute_data, opline->op1.var);
-    if (hookphuzz_superglobal_identity(hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1),
-            provenance, &identity.source)) provenance = &identity;
+    if (hookphuzz_request_array(hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1),
+            provenance, &identity)) provenance = &identity;
     if (provenance == NULL) return ZEND_USER_OPCODE_DISPATCH;
     key = zend_get_zval_ptr(opline, opline->op2_type, &opline->op2, execute_data);
     if (key == NULL || (Z_TYPE_P(key) != IS_STRING && Z_TYPE_P(key) != IS_LONG)) return ZEND_USER_OPCODE_DISPATCH;
@@ -1795,6 +2092,12 @@ static void hookphuzz_frame_end_handler(zend_execute_data *execute_data, zval *r
     hookphuzz_context_end(execute_data);
 }
 
+static void hookphuzz_stripslashes_end_handler(zend_execute_data *execute_data, zval *retval)
+{
+    hookphuzz_copy_end_handler(execute_data, retval);
+    hookphuzz_frame_end_handler(execute_data, retval);
+}
+
 static void hookphuzz_frame_begin_handler(zend_execute_data *execute_data)
 {
     hookphuzz_context_begin(execute_data);
@@ -1813,6 +2116,8 @@ static zend_observer_fcall_handlers hookphuzz_observer_init(zend_execute_data *e
          * name; the end handler itself returns at once without a callback context. */
         if (hookphuzz_guard_function_for(execute_data->func) != NULL) {
             handlers.end = hookphuzz_function_guard_end_handler;
+        } else if (hookphuzz_copy_function_for(execute_data->func) != HOOKPHUZZ_COPY_NONE) {
+            handlers.end = hookphuzz_copy_end_handler;
         }
         return handlers;
     }
@@ -1823,6 +2128,10 @@ static zend_observer_fcall_handlers hookphuzz_observer_init(zend_execute_data *e
     if (observe) {
         handlers.begin = hookphuzz_frame_begin_handler;
         handlers.end = hookphuzz_frame_end_handler;
+    }
+    /* Also when first called outside a callback, for the same reason as above. */
+    if (hookphuzz_copy_function_for(execute_data->func) != HOOKPHUZZ_COPY_NONE) {
+        handlers.end = hookphuzz_stripslashes_end_handler;
     }
     return handlers;
 }
@@ -2454,6 +2763,8 @@ PHP_RINIT_FUNCTION(hookphuzz_opcode)
     HOOKPHUZZ_PHASE5_G(provenance) = NULL;
     HOOKPHUZZ_PHASE5_G(element_provenance_count) = 0;
     HOOKPHUZZ_PHASE5_G(element_provenance) = NULL;
+    HOOKPHUZZ_G(request_copy_count) = 0;
+    HOOKPHUZZ_G(request_copy_bytes) = 0;
     HOOKPHUZZ_PHASE5_G(request_id) = NULL;
     HOOKPHUZZ_PHASE5_G(request_method) = NULL;
     HOOKPHUZZ_PHASE5_G(request_uri) = NULL;
@@ -2496,6 +2807,8 @@ PHP_RINIT_FUNCTION(hookphuzz_opcode)
 
 PHP_RSHUTDOWN_FUNCTION(hookphuzz_opcode)
 {
+    /* First, so that the trace can use their memory; events own their paths and need no copy. */
+    hookphuzz_release_request_copies();
     if (HOOKPHUZZ_PHASE5_G(artifact_enabled) && !HOOKPHUZZ_PHASE5_G(artifact_flushed)) hookphuzz_flush_artifact();
     hookphuzz_release_events();
     hookphuzz_release_comparison_events();

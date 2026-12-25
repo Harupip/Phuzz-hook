@@ -86,7 +86,8 @@ class CmpLogExtensionContractTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
 class BoolNotRuntimeTests(unittest.TestCase):
-    def run_fixture(self, params, opcache=False, fixture=FIXTURE_SOURCE, callback="hookphuzz_cmplog_fixture"):
+    def run_fixture(self, params, opcache=False, fixture=FIXTURE_SOURCE, callback="hookphuzz_cmplog_fixture",
+                    libc_malloc=False):
         container = os.environ["HOOKPHUZZ_OPCODE_TEST_CONTAINER"]
         extension = os.environ.get("HOOKPHUZZ_OPCODE_TEST_EXTENSION", "hookphuzz_opcode")
         request_id = "bool-not-test-" + uuid.uuid4().hex
@@ -102,7 +103,8 @@ class BoolNotRuntimeTests(unittest.TestCase):
                         "-d", "opcache.file_update_protection=0"] if opcache else [])
             result = subprocess.run([
                 "docker", "exec", "-i", "-e", "HTTP_X_FUZZER_COVID=" + request_id,
-                "-e", "HOOKPHUZZ_TEST_PARAMS=" + json.dumps(params), container,
+                "-e", "HOOKPHUZZ_TEST_PARAMS=" + json.dumps(params),
+                *(["-e", "USE_ZEND_ALLOC=0", "-e", "MALLOC_PERTURB_=85"] if libc_malloc else []), container,
                 "php", "-n", *options, "-d", "extension=" + extension,
                 "-d", "hookphuzz_opcode.target_callbacks=" + callback,
                 *([script_path] if opcache else []),
@@ -182,6 +184,7 @@ FUNCTION_GUARD_CALLBACK = "hookphuzz_function_guard_fixture"
 NAMESPACED_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-function-guard-namespaced-fixture.php"
 NAMESPACED_CALLBACK = "HP\\hookphuzz_function_guard_ns_fixture"
 SUPERGLOBAL_IDENTITY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-superglobal-identity-fixture.php"
+COPIED_REQUEST_ARRAY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-copied-request-array-fixture.php"
 
 
 @unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
@@ -414,6 +417,220 @@ class SuperglobalIdentityRuntimeTests(unittest.TestCase):
         self.assert_reads({"case": "hp_request", "get": {"action": "a"},
                            "post": {"r_helper": "1", "r_direct": "1"}},
                           {("REQUEST", "r_helper", "read"), ("REQUEST", "r_direct", "read")})
+
+
+COPY_INPUT = {
+    "case": "hp_positive", "get": {"g": "1"}, "cookie": {"k_isset": "1"},
+    "post": {"u_read": "1", "u_isset": "1", "u_coalesce": "1", "u_empty": "1", "u_helper": "1", "u_prop": "1",
+             "m_isset": "1", "f_isset": "1", "c_chain": "1", "r_isset": "1", "e_isset": "1",
+             "rows": {"leaf": "1", "s_isset": "1", "s_chain": "1"}},
+}
+
+
+@unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
+class CopiedRequestArrayRuntimeTests(unittest.TestCase):
+    """A request array copied by a known function, such as wp_unslash($_POST), is still request input."""
+
+    run_fixture = BoolNotRuntimeTests.run_fixture
+    reads = SuperglobalIdentityRuntimeTests.reads
+    assert_reads = SuperglobalIdentityRuntimeTests.assert_reads
+
+    def run_identity_fixture(self, params, opcache):
+        _, artifact = self.run_fixture(params, opcache, COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+        return artifact
+
+    def test_copies_made_by_known_functions_are_still_request_input(self):
+        # wp_unslash($_POST) is how WordPress plugins read input; losing it hides real parameters.
+        self.assert_reads(COPY_INPUT, {
+            ("POST", "u_read", "read"), ("POST", "u_isset", "isset"), ("POST", "u_coalesce", "null_coalesce"),
+            ("POST", "u_empty", "empty"), ("POST", "u_unsent", "isset"), ("POST", "u_helper", "read"),
+            ("POST", "rows.leaf", "read"), ("POST", "u_prop", "isset"), ("POST", "m_isset", "isset"),
+            ("POST", "f_isset", "isset"), ("POST", "a_default", "isset"), ("POST", "c_chain", "isset"),
+            ("POST", "rows", "read"), ("POST", "rows.s_isset", "isset"), ("POST", "rows.s_chain", "isset"),
+            ("COOKIE", "k_isset", "isset"), ("REQUEST", "r_isset", "isset"), ("POST", "e_isset", "isset"),
+        })
+
+    def test_other_arrays_are_not_reported_as_copies(self):
+        # A false parameter costs probes and versions.
+        self.assert_reads({"case": "hp_negative", "post": {"real": "1"}}, set())
+
+    def test_known_limit_isset_on_a_copy_the_plugin_wrote_to_is_missed(self):
+        # PHP gives the written copy a new address. The correct result is {("POST", "after_write", "isset")}.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                reads = self.reads(self.run_identity_fixture({"case": "hp_modified_copy", "post": {"k": "1"}}, opcache))
+                self.assertEqual(reads, set(), "Known limit, not correct behaviour: a copy is lost once the plugin "
+                                 "writes to it. If POST after_write is reported now, the extension improved: expect it here.")
+
+    def test_a_copy_does_not_take_over_marks_of_a_freed_array(self):
+        # The plugin reads these from $_POST; a GET label would send the probe to the wrong place.
+        params = {"get": {"id": "g", "page": "2"}, "post": {"id": "p", "a": "1"}}
+        built = {("GET", "id", "read"), ("GET", "page", "read")}
+        for case, read in (("hp_stale_filter", ("POST", "id", "read")), ("hp_stale_map", ("POST", "id", "read")),
+                           ("hp_stale_unslash", ("POST", "page", "null_coalesce"))):
+            with self.subTest(case=case):
+                self.assert_reads({"case": case, **params}, built | {read})
+
+    def test_plugin_array_does_not_take_over_marks_of_a_freed_array(self):
+        # hp_read() gets a database row. The set cannot tell a second GET id read apart, so look at the function.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                artifact = self.run_identity_fixture({"case": "hp_stale_plugin_array", "get": {"id": "g"}}, opcache)
+                self.assertEqual([(e["source"], e["path"], e["function"]) for e in artifact["events"]
+                                  if e["callback_context"]["attributed"]], [("GET", ["id"], "hp_build_args_once")])
+
+    def test_first_write_to_a_shared_array_does_not_pick_up_marks_of_a_freed_array(self):
+        # Rows are often built as $row = $defaults; $row['id'] = ...; nothing here reads $_GET['id'].
+        params = {"get": {"id": "g", "page": "2"}, "post": {"id": "p", "a": "1"}}
+        for case, expected in (("hp_first_write_constant", set()), ("hp_first_write_post", {("POST", "id")}),
+                               ("hp_first_write_alias", {("POST", "id")})):
+            for opcache in (False, True):
+                with self.subTest(case=case, opcache=opcache):
+                    artifact = self.run_identity_fixture({"case": case, **params}, opcache)
+                    self.assertEqual({(e["source"], ".".join(e["path"])) for e in artifact["events"]
+                                      if e["function"] == case}, expected)
+                    self.assertNotIn("GET", {e["source"] for e in artifact.get("comparison_events", [])})
+
+    def test_nested_calls_do_not_read_a_freed_callback_context(self):
+        # The table of callback frames grows on every nested call. Zend's allocator hides a read of the old
+        # table; here libc overwrites memory when it is freed.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                output, artifact = self.run_fixture({"case": "hp_nested_calls", "post": {"deep": "1"}}, opcache,
+                                                    COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK, libc_malloc=True)
+                self.assertEqual(output, "1")
+                contexts = [e["callback_context"] for e in artifact["events"] if e["path"] == ["deep"]]
+                self.assertEqual([(c["root_callback"], c["current_function"], c["depth"]) for c in contexts],
+                                 [(IDENTITY_CALLBACK, "hp_depth", 22)])
+
+    def test_copies_of_request_are_reported_as_post_when_get_is_empty(self):
+        # WordPress builds $_REQUEST with array_merge(), which returns $_POST itself when $_GET is empty.
+        self.assert_reads({"case": "hp_request", "post": {"q_whole": "1", "rows": {"s": "1"}}},
+                          {("POST", "q_whole", "isset"), ("REQUEST", "rows", "read"), ("POST", "rows.s", "isset")})
+
+    def test_copies_of_a_merged_request_are_reported_as_request(self):
+        # Now $_REQUEST is an array of its own, but its rows are still the array inside $_POST.
+        self.assert_reads({"case": "hp_request", "get": {"g": "1"}, "post": {"q_whole": "1", "rows": {"s": "1"}}},
+                          {("REQUEST", "q_whole", "isset"), ("REQUEST", "rows", "read"), ("POST", "rows.s", "isset")})
+
+    def test_empty_post_copy_is_followed_but_defaults_are_not(self):
+        # array_merge($defaults, []) returns $defaults itself.
+        self.assert_reads({"case": "hp_empty_post"}, {("POST", "u_blank", "isset")})
+
+    def test_plugin_changes_to_a_copy_keep_php_semantics(self):
+        # The extension holds a reference to the copy; the plugin must not notice. The third array is written
+        # through a reference, which must still reach the plugin's variable.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                output, _ = self.run_fixture({"case": "hp_write", "post": {"x": "1", "k": "1"}}, opcache,
+                                             COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+                self.assertEqual(output, [{"x": "2!", "k": "1!"}, {"x": "1", "k": "1"}, {"x": "1", "k": "r"}])
+
+    def test_objects_in_a_result_are_destroyed_on_time(self):
+        # Plugins release locks and files in destructors.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                output, _ = self.run_fixture({"case": "hp_destructor", "post": {"a": "1", "b": "2"}}, opcache,
+                                             COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+                self.assertEqual(output, ["d1", "d2", "after"])
+
+    def test_references_and_resources_in_a_result_are_not_held(self):
+        # A held reference would leak a write into the plugin's other array; a held file would keep its lock.
+        for opcache in (False, True):
+            for case, expected in (("hp_reference", "1"), ("hp_resource", 0)):
+                with self.subTest(opcache=opcache, case=case):
+                    output, _ = self.run_fixture({"case": case, "post": {"k": "1"}}, opcache,
+                                                 COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+                    self.assertEqual(output, expected)
+
+    def test_nested_references_and_objects_in_a_result_are_not_held(self):
+        # "deep" and "long" lie past the depth and element limits: what was not checked must not be held.
+        for opcache in (False, True):
+            for case, expected in (("hp_nested_reference", "1"),
+                                   ("hp_nested_destructors", ["dnested", "ddeep", "dlong", "after"])):
+                with self.subTest(opcache=opcache, case=case):
+                    output, _ = self.run_fixture({"case": case, "post": {"rows": {"k": "1"}}}, opcache,
+                                                 COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+                    self.assertEqual(output, expected)
+
+    def test_unslashing_a_mixed_copy_does_not_turn_plugin_arrays_into_input(self):
+        # Reading "styles" is real: the request can override that default. Its default content is not input.
+        self.assert_reads({"case": "hp_unslashed_options", "post": {"real": "1"}}, {("POST", "styles", "read")})
+
+    def test_value_written_into_a_copy_keeps_its_own_source(self):
+        # A POST label here would send the branch hint to a parameter the plugin never reads.
+        params = {"case": "hp_overwrite", "get": {"c_id": "7", "a_id": "7", "r_id": "7"},
+                  "post": {"c_id": "9", "a_id": "9", "k": "1", "rows": {"r_id": "9"}}}
+        self.assert_reads(params, {("GET", "c_id", "read"), ("GET", "a_id", "read"), ("GET", "r_id", "read"),
+                                   ("POST", "rows", "read")})
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                artifact = self.run_identity_fixture(params, opcache)
+                self.assertEqual({(e["source"], ".".join(e["path"]), e["comparison_value"])
+                                  for e in artifact["comparison_events"]},
+                                 {("GET", "c_id", "zz"), ("GET", "a_id", "zz"), ("GET", "r_id", "zz")})
+
+    def test_large_copies_do_not_exhaust_memory(self):
+        # Holding every copy of a 5 MB upload would kill a request that plain PHP serves.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                output, artifact = self.run_fixture({"case": "hp_large", "post": {"l_small": "1"}}, opcache,
+                                                    COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+                self.assertEqual(output, 40 * 5 * 1024 * 1024)
+                self.assertEqual(self.reads(artifact), {("POST", "content", "read"), ("POST", "l_small", "isset")})
+
+    def test_nested_rows_count_towards_the_memory_limit(self):
+        # Short rows have few string bytes, but each row is an array of about 380 bytes.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                held, artifact = self.run_fixture({"case": "hp_held_rows"}, opcache,
+                                                  COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+                self.assertLess(held, 9 * 1024 * 1024)
+                self.assertEqual(self.reads(artifact), {("POST", "first", "isset")})
+
+    def test_copies_are_released_before_the_trace_is_written(self):
+        # A request close to its memory limit must not lose the trace because copies are still held.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                self.assertEqual(self.reads(self.run_identity_fixture(
+                    {"case": "hp_tight_shutdown", "get": {"g": "1"}, "post": {"a": "1"}}, opcache)),
+                    {("GET", "g", "read")})
+
+    def test_method_named_like_a_known_function_is_not_followed(self):
+        self.assert_reads({"case": "hp_methods", "post": {"real": "1"}}, set())
+
+    def test_merging_cookies_with_post_keeps_the_last_source(self):
+        # $_REQUEST does not carry cookies here, so REQUEST would name a parameter that cannot reach the code.
+        self.assert_reads({"case": "hp_cookie_merge", "post": {"p": "1"}, "cookie": {"c": "1"}},
+                          {("POST", "post_last", "isset"), ("COOKIE", "cookie_last", "isset")})
+
+    def test_rows_of_a_copied_nested_array_keep_their_path(self):
+        self.assert_reads({"case": "hp_nested", "post": {"list": [{"leaf": "1"}]}},
+                          {("POST", "list", "read"), ("POST", "list.0.leaf", "read")})
+
+    def test_rest_parameters_are_still_reported_as_rest(self):
+        # The REST exporter reads only REST events; relabelling them as GET/POST would hide every parameter.
+        params = {"case": "hp_rest", "get": {"id": "1"}, "post": {"body": "2"}}
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                artifact = self.run_identity_fixture(params, opcache)
+                self.assertEqual({(e["bucket"], e["parameter"]) for e in artifact["rest_parameter_events"]},
+                                 {("GET", "id"), ("POST", "body")})
+                self.assertEqual({source for source, _, _ in self.reads(artifact)}, {"REST"})
+
+    def test_rest_form_body_of_a_put_request_is_still_reported_as_rest(self):
+        # WP_REST_Request merges the parsed body with the empty $_POST; that result is not a copy of $_POST.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                output, artifact = self.run_fixture({"case": "hp_rest_put"}, opcache,
+                                                    COPIED_REQUEST_ARRAY_FIXTURE, IDENTITY_CALLBACK)
+                self.assertEqual(output, ["5", "a"])
+                self.assertEqual({(e["bucket"], e["parameter"]) for e in artifact["rest_parameter_events"]},
+                                 {("POST", "id"), ("POST", "name")})
+
+    def test_many_copies_stay_bounded(self):
+        # n_last is read from the 100th copy: past the limit nothing is remembered.
+        self.assert_reads({"case": "hp_many", "post": {"n_first": "1", "n_last": "1"}}, {("POST", "n_first", "isset")})
 
 
 if __name__ == "__main__":

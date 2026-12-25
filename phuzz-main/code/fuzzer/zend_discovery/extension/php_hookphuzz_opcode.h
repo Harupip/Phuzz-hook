@@ -4,7 +4,7 @@
 extern zend_module_entry hookphuzz_opcode_module_entry;
 #define phpext_hookphuzz_opcode_ptr &hookphuzz_opcode_module_entry
 
-#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.10.0"
+#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.11.0"
 #define HOOKPHUZZ_OPCODE_MAX_EVENTS 65536
 #define HOOKPHUZZ_CMPLOG_MAX_EVENTS 1024
 #define HOOKPHUZZ_CMPLOG_MAX_VALUE_BYTES 256
@@ -12,6 +12,8 @@ extern zend_module_entry hookphuzz_opcode_module_entry;
 #define HOOKPHUZZ_MAX_TARGETS 512
 #define HOOKPHUZZ_MAX_CALLBACK_BYTES 255
 #define HOOKPHUZZ_OPCODE_PHASE5_MAX_EVENTS HOOKPHUZZ_OPCODE_MAX_EVENTS
+#define HOOKPHUZZ_MAX_REQUEST_COPIES 64
+#define HOOKPHUZZ_MAX_REQUEST_COPY_BYTES (8 * 1024 * 1024)
 
 typedef enum {
     HOOKPHUZZ_SOURCE_GET,
@@ -44,6 +46,15 @@ typedef struct _hookphuzz_element_provenance {
     uint32_t depth;
     hookphuzz_path_key *path;
 } hookphuzz_element_provenance;
+
+/* The result of a known copying function called on a request array. */
+typedef struct _hookphuzz_request_copy {
+    zend_array *array;            /* one reference is held until request shutdown */
+    hookphuzz_source source;
+    uint32_t depth;
+    hookphuzz_path_key *path;
+    zend_bool deep;               /* stripslashes_deep of input only: nested arrays are request input too */
+} hookphuzz_request_copy;
 
 typedef struct _hookphuzz_event {
     hookphuzz_source source;
@@ -112,6 +123,9 @@ ZEND_BEGIN_MODULE_GLOBALS(hookphuzz_opcode)
     hookphuzz_provenance *provenance;
     uint32_t element_provenance_count;
     hookphuzz_element_provenance *element_provenance;
+    uint32_t request_copy_count;
+    size_t request_copy_bytes;
+    hookphuzz_request_copy request_copies[HOOKPHUZZ_MAX_REQUEST_COPIES];
     zend_string *request_id;
     zend_string *request_method;
     zend_string *request_uri;

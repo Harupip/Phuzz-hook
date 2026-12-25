@@ -201,17 +201,19 @@ Dấu vết đi theo phép gán, `foreach`, `??`, ép kiểu và `return`.
 
 ### Chỗ bị sót
 
-Từ extension 0.10.0 (2026-12-24), Zend còn nhận ra chính mảng `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE` khi nó nằm trong biến khác. Các dòng dưới đã chạy fixture trên cả hai bản, tắt và bật OPcache.
+Từ extension 0.10.0 (2026-12-24), Zend còn nhận ra chính mảng `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE` khi nó nằm trong biến khác. Từ 0.11.0 (2026-12-25), Zend nhận ra cả bản chép do `stripslashes_deep` (`wp_unslash` gọi hàm này), `array_map`, `array_filter` và `array_merge` tạo ra. Các dòng dưới đã chạy fixture trên các bản, tắt và bật OPcache.
 
-| Code | 0.9.0 | 0.10.0 |
-| --- | --- | --- |
-| Helper tự đọc `$_POST['x']` | Có | Có |
-| `helper($_POST)`, bên trong đọc `$d['x']` | Không | Có |
-| `$this->d = $_POST`, sau đó đọc `$this->d['x']` | Không | Có |
-| `$d = $_POST; isset($d['x'])` | Không | Có |
-| `$d = wp_unslash($_POST); $d['x']` | Chỉ khi bật OPcache | Chỉ khi bật OPcache: mảng đã bị copy, bắt được nhờ ô nhớ tình cờ được dùng lại nên không chắc chắn |
-| `helper($_POST['rows'])`, bên trong đọc `$d['id']` | Không | Không: mảng con |
-| `$_POST['x'] ?? ''` | Chỉ có trong trace | Có, từ bản sửa Python ngày 2026-12-25 (trước đó chỉ có trong trace) |
+| Code | 0.9.0 | 0.10.0 | 0.11.0 |
+| --- | --- | --- | --- |
+| Helper tự đọc `$_POST['x']` | Có | Có | Có |
+| `helper($_POST)`, bên trong đọc `$d['x']` | Không | Có | Có |
+| `$this->d = $_POST`, sau đó đọc `$this->d['x']` | Không | Có | Có |
+| `$d = $_POST; isset($d['x'])` | Không | Có | Có |
+| `$d = wp_unslash($_POST); $d['x']` | Không chắc chắn, chỉ khi bật OPcache | Chỉ khi bật OPcache: mảng đã bị copy, bắt được nhờ ô nhớ tình cờ được dùng lại nên không chắc chắn | Có |
+| `$d = wp_unslash($_POST); isset($d['x'])` | Không | Không | Có |
+| `helper($_POST['rows'])`, bên trong đọc `$d['id']` | Không | Không: mảng con | Không |
+| `helper(wp_unslash($_POST['rows']))`, bên trong đọc `$d['id']` | Không | Không | Có: mảng con đã chép qua hàm |
+| `$_POST['x'] ?? ''` | Chỉ có trong trace | Có, từ bản sửa Python ngày 2026-12-25 (trước đó chỉ có trong trace) | Có |
 
 Vì vậy param ở cột "Chỉ static" vẫn có thể đã được plugin đọc, chỉ là Zend không theo được dấu vết.
 
@@ -232,7 +234,9 @@ $d ───────┼──> HashTable 0x7f…
 $this->d ─┘
 ```
 
-Mỗi lần code đọc, `isset`, `empty` hoặc `foreach` một mảng, extension so địa chỉ của nó với bốn mảng request đang sống. Trùng thì ghi như đọc thẳng `$_POST['x']`; không trùng thì dùng cách theo dấu ở trên. Địa chỉ không được lưu lại.
+Mỗi lần code đọc, `isset`, `empty` hoặc `foreach` một mảng, extension so địa chỉ của nó với bốn mảng request đang sống. Trùng thì ghi như đọc thẳng `$_POST['x']`; không trùng thì dùng cách theo dấu ở trên. Địa chỉ của bốn mảng này không được lưu lại.
+
+Từ 0.11.0, extension còn so với các bản chép đã nhớ trong request (tối đa 64). Nó giữ một tham chiếu tới mỗi bản chép cho đến hết request, nên PHP không dùng lại địa chỉ đó cho mảng khác. Giới hạn: [bản thiết kế](../superpowers/specs/2026-12-25-zend-copied-request-arrays-design.md#giới-hạn).
 
 Bản 0.10.0 cũng bớt ghi nhầm: ở trang chủ WordPress, 29 trong 236 event của bản cũ là sai (ví dụ khóa cache `options.notoptions`) và đã hết. Ghi nhầm vẫn còn và **thường gặp khi bật OPcache**: sau `trim($_POST['a'])`, đoạn `$o = get_option('x'); $o['k']` có thể bị ghi thành param `k`. Bản cũ cũng vậy; bản mới có thêm trường hợp đọc input qua helper hoặc thuộc tính. Giới hạn đầy đủ: [bản thiết kế](../superpowers/specs/2026-12-24-zend-superglobal-identity-design.md#sửa-khi-thực-hiện).
 
