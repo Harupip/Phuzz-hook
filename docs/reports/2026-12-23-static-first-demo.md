@@ -211,9 +211,11 @@ Từ extension 0.10.0 (2026-12-24), Zend còn nhận ra chính mảng `$_GET`, `
 | `$d = $_POST; isset($d['x'])` | Không | Có | Có |
 | `$d = wp_unslash($_POST); $d['x']` | Không chắc chắn, chỉ khi bật OPcache | Chỉ khi bật OPcache: mảng đã bị copy, bắt được nhờ ô nhớ tình cờ được dùng lại nên không chắc chắn | Có |
 | `$d = wp_unslash($_POST); isset($d['x'])` | Không | Không | Có |
-| `helper($_POST['rows'])`, bên trong đọc `$d['id']` | Không | Không: mảng con | Không |
+| `helper($_POST['rows'])`, bên trong đọc `$d['id']` | Không | Không: mảng con | Không; có từ 0.14.0 |
 | `helper(wp_unslash($_POST['rows']))`, bên trong đọc `$d['id']` | Không | Không | Có: mảng con đã chép qua hàm |
 | `$_POST['x'] ?? ''` | Chỉ có trong trace | Có, từ bản sửa Python ngày 2026-12-25 (trước đó chỉ có trong trace) | Có |
+
+Từ 0.13.0 (2026-12-28), `array_key_exists('x', $_POST)` và `['x' => $v] = $_POST` cũng được ghi; các bản trước bỏ sót. Từ 0.14.0 (2026-12-28), key của mảng con cũng được ghi khi mảng con nằm trong biến, thuộc tính, helper hoặc do hàm trả về.
 
 Từ 0.12.0 (2026-12-26), `$json = $request->get_json_params(); isset($json['x'])` (và `empty`) cũng được ghi, cả với mảng của `get_body_params()`, `get_query_params()` và `get_params()`. Giới hạn: [online-linked-flow.md](../../phuzz-main/code/docs/guides/online-linked-flow.md).
 
@@ -258,3 +260,5 @@ Bản 0.10.0 cũng bớt ghi nhầm: ở trang chủ WordPress, 29 trong 236 eve
 - Phép đo không có uopz, Xdebug, pcov, OPcache và không có callback đích ở trang chủ, nên đây là chi phí riêng của extension, **không phải tốc độ fuzz thực tế**.
 - **Extension 0.10.0, đo ngày 2026-12-24** (15 lần mỗi bản, chạy xen kẽ): trang chủ từ 211 ms xuống 165 ms (nhanh hơn 22%). Riêng vòng lặp 300.000 lượt trên mảng thường thì chậm hơn: đọc từ 8,7 lên 16,8 ms, `isset` từ 5,8 lên 13,7 ms. Muốn nhanh hơn nữa thì đổi danh sách dò tuần tự sang bảng băm.
 - **Extension 0.12.0, đo ngày 2026-12-26** (25 lần mỗi bản, chạy xen kẽ): trang chủ (đang bật LearnPress) 277,7 ms với 0.11.0 và 280,0 ms với 0.12.0 (+0,8%), đều 508 event. Vòng lặp 300.000 lượt `isset` trên mảng thường: 10,1 lên 11,1 ms; khi hàm có 10 biến mang dấu: 9,8 lên 14,0 ms.
+- **Extension 0.13.0, đo ngày 2026-12-28** (9 lần mỗi bản, chạy xen kẽ, bật OPcache), vòng lặp 300.000 lượt trên mảng thường, so với 0.12.0: `array_key_exists` 3,5 lên 15,7 ms, tách mảng 8,7 lên 19,2 ms, `isset` 13,3 lên 14,6 ms. Chưa đo trang chủ.
+- **Extension 0.14.0, đo ngày 2026-12-28** (18 lần mỗi bản, chạy xen kẽ, đổi thứ tự mỗi vòng): trang chủ 166,2 ms với 0.13.0 và 165,7 ms với 0.14.0 (−0,3%, trong mức nhiễu). Bản đầu của 0.14.0 chậm hơn 5,9%; tra tên `$_GET`, `$_POST`… bằng hash tính sẵn đã bù lại. Vòng lặp 200.000 lượt `isset`: mảng riêng của plugin 8,0 xuống 5,5 ms; mảng dùng chung với biến khác 7,8 lên 12,3 / 25,9 / 82,0 ms khi `$_POST` có 5 / 30 / 300 field.
