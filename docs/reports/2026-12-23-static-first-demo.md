@@ -215,6 +215,8 @@ Từ extension 0.10.0 (2026-12-24), Zend còn nhận ra chính mảng `$_GET`, `
 | `helper(wp_unslash($_POST['rows']))`, bên trong đọc `$d['id']` | Không | Không | Có: mảng con đã chép qua hàm |
 | `$_POST['x'] ?? ''` | Chỉ có trong trace | Có, từ bản sửa Python ngày 2026-12-25 (trước đó chỉ có trong trace) | Có |
 
+Từ 0.12.0 (2026-12-26), `$json = $request->get_json_params(); isset($json['x'])` (và `empty`) cũng được ghi, cả với mảng của `get_body_params()`, `get_query_params()` và `get_params()`. Giới hạn: [online-linked-flow.md](../../phuzz-main/code/docs/guides/online-linked-flow.md).
+
 Vì vậy param ở cột "Chỉ static" vẫn có thể đã được plugin đọc, chỉ là Zend không theo được dấu vết.
 
 **Chạy thử plugin thật (2026-12-24, cùng tùy chọn, chỉ khác extension):**
@@ -255,3 +257,4 @@ Bản 0.10.0 cũng bớt ghi nhầm: ở trang chủ WordPress, 29 trong 236 eve
 - **Điểm chậm là cách tra cứu:** `hookphuzz_find_provenance` dò tuần tự danh sách biến mang dấu, nên càng nhiều biến càng chậm. Vòng lặp trên cố tình làm nặng, code plugin thường không đến mức đó.
 - Phép đo không có uopz, Xdebug, pcov, OPcache và không có callback đích ở trang chủ, nên đây là chi phí riêng của extension, **không phải tốc độ fuzz thực tế**.
 - **Extension 0.10.0, đo ngày 2026-12-24** (15 lần mỗi bản, chạy xen kẽ): trang chủ từ 211 ms xuống 165 ms (nhanh hơn 22%). Riêng vòng lặp 300.000 lượt trên mảng thường thì chậm hơn: đọc từ 8,7 lên 16,8 ms, `isset` từ 5,8 lên 13,7 ms. Muốn nhanh hơn nữa thì đổi danh sách dò tuần tự sang bảng băm.
+- **Extension 0.12.0, đo ngày 2026-12-26** (25 lần mỗi bản, chạy xen kẽ): trang chủ (đang bật LearnPress) 277,7 ms với 0.11.0 và 280,0 ms với 0.12.0 (+0,8%), đều 508 event. Vòng lặp 300.000 lượt `isset` trên mảng thường: 10,1 lên 11,1 ms; khi hàm có 10 biến mang dấu: 9,8 lên 14,0 ms.

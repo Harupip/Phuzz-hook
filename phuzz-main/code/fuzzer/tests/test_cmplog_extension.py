@@ -185,6 +185,7 @@ NAMESPACED_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-function-gua
 NAMESPACED_CALLBACK = "HP\\hookphuzz_function_guard_ns_fixture"
 SUPERGLOBAL_IDENTITY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-superglobal-identity-fixture.php"
 COPIED_REQUEST_ARRAY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-copied-request-array-fixture.php"
+REST_ARRAY_GUARD_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-rest-array-guard-fixture.php"
 
 
 @unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
@@ -631,6 +632,83 @@ class CopiedRequestArrayRuntimeTests(unittest.TestCase):
     def test_many_copies_stay_bounded(self):
         # n_last is read from the 100th copy: past the limit nothing is remembered.
         self.assert_reads({"case": "hp_many", "post": {"n_first": "1", "n_last": "1"}}, {("POST", "n_first", "isset")})
+
+
+@unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
+class RestArrayGuardRuntimeTests(unittest.TestCase):
+    """isset() and empty() on a variable holding a WP_REST_Request array name a REST parameter."""
+
+    run_fixture = BoolNotRuntimeTests.run_fixture
+    reads = SuperglobalIdentityRuntimeTests.reads
+    assert_reads = SuperglobalIdentityRuntimeTests.assert_reads
+
+    def run_identity_fixture(self, params, opcache):
+        _, artifact = self.run_fixture(params, opcache, REST_ARRAY_GUARD_FIXTURE, IDENTITY_CALLBACK)
+        return artifact
+
+    def assert_plugin_guards(self, params, expected):
+        # get_json_params() itself reads its bucket, so compare only the paths that name a key.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                reads = self.reads(self.run_identity_fixture(params, opcache))
+                self.assertEqual({row for row in reads if "." in row[1]}, expected)
+
+    def test_guards_on_each_request_array_name_its_place_in_the_request(self):
+        expected = {
+            ("REST", "JSON.j_isset", "isset"), ("REST", "JSON.j_empty", "empty"),
+            ("REST", "JSON.j_coalesce", "null_coalesce"),
+            ("REST", "POST.b_isset", "isset"), ("REST", "POST.b_empty", "empty"),
+            ("REST", "POST.b_coalesce", "null_coalesce"),
+            ("REST", "GET.q_isset", "isset"), ("REST", "GET.q_empty", "empty"),
+            ("REST", "GET.q_coalesce", "null_coalesce"),
+            ("REST", "JSON.w_isset", "isset"),
+        }
+        # The first request sends nothing: get_json_params() is null, get_query_params() is the empty $_GET
+        # itself (reported as GET, the REST exporter would drop it), and only the guards name the keys.
+        self.assert_plugin_guards({"case": "hr_guards"}, expected)
+        self.assert_plugin_guards({"case": "hr_guards", "params": {
+            "JSON": {"j_isset": "1", "j_empty": "1", "other": "1"}, "POST": {"b_isset": "1"}, "GET": {"q_empty": "1"},
+        }}, expected)
+
+    def test_get_params_guard_on_an_unsent_key_names_no_place(self):
+        # get_params() merges every place, so a key that was not sent can only be reported as ANY.
+        expected = {("REST", "ANY.a_isset", "isset"), ("REST", "ANY.a_empty", "empty"),
+                    ("REST", "ANY.a_coalesce", "null_coalesce")}
+        self.assert_plugin_guards({"case": "hr_all"}, expected)
+        self.assert_plugin_guards({"case": "hr_all", "params": {"GET": {"other": "1"}}}, expected)
+
+    def test_get_params_key_that_was_sent_keeps_its_place(self):
+        self.assert_plugin_guards(
+            {"case": "hr_all_written", "params": {"JSON": {"j_sent": "1"}, "GET": {"q_sent": "1"}}},
+            {("REST", "JSON.j_sent", "read"), ("REST", "GET.q_sent", "read")})
+
+    def test_guards_in_a_helper_that_receives_the_array_are_reported(self):
+        expected = {("REST", "ANY.h_isset", "isset"), ("REST", "ANY.h_empty", "empty"),
+                    ("REST", "ANY.h_coalesce", "null_coalesce"), ("REST", "ANY.h_deeper", "isset"),
+                    ("REST", "JSON.h_json", "isset")}
+        self.assert_plugin_guards({"case": "hr_helper"}, expected)
+        self.assert_plugin_guards({"case": "hr_helper", "params": {"JSON": {"o": "1"}, "GET": {"o": "1"}}}, expected)
+
+    def test_sent_keys_keep_their_place_when_a_helper_adds_a_key(self):
+        # PHP copies the shared array on that write. ANY for a sent form or JSON key would never become a parameter.
+        self.assert_plugin_guards(
+            {"case": "hr_converted", "params": {"JSON": {"v_sent": "1", "v_flag": "1"}}},
+            {("REST", "JSON.v_sent", "read"), ("REST", "ANY.v_own", "read"), ("REST", "ANY.v_unsent", "isset"),
+             ("REST", "JSON.v_flag", "empty")})
+
+    def test_guard_on_an_unsent_key_with_a_route_default_names_the_default(self):
+        # The probe selection relies on it: such a key was not sent, so it has to be tried.
+        self.assert_plugin_guards(
+            {"case": "hr_converted", "params": {"defaults": {"v_flag": "1"}, "JSON": {"v_sent": "1"}}},
+            {("REST", "JSON.v_sent", "read"), ("REST", "ANY.v_own", "read"), ("REST", "ANY.v_unsent", "isset"),
+             ("REST", "defaults.v_flag", "empty")})
+
+    def test_arrays_that_reuse_a_slot_are_not_reported_as_rest_input(self):
+        # A false parameter costs a probe and a version.
+        for params in ({}, {"JSON": {"x": "1"}, "GET": {"x": "1"}}):
+            with self.subTest(params=params):
+                self.assert_plugin_guards({"case": "hr_negative", "params": params}, set())
+                self.assert_plugin_guards({"case": "hr_negative_other", "params": params}, set())
 
 
 if __name__ == "__main__":

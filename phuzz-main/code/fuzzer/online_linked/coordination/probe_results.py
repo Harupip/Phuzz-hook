@@ -53,21 +53,23 @@ def match_probe_parameters(
     probe: Mapping[str, Any], probe_parameters: Any, all_parameters: Sequence[Any], *, ajax: bool,
 ) -> ProbeParameterMatch:
     target_key = _parameter_key(probe)
+    # A REST probe sends all its keys in one request and is listed under the first: any of them proves it.
+    rest = target_key[1].startswith("REST_")
     matching = [
         parameter for parameter in all_parameters
         if isinstance(parameter, Mapping)
         # A method probe proves POST only through a POST field, never GET reads.
-        and (_parameter_key(parameter) == target_key if probe.get("method_probe") is not True
-             else str(parameter.get("source") or "").upper() == "POST")
+        and (str(parameter.get("source") or "").upper() == "POST" if probe.get("method_probe") is True
+             else _parameter_key(parameter)[1:] == target_key[1:] if rest
+             else _parameter_key(parameter) == target_key)
         and parameter.get("fuzzable") is True
     ]
     # The probe's target decides success; once it holds, every other
-    # admitted access in the same AJAX trace joins the same proposal.
-    # A REST probe sends all its keys in one request, so they join too.
+    # admitted access in the same AJAX or REST trace joins the same proposal.
     trace_parameters = list({
         _parameter_key(parameter): parameter for parameter in all_parameters
         if isinstance(parameter, Mapping) and parameter.get("fuzzable") is True
-    }.values()) if matching and (ajax or target_key[1].startswith("REST_")) else matching
+    }.values()) if matching and (ajax or rest) else matching
     pending_matching = [
         parameter for parameter in all_parameters
         if isinstance(parameter, Mapping)

@@ -66,6 +66,16 @@ class MatchProbeParametersTests(unittest.TestCase):
         match = match_probe_parameters(target, [target, other], [target, other], ajax=False)
         self.assertEqual(match.trace_parameters, [target, other])
 
+    def test_rest_probe_is_proven_by_any_key_it_sent(self):
+        """The probe is listed under its first key, which can be one that only the permission check reads."""
+        read, elsewhere = param("c_search", "REST_QUERY", "query"), param("id", "REST_FORM", "form")
+        match = match_probe_parameters(
+            param("context", "REST_QUERY", "query"), [read, elsewhere], [read, elsewhere], ajax=False,
+        )
+        self.assertEqual(match.matching, [read])
+        match = match_probe_parameters(param("context", "REST_QUERY", "query"), [elsewhere], [elsewhere], ajax=False)
+        self.assertEqual(match.matching, [])
+
     def test_non_fuzzable_target_read_is_pending(self):
         pending = param("t", fuzzable=False)
         match = match_probe_parameters(param("t"), [pending], [pending], ajax=False)

@@ -2237,7 +2237,54 @@ class ZendDiscoveryTests(unittest.TestCase):
                 self.assertEqual(_rest_get_param_probe_names(
                     self.rest_candidate(method=method),
                     {"request_params": {bucket: {"sent": "1"}}, "rest_parameter_events": events},
+                    {}, "Demo::list_items",
                 ), ["title", "page"])
+
+    def test_rest_guard_on_a_key_the_plugin_overwrote_proves_nothing(self) -> None:
+        # LearnPress sets $params['return_type'] = 'json' itself. A sent key names its place, so ANY means that the
+        # value checked here is not the one that was sent.
+        guards = [self.rest_guard(["ANY", "return_type"]), self.rest_guard(["GET", "page"])]
+        self.assertEqual(self.rest_rows("GET", guards=guards, request_params={
+            "query_params": {"return_type": "x", "page": "1"},
+        }), [("page", "REST_QUERY")])
+
+    def test_rest_key_read_twice_with_get_param_does_not_cost_the_other_parameters(self) -> None:
+        # LearnPress: the permission check and WordPress both read "context" before the callback runs.
+        read = {"accessor": "WP_REST_Request::get_param", "name": "context"}
+        self.assertEqual(self.rest_rows(
+            "GET", guards=[self.rest_guard(["GET", "c_search"])],
+            request_params={"query_params": {"context": "view", "c_search": "x"}},
+            rest_parameter_events=[read, read],
+        ), [("c_search", "REST_QUERY")])
+
+    def test_rest_key_of_get_params_that_was_not_sent_is_probed(self) -> None:
+        candidate = self.rest_candidate(method="GET")
+        zend = {**self.rest_zend_artifact(candidate, []), "events": [
+            self.rest_guard(["ANY", "title"], operation="isset"),
+            self.rest_guard(["ANY", "page"]),
+            self.rest_guard(["ANY", "sent"]),
+            self.rest_guard(["ANY", "access_token"]),
+            self.rest_guard(["ANY", "meta", "color"]),
+            self.rest_guard(["ANY", "other"], callback="Other::callback"),
+            # A guard that names its place is a parameter already; it needs no probe.
+            self.rest_guard(["JSON", "known"]),
+        ]}
+        uopz = {"request_params": {"query_params": {"sent": "1"}},
+                "rest_parameter_events": [{"accessor": "WP_REST_Request::get_param", "name": "page"}]}
+        self.assertEqual(_rest_get_param_probe_names(candidate, uopz, zend, "Demo::list_items"), ["page", "title"])
+        # Without uopz events the names still come from Zend.
+        self.assertEqual(_rest_get_param_probe_names(
+            candidate, {"request_params": {}}, zend, "Demo::list_items"), ["title", "page", "sent"])
+
+    def test_rest_key_that_only_has_its_route_default_is_probed(self) -> None:
+        # LearnPress: "page" has a default, so get_params() holds it although the request did not send it.
+        candidate = self.rest_candidate(method="GET")
+        guards = [self.rest_guard(["defaults", "page"]), self.rest_guard(["defaults", "sent"])]
+        zend = {**self.rest_zend_artifact(candidate, []), "events": guards}
+        uopz = {"request_params": {"query_params": {"sent": "1"}}}
+        self.assertEqual(_rest_get_param_probe_names(candidate, uopz, zend, "Demo::list_items"), ["page"])
+        # The default itself is no input, also when the same name is sent.
+        self.assertEqual(self.rest_rows("GET", guards=guards, **uopz), [])
 
     def test_callback_registry_uses_php_callable_type_for_zend_extension(self) -> None:
         registry = {
@@ -3293,8 +3340,10 @@ class ZendDiscoveryTests(unittest.TestCase):
         self.assertIn("if (provenance == NULL)", extension)
         self.assertIn("cursor = execute_data == NULL ? NULL : execute_data->prev_execute_data", extension)
         self.assertIn("frame = &HOOKPHUZZ_G(contexts)[HOOKPHUZZ_G(context_count) - 1]", extension)
+        # Accessors are followed by data, not by name. get_params() is the one exception: it builds a new
+        # array, and with nothing sent no mark is left to follow.
         self.assertNotIn("get_query_params", extension)
-        self.assertNotIn("get_param", extension)
+        self.assertNotIn('"get_param"', extension)
 
     def test_phase2_fixture_uses_direct_post_dimension_reads(self) -> None:
         fixture = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-entrypoint-direct-fixture" / "hookphuzz-entrypoint-direct-fixture.php"
@@ -3841,6 +3890,110 @@ class ZendDiscoveryTests(unittest.TestCase):
             self.assertTrue(seed["probe_variant"])
             self.assertEqual(seed["query_params"], {"per_page": "1", "search": "probe"})
             self.assertEqual(seed["fuzzable_params"], [])
+
+    def follow_rest_probes(self, plugin, method: str = "GET") -> list[tuple[list[str], list[str], bool]]:
+        """Send v0 and every REST probe it leads to; return (sent, proven, nested) for each probe.
+
+        ``plugin(sent)`` lists the get_params() keys the callback guards. "=name" is a key the
+        plugin has just written itself, so it proves nothing even when the request sent it.
+        """
+        item = {
+            "plugin_slug": "demo-plugin", "entrypoint_type": "rest_route",
+            "hook_name": "rest_route:demo/v1/items", "callback_id": "rest-items",
+            "namespace": "demo/v1", "route": "/demo/v1/items",
+            "seed": {
+                "method": method, "resolved_method": method, "method_status": "resolved",
+                "path": "/wp-json/demo/v1/items", "query_params": {}, "body": {},
+                "fixed_params": [], "fuzzable_params": [], "input_params": [], "auth_mode": "unauth-capable",
+            },
+        }
+        seed_bucket, request_bucket = ("query_params", "query_params") if method == "GET" else ("body", "body_params")
+        rounds: list[tuple[list[str], list[str], bool]] = []
+        nested = None
+        for number in range(10):
+            sent = item["seed"][seed_bucket]
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                root, name = Path(tmp_dir), f"request-{number}.json"
+                uopz_dir, zend_dir = root / "uopz", root / "zend"
+                uopz_dir.mkdir()
+                zend_dir.mkdir()
+                (uopz_dir / name).write_text(json.dumps({
+                    "legacy_run_id": "legacy-1", "request_id": Path(name).stem, "target_plugin": "demo-plugin",
+                    "compat_request_id_matches": True, "http_method": method, "endpoint": "REST:/demo/v1/items",
+                    "hook_coverage": {"executed_callbacks": {"rest-items": {"callback_id": "rest-items"}}},
+                    "request_params": {"query_params": {"rest_route": "/demo/v1/items"}, request_bucket: sent},
+                }), encoding="utf-8")
+                (zend_dir / name).write_text(json.dumps({
+                    "schema_version": 4, "run_id": "legacy-1", "request_id": Path(name).stem, "method": method,
+                    "target_loading": {
+                        "load_status": "loaded", "file_target_count": 1, "loaded_callbacks": ["Demo::list_items"],
+                        "rejected_count": 0, "capacity_exhausted_count": 0,
+                    },
+                    "rest_parameter_events": [],
+                    "events": [
+                        self.rest_guard([method if key in sent else "ANY", key.lstrip("=")], operation="empty")
+                        for key in plugin(sent)
+                    ],
+                }), encoding="utf-8")
+                result = converge_iteration(
+                    raw_report={"suggested_seeds": [item]},
+                    pass_run_summary={"legacy_run_id": "legacy-1", "runs": [{
+                        "hook_name": item["hook_name"], "callback_id": "rest-items", "seed_variant_id": "",
+                        "callback_reached": True, "matched_artifact": name,
+                    }]},
+                    pass_artifacts_dir=uopz_dir, zend_events_dir=zend_dir,
+                    registry={"schema_version": 1, "callback_map": {"rest-items": "Demo::list_items"}, "registrations": []},
+                    plugin_slug="demo-plugin", legacy_run_id="legacy-1", known_state={"known_parameters": []},
+                )
+            proven = sorted(row["name"] for row in result["observed_parameters"] if row["fuzzable"])
+            if number:
+                rounds.append((sorted(sent), proven, nested))
+            if not result["pending_probes"] or number and not proven:  # the coordinator drops a probe that proved nothing
+                return rounds
+            [row] = result["pending_probes"]
+            self.assertNotIn(row["name"], proven)
+            nested = row.get("nested") is True
+            [item] = result["merged_suggested_seeds"]["suggested_seeds"]
+            self.assertEqual(sorted(item["probe_request"]["parameters"]), sorted(item["seed"][seed_bucket]))
+        self.fail(f"REST probes never stopped: {rounds}")
+
+    def test_rest_names_hidden_by_other_names_get_a_request_of_their_own(self) -> None:
+        # LearnPress: "popular" writes order_by, and only without it the callback reads "orderby".
+        def plugin(sent):
+            yield "popular"
+            if "popular" not in sent:
+                yield "orderby"
+            yield "search"
+            yield "=c_search" if "search" in sent else "c_search"
+            yield "=return_type"
+
+        self.assertEqual(self.follow_rest_probes(plugin), [
+            (["c_search", "orderby", "popular", "return_type", "search"], ["popular", "search"], False),
+            (["c_search", "orderby", "return_type"], ["c_search", "orderby"], False),
+            # The plugin always writes this key: one last request, no parameter, and the search ends.
+            (["return_type"], [], False),
+        ])
+
+    def test_rest_name_behind_another_name_is_probed_together_with_it(self) -> None:
+        # if (!empty($params['page'])) { if (!empty($params['sort'])) { if (!empty($params['dir'])) ... } }
+        def plugin(sent):
+            for name in ("page", "sort", "dir"):
+                yield name
+                if name not in sent:
+                    return
+
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                self.assertEqual(self.follow_rest_probes(plugin, method), [
+                    (["page"], ["page"], False),
+                    (["page", "sort"], ["page", "sort"], True),
+                    (["dir", "page", "sort"], ["dir", "page", "sort"], True),
+                ])
+
+    def test_rest_probe_that_proves_every_name_needs_no_other_request(self) -> None:
+        self.assertEqual(self.follow_rest_probes(lambda sent: ["page", "sort"]), [
+            (["page", "sort"], ["page", "sort"], False),
+        ])
 
     def test_convergence_iteration_still_probes_when_only_a_route_default_was_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

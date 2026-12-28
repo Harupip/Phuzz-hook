@@ -49,6 +49,16 @@ def canonical_rest_parameter_name(bucket: str, path: Any, parameter: Any) -> str
     return segments[0] + "".join(f"[{item}]" for item in segments[1:])
 
 
+def rest_guard_names_without_location(guard_events: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Top-level get_params() keys that do not come from the request: Zend names them ANY, or their route default."""
+    names: list[str] = []
+    for event in guard_events:
+        path = event.get("path")
+        if isinstance(path, list) and len(path) == 2 and str(path[0]).upper() in {"ANY", "DEFAULTS"} and isinstance(path[1], str):
+            names.append(path[1])
+    return names
+
+
 def _guard_locations(
     guard_events: Sequence[Mapping[str, Any]],
     uopz_artifact: Mapping[str, Any],
@@ -129,19 +139,13 @@ def normalize_rest_parameter_events(
         query_params = request_params.get("query_params") if isinstance(request_params, Mapping) else None
         uopz_events = uopz_artifact.get("rest_parameter_events")
         observed: dict[str, int] = {}
-        duplicate_observation = False
         if isinstance(query_params, Mapping) and isinstance(uopz_events, list):
             for event in uopz_events:
                 if not isinstance(event, Mapping) or event.get("accessor") != "WP_REST_Request::get_param":
                     continue
                 name = event.get("name")
                 if isinstance(name, str) and "[" not in name and "]" not in name and name in query_params:
-                    if name in observed:
-                        duplicate_observation = True
-                        break
-                    observed[name] = 1
-        if duplicate_observation:
-            return []
+                    observed[name] = observed.get(name, 0) + 1
         transport_events.extend(
             {
                 **expected,
@@ -149,7 +153,8 @@ def normalize_rest_parameter_events(
                 "location": "query",
                 "observed_count": count,
             }
-            for name, count in observed.items()
+            # A name seen twice proves nothing itself, but says nothing against the others.
+            for name, count in observed.items() if count == 1
         )
 
     accepted_events: list[Mapping[str, Any]] = []

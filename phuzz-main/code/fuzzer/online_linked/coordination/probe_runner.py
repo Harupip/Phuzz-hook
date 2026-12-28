@@ -73,6 +73,8 @@ class ProbeHost(Protocol):
     _active_version: str
     _failure: bool
     _target_key: str
+    _replay_discovery_active: bool
+    _replay_evidence: dict[str, dict[str, Any]]
     _sender_seconds: float
     _deadline: float | None
     _reports: dict[str, dict[str, Any]]
@@ -371,6 +373,7 @@ class ProbeRunner:
         if accepted and probe_deadline is not None:
             deferred = [dict(item["candidate"]) for item in queue]
             queue = []
+        hidden: dict[str, Any] | None = None
         index = 0
         while index < len(queue):
             queue_item = queue[index]
@@ -451,6 +454,14 @@ class ProbeRunner:
                     enqueue(next_probe, probe_result, probe_evidence)
             request = probe_evidence.get("request") or {}
             status = (request.get("response") or {}).get("status_code")
+            # A REST name found behind a proven one joins this child. Names a proven one hides need a
+            # request without it, so they get a config of their own.
+            nested = queue[index]["candidate"].get("nested") if index < len(queue) else None
+            if nested is True:
+                continue
+            if nested is False:
+                hidden = queue[index]
+                break
             if deadline is not None and (status is None or 200 <= status < 300):
                 deferred = [dict(item["candidate"]) for item in queue[index:]]
                 break
@@ -463,8 +474,18 @@ class ProbeRunner:
                 "request_id": candidate.get("request_id") or evidence.get("request_id"),
                 "candidate": candidate,
             }, checkpoint=False)
+        # A REST follow-up left in the queue would later stop the child's worker to go back to this parent.
+        self._host.state["pending_probe_queue"] = [
+            row for row in self._host.state.get("pending_probe_queue", []) if "nested" not in (row.get("candidate") or {})
+        ]
         if deferred:
             self._host._write_state()
+        if hidden is not None:
+            self._verify_hidden_names(parent, hidden, raw_report, seed, deadline)
+            if self._host.state.get("terminal_status") or not self._host._active_container:
+                return None
+            if deadline is not None:
+                deadline = max(deadline, self._host._candidate_deadline())
         if not accepted_records:
             return None
 
@@ -497,6 +518,36 @@ class ProbeRunner:
             if self._host.state.get("terminal_status") or not self._host._active_container:
                 break
         return None
+
+    def _verify_hidden_names(
+        self, parent: dict[str, Any], hidden: Mapping[str, Any], raw_report: Mapping[str, Any],
+        seed: Mapping[str, Any], deadline: float | None,
+    ) -> None:
+        """Give the REST names that others hide a verified version, sent by the running parent.
+
+        That version is exported like any other but never takes the worker: the main child does.
+        """
+        candidate = hidden["candidate"]
+        # One probe and one replay here, then the same for the main child, each with its reserve.
+        if deadline is not None and deadline - self._host.clock() < 6 * self._host._sender_seconds:
+            self._host._record_event({
+                "kind": "PARAMETER_PROBE", "status": "DEFERRED", "reason": "PROBE_BUDGET_RESERVED_FOR_CHILD",
+                "version": parent["version"], "request_id": candidate.get("request_id"), "candidate": dict(candidate),
+            })
+            return
+        outer = self._host._replay_discovery_active
+        self._host._replay_discovery_active = True
+        try:
+            version = self._host._run_pending_probe(
+                parent=parent, evidence=hidden["evidence"], raw_report=raw_report,
+                convergence={**hidden["convergence"], "new_parameters": [], "pending_probes": [candidate]},
+                probe=candidate, seed=seed, deadline=deadline,
+            )
+        finally:
+            self._host._replay_discovery_active = outer
+        if version is not None and self._host._replay_evidence.pop(str(version["version"]), None) is not None:
+            version["worker_status"] = "not_started_hidden_names"
+            self._host._write_state()
 
     def run_pending_probe_once(
         self,

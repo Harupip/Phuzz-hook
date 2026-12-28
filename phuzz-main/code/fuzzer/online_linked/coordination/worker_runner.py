@@ -236,7 +236,10 @@ class WorkerRunner:
         deadline_expired = deadline is not None and self._host.clock() >= deadline
         verified_parameters = (
             self._host._parameter_replay_fields(parent, child, baseline)
-            if child.get("evidence_origin", "worker_poll") == "worker_poll" else []
+            if child.get("evidence_origin", "worker_poll") == "worker_poll"
+            # That policy only knows $_GET, $_POST and $_COOKIE: a REST child is proven by its callback baseline.
+            and not any(str(parameter.get("source") or "").startswith("REST_")
+                        for parameter in child.get("known_parameters") or []) else []
         )
         verdict = replay_verdict(
             replay_row=replay_row, sender_result=sender_result, baseline=baseline,

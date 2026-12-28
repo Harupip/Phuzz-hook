@@ -6416,6 +6416,80 @@ function fixture_callback() {
             self.assertEqual((values["config_path"]["a"], values["config_path"]["b"]), ("1", "fuzz"))
             self.assertEqual(values["replay_config_path"]["a"], "1")
 
+    def test_nested_rest_name_joins_the_child_and_a_hidden_one_gets_a_config_of_its_own(self):
+        # A name behind the proven one belongs in the same config. A name the proven one hides can never
+        # share its request, so it gets a verified config of its own. That config must not take the worker:
+        # going back to v0 for it once used up the whole budget of the main version.
+        for nested, versions in ((True, [{"a", "b"}]), (False, [{"b"}, {"a"}])):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as tmp:
+                coordinator, parent, evidence, convergence = self.make_probe_context(
+                    Path(tmp), [], names=("a",), accepted=("a", "b"),
+                )
+                original_converge = coordinator.converge_fn
+                convergence["pending_probes"][0]["source"] = "REST_FORM"
+
+                def converge(**kwargs):
+                    result = original_converge(**kwargs)
+                    for parameter in result["new_parameters"]:
+                        parameter.update(source="REST_FORM", evidence_kind="zend_rest_runtime")
+                    item = copy.deepcopy(kwargs["raw_report"]["suggested_seeds"][0])
+                    if item["seed"].get("seed_variant_id") == "zend_probe_post_a":
+                        item["seed"].update(seed_variant_id="zend_probe_post_b")
+                        item["seed"]["body"]["b"] = "probe-b"
+                        result.update(merged_suggested_seeds={"suggested_seeds": [item]}, pending_probes=[{
+                            **convergence["pending_probes"][0], "name": "b", "seed_variant_id": "zend_probe_post_b",
+                            "request_id": "probe-a", "run_id": kwargs["legacy_run_id"], "nested": nested,
+                        }])
+                    return result
+
+                coordinator.converge_fn = converge
+                child = coordinator._run_pending_probe(
+                    parent=parent, evidence=evidence, raw_report=coordinator._reports["v0"],
+                    convergence=convergence, probe=convergence["pending_probes"][0],
+                    seed=parent["seed_item"], deadline=120.0,
+                )
+                self.assertEqual([p["candidate"]["name"] for p in coordinator.state["probe_attempts"]], ["a", "b"])
+                self.assertIsNotNone(child, json.dumps(coordinator.state["events"], default=str))
+                children = coordinator.state["versions"][1:]
+                self.assertEqual([{p["name"] for p in version["known_parameters"]} for version in children], versions)
+                self.assertTrue(all(version["replay_result"]["passed"] for version in children))
+                self.assertEqual({version["parent_version"] for version in children}, {"v0"})
+                self.assertIs(child, children[-1])
+                self.assertEqual(coordinator._active_version, child["version"])
+                self.assertEqual([worker["version"] for worker in coordinator.state["workers"]], ["v0", child["version"]])
+                self.assertFalse(coordinator.state["pending_probe_queue"])
+                self.assertFalse(coordinator._replay_discovery_active)
+
+    def test_hidden_rest_names_are_dropped_when_the_budget_is_only_enough_for_the_main_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, parent, evidence, convergence = self.make_probe_context(
+                Path(tmp), [], names=("a",), accepted=("a", "b"),
+            )
+            convergence["pending_probes"][0]["source"] = "REST_FORM"
+            original_converge = coordinator.converge_fn
+
+            def converge(**kwargs):
+                result = original_converge(**kwargs)
+                for parameter in result["new_parameters"]:
+                    parameter.update(source="REST_FORM", evidence_kind="zend_rest_runtime")
+                coordinator._sender_seconds = 25.0
+                return {**result, "pending_probes": [{**convergence["pending_probes"][0], "name": "b", "nested": False}]}
+
+            coordinator.converge_fn = converge
+            child = coordinator._run_pending_probe(
+                parent=parent, evidence=evidence, raw_report=coordinator._reports["v0"],
+                convergence=convergence, probe=convergence["pending_probes"][0],
+                seed=parent["seed_item"], deadline=120.0,
+            )
+            self.assertEqual({p["name"] for p in child["known_parameters"]}, {"a"})
+            self.assertEqual(len(coordinator.state["probe_attempts"]), 1)
+            # Left in the queue, the name would later stop the main worker to go back to v0.
+            self.assertFalse(coordinator.state["pending_probe_queue"])
+            self.assertIn(("PARAMETER_PROBE", "DEFERRED", "b"), [
+                (event["kind"], event["status"], (event.get("candidate") or {}).get("name"))
+                for event in coordinator.state["events"]
+            ])
+
     def test_error_probe_discovers_next_guard_before_strict_child_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             coordinator, parent, evidence, convergence = self.make_probe_context(

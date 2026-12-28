@@ -55,6 +55,30 @@ function hookphuzz_online_discovery_json_probe(WP_REST_Request $request)
     return rest_ensure_response([
         'case' => 'rest_json',
         'rest_json' => (string) ($json_params['rest_json'] ?? ''),
+        'rest_json_isset' => isset($json_params['rest_json_isset']) ? (string) $json_params['rest_json_isset'] : '',
+        'rest_json_empty' => empty($json_params['rest_json_empty']) ? '' : (string) $json_params['rest_json_empty'],
+    ]);
+}
+
+function hookphuzz_online_discovery_all_probe(WP_REST_Request $request)
+{
+    $params = $request->get_params();
+    $nested = $hidden = '';
+    if (!empty($params['rest_all_empty'])) {
+        // Only seen once rest_all_empty is sent.
+        $nested = empty($params['rest_all_nested']) ? '' : (string) $params['rest_all_nested'];
+    }
+    if (!isset($params['rest_all_isset'])) {
+        // Never read in a request that also sends rest_all_isset.
+        $hidden = isset($params['rest_all_hidden']) ? (string) $params['rest_all_hidden'] : '';
+    }
+
+    return rest_ensure_response([
+        'case' => 'rest_all',
+        'rest_all_isset' => isset($params['rest_all_isset']) ? (string) $params['rest_all_isset'] : '',
+        'rest_all_empty' => empty($params['rest_all_empty']) ? '' : (string) $params['rest_all_empty'],
+        'rest_all_nested' => $nested,
+        'rest_all_hidden' => $hidden,
     ]);
 }
 
@@ -134,6 +158,11 @@ add_action('rest_api_init', static function (): void {
     register_rest_route('hookphuzz-online/v1', '/cases/json', [
         'methods' => 'POST',
         'callback' => 'hookphuzz_online_discovery_json_probe',
+        'permission_callback' => '__return_true',
+    ]);
+    register_rest_route('hookphuzz-online/v1', '/cases/all', [
+        'methods' => 'GET',
+        'callback' => 'hookphuzz_online_discovery_all_probe',
         'permission_callback' => '__return_true',
     ]);
     register_rest_route('hookphuzz-online/v1', '/cases/guard', [

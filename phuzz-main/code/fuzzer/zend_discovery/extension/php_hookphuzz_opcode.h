@@ -4,7 +4,7 @@
 extern zend_module_entry hookphuzz_opcode_module_entry;
 #define phpext_hookphuzz_opcode_ptr &hookphuzz_opcode_module_entry
 
-#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.11.0"
+#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.12.0"
 #define HOOKPHUZZ_OPCODE_MAX_EVENTS 65536
 #define HOOKPHUZZ_CMPLOG_MAX_EVENTS 1024
 #define HOOKPHUZZ_CMPLOG_MAX_VALUE_BYTES 256
@@ -35,6 +35,9 @@ typedef struct _hookphuzz_provenance {
     hookphuzz_source source;
     uint32_t depth;
     hookphuzz_path_key *path;
+    /* Only for a whole WP_REST_Request array; see hookphuzz_rest_array_is_current(). */
+    zend_bool rest_array;
+    const zend_op *call;
 } hookphuzz_provenance;
 
 typedef struct _hookphuzz_element_provenance {

@@ -12,14 +12,15 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from seed_generation.config.config_exporter import export_seed_configs
     from seed_generation.convergence.convergence import advance_convergence_state, canonical_runtime_parameter_identity, materialize_convergence_seeds, merge_enriched_seeds
-    from zend_discovery.engine import _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, is_wordpress_auth_cookie, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
+    from zend_discovery.engine import _rest_guard_events, _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, is_wordpress_auth_cookie, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
 else:
     from seed_generation.config.config_exporter import export_seed_configs
     from seed_generation.convergence.convergence import advance_convergence_state, canonical_runtime_parameter_identity, materialize_convergence_seeds, merge_enriched_seeds
-    from zend_discovery.engine import _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, is_wordpress_auth_cookie, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
+    from zend_discovery.engine import _rest_guard_events, _runtime_request_contains, _runtime_request_details, candidate_from_seed_item, canonical_identity, canonical_identity_id, correlate_pass1_artifact, is_wordpress_auth_cookie, normalize_runtime_evidence, prepare_callback_registry, rest_runtime_block_reason, run_enrichment
 
 
 from filesystem_paths import filesystem_path
+from instrumentation.zend.rest.runtime import rest_guard_names_without_location
 from instrumentation.zend.rest.schema import rest_schema_values
 
 
@@ -407,14 +408,21 @@ def converge_iteration(
             "canonical_callback": canonical_callback,
         }]
     probe_parameter_names = (
-        _rest_get_param_probe_names(candidate, uopz)
-        # A default comes from the route, not from the request, so it is not an input found yet.
-        if not runtime_block_reason and all(
-            isinstance(parameter, Mapping) and parameter.get("source") == "REST_DEFAULT"
-            for parameter in [*prior, *observed]
-        )
-        else []
+        _rest_get_param_probe_names(candidate, uopz, zend, canonical_callback) if not runtime_block_reason else []
     )
+    seed = raw_item.get("seed")
+    is_probe_variant = isinstance(seed, Mapping) and seed.get("probe_variant") is True
+    rest_follow_up: dict[str, Any] | None = None
+    if is_probe_variant and candidate.get("entrypoint_type") == "rest" and not runtime_block_reason:
+        probe_parameter_names, rest_follow_up = _next_rest_probe(
+            raw_item.get("probe_request") or {}, probe_parameter_names, observed,
+        )
+    elif not all(
+        # A default comes from the route, not from the request, so it is not an input found yet.
+        isinstance(parameter, Mapping) and parameter.get("source") == "REST_DEFAULT"
+        for parameter in [*prior, *observed]
+    ):
+        probe_parameter_names = []
     pending_probes: list[dict[str, Any]] = []
     status = (
         "REPLAY_FAILED" if missing
@@ -422,8 +430,6 @@ def converge_iteration(
         else "CONVERGED" if not advanced["new_parameters"]
         else "CONTINUE"
     )
-    seed = raw_item.get("seed")
-    is_probe_variant = isinstance(seed, Mapping) and seed.get("probe_variant") is True
     method_fallback = bool(
         not prior and not observed and not is_probe_variant
         and candidate.get("entrypoint_type") == "ajax"
@@ -453,9 +459,13 @@ def converge_iteration(
     if probe_parameter_names:
         request_method = str(candidate.get("resolved_method") or candidate.get("method") or "").upper()
         merged = _materialize_rest_get_param_probe(
-            merged, probe_parameter_names, rest_schema_values(uopz, candidate.get("callback_id"), request_method),
+            # The next probe starts from the request before this one, not from the names this one sent.
+            merged if rest_follow_up is None else _without_rest_probe_names(raw_for_iteration),
+            probe_parameter_names, rest_schema_values(uopz, candidate.get("callback_id"), request_method),
         )
         probe_item = merged["suggested_seeds"][0]
+        if rest_follow_up is not None:
+            probe_item["probe_request"].update(rest_follow_up["tried"])
         location = probe_item["probe_request"]["location"]
         # One request sends every name, so it is one probe, listed under the name the callback asked for first.
         pending_probes = [{
@@ -470,6 +480,7 @@ def converge_iteration(
             "callback_id": candidate.get("callback_id"),
             "canonical_callback": canonical_callback,
             "request_method": request_method,
+            **({"nested": rest_follow_up["nested"]} if rest_follow_up is not None else {}),
         }]
     elif pending_candidates and candidate.get("entrypoint_type") == "ajax":
         merged, pending_probes = _materialize_ajax_runtime_probes(
@@ -579,7 +590,9 @@ def _normalization_seed_item(seed_item: Mapping[str, Any]) -> Mapping[str, Any]:
     return normalized
 
 
-def _rest_get_param_probe_names(candidate: Mapping[str, Any], uopz: Mapping[str, Any]) -> list[str]:
+def _rest_get_param_probe_names(
+    candidate: Mapping[str, Any], uopz: Mapping[str, Any], zend: Mapping[str, Any], canonical_callback: str,
+) -> list[str]:
     if candidate.get("entrypoint_type") != "rest":
         return []
     method = str(candidate.get("resolved_method") or candidate.get("method") or "").upper()
@@ -592,19 +605,57 @@ def _rest_get_param_probe_names(candidate: Mapping[str, Any], uopz: Mapping[str,
         existing = request_params.get("body_params") if isinstance(request_params, Mapping) else {}
     existing = existing if isinstance(existing, Mapping) else {}
     events = uopz.get("rest_parameter_events")
-    if not isinstance(events, list):
-        return []
-    names: list[str] = []
-    for event in events:
-        if not isinstance(event, Mapping) or event.get("accessor") not in {
+    requested = [
+        str(event.get("name") or "") for event in (events if isinstance(events, list) else [])
+        if isinstance(event, Mapping) and event.get("accessor") in {
             "WP_REST_Request::get_param", "WP_REST_Request::offsetExists",
-        }:
-            continue
-        name = str(event.get("name") or "")
+        }
+    ]
+    names: list[str] = []
+    for name in [*requested, *rest_guard_names_without_location(_rest_guard_events(zend, canonical_callback))]:
         if not name or "[" in name or "]" in name or _security_name(name) or name in existing or name in names:
             continue
         names.append(name)
     return names
+
+
+def _next_rest_probe(
+    probe_request: Mapping[str, Any], unsent: Sequence[str], observed: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Names for the request after a REST probe that proved something.
+
+    A guard first seen now sits behind a name this request sent, so it is sent together with the proven
+    names (``nested``). Otherwise the names that were sent but not proven go alone: one of the proven
+    names may hide them. A name is new only once and the ones sent alone get fewer each time, so the
+    rounds end.
+    """
+    sent = [str(name) for name in probe_request.get("parameters") or []]
+    read = {
+        str(parameter.get("name") or "").split("[", 1)[0]
+        for parameter in observed if parameter.get("fuzzable") is True
+    }
+    proven = [name for name in sent if name in read]
+    if not proven:
+        return [], None
+    confirmed = list(dict.fromkeys([*(probe_request.get("confirmed") or []), *proven]))
+    tried = list(dict.fromkeys([*(probe_request.get("unconfirmed") or []), *sent]))
+    unconfirmed = [name for name in tried if name not in confirmed]
+    behind = [name for name in unsent if name not in confirmed and name not in unconfirmed]
+    names = [*behind, *proven] if behind else unconfirmed
+    return names, {"nested": bool(behind), "tried": {"confirmed": confirmed, "unconfirmed": unconfirmed}}
+
+
+def _without_rest_probe_names(report: Mapping[str, Any]) -> dict[str, Any]:
+    """The probe's own seed without the names it added."""
+    merged = deepcopy(dict(report))
+    item = merged["suggested_seeds"][0]
+    names = {str(name) for name in item["probe_request"]["parameters"]}
+    for bucket in ("query_params", "body"):
+        item["seed"][bucket] = {
+            name: value for name, value in (item["seed"].get(bucket) or {}).items() if name not in names
+        }
+    item["seed"]["fixed_params"] = [name for name in item["seed"]["fixed_params"] if name not in names]
+    return merged
 
 
 def _materialize_rest_get_param_probe(
