@@ -1028,6 +1028,7 @@ static const hookphuzz_guard_function hookphuzz_guard_functions[] = {
 #define HOOKPHUZZ_GUARD_IN_ARRAY_ENTRY (&hookphuzz_guard_functions[7])
 #define HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH 8
 #define HOOKPHUZZ_VALUE_MATCH_BUDGET 4096
+#define HOOKPHUZZ_SUBARRAY_BUDGET 256
 #define HOOKPHUZZ_GUARD_SCAN_LIMIT 512
 
 /* How the guarded argument links to request input. */
@@ -1713,12 +1714,13 @@ static const struct { const char *name; size_t length; hookphuzz_source source; 
     {"_REQUEST", sizeof("_REQUEST") - 1, HOOKPHUZZ_SOURCE_REQUEST},
 };
 #define HOOKPHUZZ_REQUEST_GLOBAL_COUNT (sizeof(hookphuzz_request_globals) / sizeof(hookphuzz_request_globals[0]))
+/* The same names with their hash, set at startup: they are looked up on every array read. */
+static zend_string *hookphuzz_request_global_names[HOOKPHUZZ_REQUEST_GLOBAL_COUNT];
 
 /* The array a superglobal holds now, or NULL. */
 static HashTable *hookphuzz_live_request_array(size_t index)
 {
-    zval *array = zend_hash_str_find_ind(&EG(symbol_table), hookphuzz_request_globals[index].name,
-        hookphuzz_request_globals[index].length);
+    zval *array = zend_hash_find_ind(&EG(symbol_table), hookphuzz_request_global_names[index]);
 
     if (array == NULL) return NULL;
     ZVAL_DEREF(array);
@@ -1812,16 +1814,93 @@ static uint32_t hookphuzz_find_nested_array(HashTable *array, const HashTable *w
     return 0;
 }
 
-/* Whole-array match, then nested arrays by address, inside live superglobals and
- * copies marked deep only: other copies can hold arrays of the plugin itself, and
- * deep is cleared when value is one of those. found->path is owned by the caller. */
+/* Finds a nested array by address, inside live superglobals and copies marked deep
+ * only: other copies can hold arrays of the plugin itself. found->path is stack. */
+static zend_bool hookphuzz_find_part(const HashTable *wanted, hookphuzz_provenance *found,
+    hookphuzz_path_key *stack, uint32_t *budget)
+{
+    uint32_t depth;
+    size_t index;
+
+    for (index = 0; index < HOOKPHUZZ_REQUEST_GLOBAL_COUNT; index++) {
+        HashTable *array = hookphuzz_live_request_array(index);
+        if (array == NULL) continue;
+        depth = hookphuzz_find_nested_array(array, wanted, stack, 0, budget);
+        if (depth == 0) continue;
+        found->source = hookphuzz_request_globals[index].source;
+        found->depth = depth;
+        found->path = stack;
+        return 1;
+    }
+    for (index = 0; index < HOOKPHUZZ_G(request_copy_count); index++) {
+        const hookphuzz_request_copy *copy = &HOOKPHUZZ_G(request_copies)[index];
+        if (!copy->deep || copy->depth >= HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH) continue;
+        if (copy->depth > 0) memcpy(stack, copy->path, copy->depth * sizeof(*stack));
+        depth = hookphuzz_find_nested_array(copy->array, wanted, stack, copy->depth, budget);
+        if (depth == 0) continue;
+        found->source = copy->source;
+        found->depth = depth;
+        found->path = stack;
+        return 1;
+    }
+    return 0;
+}
+
+/* Whether container is the value at the path of mark inside the live superglobal of source. */
+static zend_bool hookphuzz_is_at_mark(const zval *container, const hookphuzz_provenance *mark, hookphuzz_source source)
+{
+    HashTable *array = NULL;
+    zval *value = NULL;
+    uint32_t index;
+
+    for (index = 0; index < HOOKPHUZZ_REQUEST_GLOBAL_COUNT; index++) {
+        if (hookphuzz_request_globals[index].source == source) array = hookphuzz_live_request_array(index);
+    }
+    for (index = 0; index < mark->depth; index++) {
+        const hookphuzz_path_key *key = &mark->path[index];
+
+        if (array == NULL) return 0;
+        value = key->type == IS_STRING ? zend_symtable_find(array, key->string_value)
+            : zend_hash_index_find(array, (zend_ulong) key->int_value);
+        if (value == NULL) return 0;
+        ZVAL_DEREF(value);
+        array = Z_TYPE_P(value) == IS_ARRAY ? Z_ARRVAL_P(value) : NULL;
+    }
+    return value != NULL && Z_TYPE_P(value) == Z_TYPE_P(container) && Z_PTR_P(value) == Z_PTR_P(container);
+}
+
+/* Whether container is a part of the request, such as $_POST['rows'] kept in a variable. mark only tells where to
+ * look first: it can be stale, so the value there must be the same one. That also keeps REQUEST apart from POST,
+ * which share nested arrays, and is the only way to know a string. identity->path is borrowed from mark or stack. */
+static zend_bool hookphuzz_request_part(zval *container, const hookphuzz_provenance *mark,
+    hookphuzz_provenance *identity, hookphuzz_path_key *stack)
+{
+    uint32_t budget = HOOKPHUZZ_SUBARRAY_BUDGET;
+
+    /* REST input can share these arrays; as GET or POST the REST exporter would drop it. */
+    if (container == NULL || (mark != NULL && mark->source == HOOKPHUZZ_SOURCE_REST)) return 0;
+    ZVAL_DEREF(container);
+    if (Z_TYPE_P(container) != IS_ARRAY && Z_TYPE_P(container) != IS_STRING) return 0;
+    /* $_REQUEST still has what the plugin took from $_POST and then removed there. */
+    if (mark != NULL && mark->depth > 0 && (hookphuzz_is_at_mark(container, mark, mark->source)
+            || hookphuzz_is_at_mark(container, mark, HOOKPHUZZ_SOURCE_REQUEST))) {
+        identity->source = mark->source;
+        identity->depth = mark->depth;
+        identity->path = mark->path;
+        return 1;
+    }
+    /* An array that nothing else holds is not in the request: most arrays of a plugin end here. */
+    if (Z_TYPE_P(container) != IS_ARRAY || !Z_REFCOUNTED_P(container) || GC_REFCOUNT(Z_ARRVAL_P(container)) < 2) return 0;
+    return hookphuzz_find_part(Z_ARRVAL_P(container), identity, stack, &budget);
+}
+
+/* Whole-array match, then hookphuzz_find_part(). deep is cleared when value is a copy
+ * that is not marked deep. found->path is owned by the caller. */
 static zend_bool hookphuzz_locate_request_array(zval *value, hookphuzz_provenance *found, zend_bool *deep,
     uint32_t *budget)
 {
     hookphuzz_path_key stack[HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH];
     const hookphuzz_request_copy *whole;
-    uint32_t depth;
-    size_t index;
 
     *deep = 1;
     if (hookphuzz_superglobal_identity(value, NULL, &found->source)) return 1;
@@ -1836,28 +1915,9 @@ static zend_bool hookphuzz_locate_request_array(zval *value, hookphuzz_provenanc
     ZVAL_DEREF(value);
     /* PHP shares literal arrays, so the address of one does not tell where it came from. */
     if (Z_TYPE_P(value) != IS_ARRAY || !Z_REFCOUNTED_P(value)) return 0;
-    for (index = 0; index < HOOKPHUZZ_REQUEST_GLOBAL_COUNT; index++) {
-        HashTable *array = hookphuzz_live_request_array(index);
-        if (array == NULL) continue;
-        depth = hookphuzz_find_nested_array(array, Z_ARRVAL_P(value), stack, 0, budget);
-        if (depth == 0) continue;
-        found->source = hookphuzz_request_globals[index].source;
-        found->depth = depth;
-        found->path = hookphuzz_copy_path(stack, depth);
-        return 1;
-    }
-    for (index = 0; index < HOOKPHUZZ_G(request_copy_count); index++) {
-        const hookphuzz_request_copy *copy = &HOOKPHUZZ_G(request_copies)[index];
-        if (!copy->deep || copy->depth >= HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH) continue;
-        if (copy->depth > 0) memcpy(stack, copy->path, copy->depth * sizeof(*stack));
-        depth = hookphuzz_find_nested_array(copy->array, Z_ARRVAL_P(value), stack, copy->depth, budget);
-        if (depth == 0) continue;
-        found->source = copy->source;
-        found->depth = depth;
-        found->path = hookphuzz_copy_path(stack, depth);
-        return 1;
-    }
-    return 0;
+    if (!hookphuzz_find_part(Z_ARRVAL_P(value), found, stack, budget)) return 0;
+    found->path = hookphuzz_copy_path(stack, found->depth);
+    return 1;
 }
 
 /* Holding an object or resource would delay its release; holding a reference would
@@ -2031,11 +2091,14 @@ static int hookphuzz_fe_reset_r_handler(zend_execute_data *execute_data)
     const zend_op *opline = execute_data->opline;
     hookphuzz_provenance *provenance;
     hookphuzz_provenance identity = {0};
+    hookphuzz_path_key stack[HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH];
+    zval *container;
 
     if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
     provenance = hookphuzz_find_operand_provenance(execute_data, opline->op1_type, &opline->op1);
-    if (opline->result_type == IS_VAR && hookphuzz_request_array(
-            hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1), provenance, &identity)) {
+    container = hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1);
+    if (opline->result_type == IS_VAR && (hookphuzz_request_array(container, provenance, &identity)
+            || hookphuzz_request_part(container, provenance, &identity, stack))) {
         hookphuzz_set_provenance_for_result(execute_data, opline->result.var, identity.source,
             hookphuzz_copy_path(identity.path, identity.depth), identity.depth);
     } else if (provenance != NULL && opline->result_type == IS_VAR) {
@@ -2122,6 +2185,7 @@ static int hookphuzz_fetch_dim_handler(zend_execute_data *execute_data, const ch
     hookphuzz_provenance element_as_provenance;
     hookphuzz_provenance identity = {0};
     hookphuzz_path_key *path;
+    hookphuzz_path_key stack[HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH];
     zend_bool rest_array;
 
     if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
@@ -2153,7 +2217,8 @@ static int hookphuzz_fetch_dim_handler(zend_execute_data *execute_data, const ch
     provenance = hookphuzz_find_provenance(execute_data, opline->op1.var);
     /* Without a query string the REST query array is the empty $_GET itself: still REST input. */
     if (!hookphuzz_rest_array_is_current(execute_data, opline, opline->op1_type, provenance)
-        && hookphuzz_request_array(container, provenance, &identity)) provenance = &identity;
+        && (hookphuzz_request_array(container, provenance, &identity)
+            || hookphuzz_request_part(container, provenance, &identity, stack))) provenance = &identity;
     if (provenance == NULL) {
         hookphuzz_clear_provenance_for_opline_result(execute_data, opline);
         return ZEND_USER_OPCODE_DISPATCH;
@@ -2204,19 +2269,31 @@ static int hookphuzz_fetch_list_r_handler(zend_execute_data *execute_data)
     return hookphuzz_fetch_dim_handler(execute_data, "read");
 }
 
-/* Records a check that key is in container. provenance is the mark of container; rest_array tells that it is current. */
+/* Records a check that key is in container. provenance is the mark of container if it can be trusted, hint is the
+ * mark in any case; rest_array tells that it is current. */
 static void hookphuzz_record_key_check(const zend_execute_data *execute_data, const zend_op *opline,
-    zval *container, const zval *key, hookphuzz_provenance *provenance, zend_bool rest_array, const char *operation)
+    zval *container, const zval *key, hookphuzz_provenance *provenance, const hookphuzz_provenance *hint,
+    zend_bool rest_array, const char *operation)
 {
     hookphuzz_provenance identity = {0};
+    hookphuzz_path_key stack[HOOKPHUZZ_VALUE_MATCH_MAX_DEPTH];
+    zend_ulong offset;
     const hookphuzz_element_provenance *element = NULL;
 
-    if (!rest_array && hookphuzz_request_array(container, provenance, &identity)) provenance = &identity;
-    if (provenance == NULL || key == NULL) return;
+    if (container == NULL || key == NULL) return;
+    ZVAL_DEREF(container);
     ZVAL_DEREF(key);
     if (Z_TYPE_P(key) != IS_STRING && Z_TYPE_P(key) != IS_LONG) return;
+    if (!rest_array && hookphuzz_request_array(container, provenance, &identity)) {
+        provenance = &identity;
+    } else if (!rest_array && hookphuzz_request_part(container, hint, &identity, stack)) {
+        /* isset($phone[0]) asks for a character: phone[0] as a parameter would replace phone. */
+        if (provenance == NULL && Z_TYPE_P(container) == IS_STRING
+            && (Z_TYPE_P(key) == IS_LONG || ZEND_HANDLE_NUMERIC(Z_STR_P(key), offset))) return;
+        provenance = &identity;
+    }
+    if (provenance == NULL) return;
     /* A key of get_params() that was sent still knows its bucket. */
-    ZVAL_DEREF(container);
     if (provenance->rest_array && Z_TYPE_P(container) == IS_ARRAY) {
         element = hookphuzz_find_element_provenance(Z_ARRVAL_P(container), key);
     }
@@ -2233,7 +2310,7 @@ static void hookphuzz_record_key_check(const zend_execute_data *execute_data, co
 static int hookphuzz_isempty_dim_obj_handler(zend_execute_data *execute_data)
 {
     const zend_op *opline = execute_data->opline;
-    hookphuzz_provenance *provenance;
+    hookphuzz_provenance *mark, *provenance;
     zend_bool rest_array;
 
     if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
@@ -2242,12 +2319,12 @@ static int hookphuzz_isempty_dim_obj_handler(zend_execute_data *execute_data)
     }
     /* A CV is matched by address: OPcache reuses slots, so its mark may be stale. A REST array has no known
      * address, and is null when the request has no JSON body, so its mark is checked wherever it is copied. */
-    provenance = hookphuzz_find_provenance(execute_data, opline->op1.var);
-    rest_array = hookphuzz_rest_array_is_current(execute_data, opline, opline->op1_type, provenance);
-    if (!rest_array && opline->op1_type == IS_CV) provenance = NULL;
+    mark = hookphuzz_find_provenance(execute_data, opline->op1.var);
+    rest_array = hookphuzz_rest_array_is_current(execute_data, opline, opline->op1_type, mark);
+    provenance = !rest_array && opline->op1_type == IS_CV ? NULL : mark;
     hookphuzz_record_key_check(execute_data, opline,
         hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1),
-        zend_get_zval_ptr(opline, opline->op2_type, &opline->op2, execute_data), provenance, rest_array,
+        zend_get_zval_ptr(opline, opline->op2_type, &opline->op2, execute_data), provenance, mark, rest_array,
         (opline->extended_value & ZEND_ISEMPTY) ? "empty" : "isset");
     return ZEND_USER_OPCODE_DISPATCH;
 }
@@ -2259,6 +2336,7 @@ static void hookphuzz_record_array_key_exists(const zend_execute_data *execute_d
     hookphuzz_provenance *mark = hookphuzz_array_mark(execute_data, use, operand_type, operand);
 
     hookphuzz_record_key_check(execute_data, opline, container, key, mark,
+        hookphuzz_find_operand_provenance(execute_data, operand_type, operand),
         hookphuzz_rest_array_is_current(execute_data, use, operand_type, mark), "isset");
     /* The result is a boolean: a mark its slot still holds would make it look like a request value. */
     hookphuzz_clear_provenance_for_opline_result(execute_data, opline);
@@ -2893,6 +2971,10 @@ PHP_MINIT_FUNCTION(hookphuzz_opcode)
         || zend_get_user_opcode_handler(ZEND_SWITCH_STRING) != NULL
         || zend_get_user_opcode_handler(ZEND_IN_ARRAY) != NULL) return FAILURE;
     REGISTER_INI_ENTRIES();
+    for (index = 0; index < HOOKPHUZZ_REQUEST_GLOBAL_COUNT; index++) {
+        hookphuzz_request_global_names[index] = zend_string_init_interned(hookphuzz_request_globals[index].name,
+            hookphuzz_request_globals[index].length, 1);
+    }
     zend_observer_fcall_register(hookphuzz_observer_init);
     if (zend_set_user_opcode_handler(ZEND_FETCH_R, hookphuzz_fetch_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_FETCH_FUNC_ARG, hookphuzz_fetch_handler) != SUCCESS

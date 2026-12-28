@@ -187,6 +187,7 @@ SUPERGLOBAL_IDENTITY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-su
 COPIED_REQUEST_ARRAY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-copied-request-array-fixture.php"
 REST_ARRAY_GUARD_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-rest-array-guard-fixture.php"
 KEY_EXISTS_AND_LIST_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-key-exists-and-list-fixture.php"
+REQUEST_SUBARRAY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-request-subarray-fixture.php"
 
 
 @unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
@@ -784,6 +785,91 @@ class KeyExistsAndListRuntimeTests(unittest.TestCase):
                 output, _ = self.run_fixture({"case": "hk_semantics", "post": {"s": "v"}}, opcache,
                                              KEY_EXISTS_AND_LIST_FIXTURE, IDENTITY_CALLBACK)
                 self.assertEqual(output, [1, None, 2, "v", True, False, True, False, True])
+
+
+@unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
+class RequestSubarrayRuntimeTests(unittest.TestCase):
+    """$r = $_POST['rows'] and helper($_POST['rows']) hold a part of the request: its keys are parameters too."""
+
+    run_fixture = BoolNotRuntimeTests.run_fixture
+    reads = SuperglobalIdentityRuntimeTests.reads
+    assert_reads = SuperglobalIdentityRuntimeTests.assert_reads
+    ROWS = {"rows": {"o": "1", "deep": {"o": "1"}}, "items": [{"o": "1"}]}
+
+    def run_identity_fixture(self, params, opcache):
+        _, artifact = self.run_fixture(params, opcache, REQUEST_SUBARRAY_FIXTURE, IDENTITY_CALLBACK)
+        return artifact
+
+    def assert_nested_reads(self, params, expected):
+        # Reads of the part itself, such as $_POST['rows'], are not what these tests are about.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                reads = self.reads(self.run_identity_fixture(params, opcache))
+                self.assertEqual({row for row in reads if "." in row[1]}, expected)
+
+    def test_parts_of_a_request_array_keep_their_path(self):
+        # Plugins copy one form section to a variable or helper; its keys are parameters all the same.
+        self.assert_nested_reads({"case": "hs_guards", "post": self.ROWS}, {
+            ("POST", "rows.v_isset", "isset"), ("POST", "rows.v_empty", "empty"), ("POST", "rows.v_exists", "isset"),
+            ("POST", "rows.v_default", "isset"), ("POST", "rows.v_ternary", "isset"), ("POST", "rows.v_cast", "isset"),
+            ("POST", "rows.deep", "read"), ("POST", "rows.deep.v_deep", "isset"),
+            ("POST", "items.0.v_item", "isset"), ("POST", "items.0.v_item_exists", "isset"),
+            ("POST", "rows.v_helper", "isset"), ("POST", "rows.v_helper_read", "read"),
+            ("POST", "rows.v_prop", "isset"), ("POST", "rows.v_ret_list", "read"),
+            ("POST", "rows.v_ret_exists", "isset"), ("POST", "rows.v_ret_var", "isset"),
+        })
+
+    def test_part_sent_as_a_string_still_names_its_keys(self):
+        # The fuzzer first sends rows=fuzz; only this event makes it send rows[key] next. The fixture also checks
+        # $r[0] and $r['1']: a character offset is not a parameter, and rows[0] would replace rows in the config.
+        self.assert_reads({"case": "hs_scalar", "post": {"rows": "fuzz"}}, {
+            ("POST", "rows", "read"), ("POST", "rows", "isset"), ("POST", "rows", "null_coalesce"),
+            ("POST", "rows.s_isset", "isset"), ("POST", "rows.s_empty", "empty"),
+            ("POST", "rows.s_default", "isset"), ("POST", "rows.s_ternary", "isset"),
+            ("POST", "rows.s_return", "isset"),
+            # Not through a variable: recorded since before 0.14.0.
+            ("POST", "rows.2", "isset"), ("POST", "rows", "silent_read"),
+        })
+
+    def test_part_keeps_the_source_it_was_read_from(self):
+        # $_REQUEST shares the nested array of $_POST, so the address alone would name POST.
+        self.assert_nested_reads({"case": "hs_sources", "post": self.ROWS}, {
+            ("REQUEST", "rows.r_isset", "isset"), ("POST", "rows.u_isset", "isset")})
+
+    def test_part_removed_from_post_keeps_its_source(self):
+        # $_REQUEST still holds the array, but the plugin took it from $_POST.
+        self.assert_nested_reads({"case": "hs_moved", "post": self.ROWS}, {
+            ("POST", "rows.m_read", "null_coalesce"), ("POST", "rows.m_isset", "isset")})
+
+    def test_foreach_over_a_part_names_the_compared_element(self):
+        # The expected value of a comparison is only useful with the parameter it belongs to.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                artifact = self.run_identity_fixture({"case": "hs_foreach", "post": {"rows": {"role": "1"}}}, opcache)
+                self.assertIn(("POST", ["rows", "role"], "hs-expected"), [
+                    (e["source"], e["path"], e["comparison_value"]) for e in artifact.get("comparison_events", [])])
+
+    def test_part_of_a_rest_array_stays_rest(self):
+        # The REST exporter drops GET and POST events, so a relabelled read would hide the parameter.
+        self.assert_nested_reads({"case": "hs_rest", "post": self.ROWS}, {
+            ("REST", "POST.rows", "read"), ("REST", "POST.rows.q_read", "null_coalesce")})
+
+    def test_large_request_stays_bounded(self):
+        # The variable names its own path; the helper needs a search, which stops after 256 elements.
+        post = {**{f"p{index}": "1" for index in range(300)}, **self.ROWS}
+        self.assert_nested_reads({"case": "hs_large", "post": post}, {("POST", "rows.l_mark", "isset")})
+
+    def test_plugin_values_are_not_reported_as_parts(self):
+        # A false parameter costs probes and versions.
+        for rows in ({"o": "1"}, "fuzz"):
+            for opcache in (False, True):
+                with self.subTest(rows=rows, opcache=opcache):
+                    reads = self.reads(self.run_identity_fixture({"case": "hs_negative", "post": {"rows": rows}}, opcache))
+                    self.assertEqual({row for row in reads if "no_" in row[1]}, set())
+
+    def test_known_limit_plugin_array_stored_in_post_is_reported(self):
+        # The correct result is set(): $cfg is the plugin's own. Once stored in $_POST it has the address of input.
+        self.assert_reads({"case": "hs_stored", "post": {"o": "1"}}, {("POST", "cfg.x", "isset")})
 
 
 if __name__ == "__main__":

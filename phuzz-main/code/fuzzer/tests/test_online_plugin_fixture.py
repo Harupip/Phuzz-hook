@@ -58,6 +58,9 @@ class OnlinePluginFixtureTests(unittest.TestCase):
             "isset($params['rest_all_hidden'])",
             "wp_ajax_nopriv_hookphuzz_online_discovery_secondary",
             "$_POST['ajax_secondary']",
+            "wp_ajax_nopriv_hookphuzz_online_discovery_rows",
+            "$rows = $_POST['rows'] ?? []",
+            "isset($rows['sub_key'])",
         ):
             self.assertIn(marker, source)
 
