@@ -1072,6 +1072,8 @@ static const zend_op *hookphuzz_find_producer(const zend_op_array *op_array, con
     while (cursor > op_array->opcodes && steps++ < HOOKPHUZZ_GUARD_SCAN_LIMIT) {
         cursor--;
         if ((cursor->result_type & (IS_TMP_VAR | IS_VAR)) != 0 && cursor->result.var == var) return cursor;
+        /* foreach (... as [...]) puts the loop value in op2. */
+        if (cursor->opcode == ZEND_FE_FETCH_R && cursor->op2_type == IS_VAR && cursor->op2.var == var) return cursor;
     }
     return NULL;
 }
@@ -1089,9 +1091,11 @@ static zend_bool hookphuzz_producer_keeps_provenance(const zend_op_array *op_arr
     if (producer == NULL) return 0;
     switch (producer->opcode) {
         case ZEND_FETCH_R: case ZEND_FETCH_IS: case ZEND_FETCH_FUNC_ARG: case ZEND_FETCH_OBJ_R:
-        case ZEND_FETCH_DIM_R: case ZEND_FETCH_DIM_IS: case ZEND_FETCH_DIM_FUNC_ARG:
+        case ZEND_FETCH_DIM_R: case ZEND_FETCH_DIM_IS: case ZEND_FETCH_DIM_FUNC_ARG: case ZEND_FETCH_LIST_R:
         case ZEND_COALESCE: case ZEND_QM_ASSIGN: case ZEND_CAST: case ZEND_ASSIGN: case ZEND_JMP_SET:
             return 1;
+        case ZEND_FE_FETCH_R: /* its result is the key, which is not marked */
+            return producer->op2_type == IS_VAR && producer->op2.var == var;
     }
     return 0;
 }
@@ -1664,7 +1668,6 @@ static const zend_uchar hookphuzz_clear_result_opcodes[] = {
     ZEND_FETCH_STATIC_PROP_FUNC_ARG,
     ZEND_FETCH_CLASS_CONSTANT,
     ZEND_FETCH_CONSTANT,
-    ZEND_FETCH_LIST_R,
     ZEND_INIT_ARRAY,
 };
 static user_opcode_handler_t hookphuzz_previous_handlers[256];
@@ -2177,31 +2180,43 @@ static int hookphuzz_fetch_dim_is_handler(zend_execute_data *execute_data)
         (opline + 1)->opcode == ZEND_COALESCE ? "null_coalesce" : "silent_read");
 }
 
-static int hookphuzz_isempty_dim_obj_handler(zend_execute_data *execute_data)
+/* The mark of an array operand, or NULL when only the address of the array can tell its origin: OPcache reuses
+ * CV slots, and nothing clears the slot of a call result. */
+static hookphuzz_provenance *hookphuzz_array_mark(const zend_execute_data *frame, const zend_op *use,
+    zend_uchar operand_type, const znode_op *operand)
+{
+    hookphuzz_provenance *mark = hookphuzz_find_operand_provenance(frame, operand_type, operand);
+
+    if (mark == NULL || hookphuzz_rest_array_is_current(frame, use, operand_type, mark)) return mark;
+    return operand_type != IS_CV && hookphuzz_producer_keeps_provenance(&frame->func->op_array, use, operand->var)
+        ? mark : NULL;
+}
+
+static int hookphuzz_fetch_list_r_handler(zend_execute_data *execute_data)
 {
     const zend_op *opline = execute_data->opline;
-    const zval *key;
-    hookphuzz_provenance *provenance = NULL;
+
+    /* [$a, $b] = explode(...) is common, and the slot can still hold the mark of an older value. */
+    if (HOOKPHUZZ_PHASE5_G(artifact_enabled) && (opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR)
+        && hookphuzz_array_mark(execute_data, opline, opline->op1_type, &opline->op1) == NULL) {
+        hookphuzz_clear_provenance_for_result(execute_data, opline->op1.var);
+    }
+    return hookphuzz_fetch_dim_handler(execute_data, "read");
+}
+
+/* Records a check that key is in container. provenance is the mark of container; rest_array tells that it is current. */
+static void hookphuzz_record_key_check(const zend_execute_data *execute_data, const zend_op *opline,
+    zval *container, const zval *key, hookphuzz_provenance *provenance, zend_bool rest_array, const char *operation)
+{
     hookphuzz_provenance identity = {0};
     const hookphuzz_element_provenance *element = NULL;
-    zval *container = hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1);
-    const char *operation = (opline->extended_value & ZEND_ISEMPTY) ? "empty" : "isset";
 
-    if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
-    if (opline->op1_type != IS_TMP_VAR && opline->op1_type != IS_VAR && opline->op1_type != IS_CV) {
-        return ZEND_USER_OPCODE_DISPATCH;
-    }
-    /* A CV is matched by address: OPcache reuses slots, so its mark may be stale. A REST array has no known
-     * address, and is null when the request has no JSON body, so its mark is checked wherever it is copied. */
-    provenance = hookphuzz_find_provenance(execute_data, opline->op1.var);
-    if (!hookphuzz_rest_array_is_current(execute_data, opline, opline->op1_type, provenance)) {
-        if (opline->op1_type == IS_CV) provenance = NULL;
-        if (hookphuzz_request_array(container, provenance, &identity)) provenance = &identity;
-    }
-    if (provenance == NULL) return ZEND_USER_OPCODE_DISPATCH;
-    key = zend_get_zval_ptr(opline, opline->op2_type, &opline->op2, execute_data);
-    if (key == NULL || (Z_TYPE_P(key) != IS_STRING && Z_TYPE_P(key) != IS_LONG)) return ZEND_USER_OPCODE_DISPATCH;
+    if (!rest_array && hookphuzz_request_array(container, provenance, &identity)) provenance = &identity;
+    if (provenance == NULL || key == NULL) return;
+    ZVAL_DEREF(key);
+    if (Z_TYPE_P(key) != IS_STRING && Z_TYPE_P(key) != IS_LONG) return;
     /* A key of get_params() that was sent still knows its bucket. */
+    ZVAL_DEREF(container);
     if (provenance->rest_array && Z_TYPE_P(container) == IS_ARRAY) {
         element = hookphuzz_find_element_provenance(Z_ARRVAL_P(container), key);
     }
@@ -2213,7 +2228,73 @@ static int hookphuzz_isempty_dim_obj_handler(zend_execute_data *execute_data)
         hookphuzz_record_event(execute_data, opline, provenance,
             hookphuzz_append_path(provenance, key), operation);
     }
+}
+
+static int hookphuzz_isempty_dim_obj_handler(zend_execute_data *execute_data)
+{
+    const zend_op *opline = execute_data->opline;
+    hookphuzz_provenance *provenance;
+    zend_bool rest_array;
+
+    if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
+    if (opline->op1_type != IS_TMP_VAR && opline->op1_type != IS_VAR && opline->op1_type != IS_CV) {
+        return ZEND_USER_OPCODE_DISPATCH;
+    }
+    /* A CV is matched by address: OPcache reuses slots, so its mark may be stale. A REST array has no known
+     * address, and is null when the request has no JSON body, so its mark is checked wherever it is copied. */
+    provenance = hookphuzz_find_provenance(execute_data, opline->op1.var);
+    rest_array = hookphuzz_rest_array_is_current(execute_data, opline, opline->op1_type, provenance);
+    if (!rest_array && opline->op1_type == IS_CV) provenance = NULL;
+    hookphuzz_record_key_check(execute_data, opline,
+        hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1),
+        zend_get_zval_ptr(opline, opline->op2_type, &opline->op2, execute_data), provenance, rest_array,
+        (opline->extended_value & ZEND_ISEMPTY) ? "empty" : "isset");
     return ZEND_USER_OPCODE_DISPATCH;
+}
+
+/* Reported as isset: both ask whether the client sent the key, and differ only for a JSON null. */
+static void hookphuzz_record_array_key_exists(const zend_execute_data *execute_data, const zend_op *opline,
+    const zend_op *use, zend_uchar operand_type, const znode_op *operand, zval *container, const zval *key)
+{
+    hookphuzz_provenance *mark = hookphuzz_array_mark(execute_data, use, operand_type, operand);
+
+    hookphuzz_record_key_check(execute_data, opline, container, key, mark,
+        hookphuzz_rest_array_is_current(execute_data, use, operand_type, mark), "isset");
+    /* The result is a boolean: a mark its slot still holds would make it look like a request value. */
+    hookphuzz_clear_provenance_for_opline_result(execute_data, opline);
+}
+
+static int hookphuzz_array_key_exists_handler(zend_execute_data *execute_data)
+{
+    const zend_op *opline = execute_data->opline;
+
+    if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
+    hookphuzz_record_array_key_exists(execute_data, opline, opline, opline->op2_type, &opline->op2,
+        hookphuzz_operand_zval(execute_data, opline, opline->op2_type, &opline->op2),
+        hookphuzz_operand_zval(execute_data, opline, opline->op1_type, &opline->op1));
+    return ZEND_USER_OPCODE_DISPATCH;
+}
+
+static zend_bool hookphuzz_is_array_key_exists(const zend_function *function)
+{
+    const zend_string *name = function->common.function_name;
+
+    return function->common.scope == NULL && name != NULL
+        && (zend_string_equals_literal(name, "array_key_exists") || zend_string_equals_literal(name, "key_exists"));
+}
+
+/* An unqualified call in a namespace, and key_exists() anywhere, compile to a function call instead of the opcode. */
+static void hookphuzz_array_key_exists_end_handler(zend_execute_data *call, zval *retval)
+{
+    const zend_execute_data *caller = hookphuzz_guard_caller(call);
+    const zend_op *send;
+
+    (void) retval;
+    if (!HOOKPHUZZ_PHASE5_G(artifact_enabled) || caller == NULL || ZEND_CALL_NUM_ARGS(call) != 2) return;
+    send = hookphuzz_find_send(caller, 2);
+    if (send == NULL) return;
+    hookphuzz_record_array_key_exists(caller, caller->opline, send, send->op1_type, &send->op1,
+        ZEND_CALL_ARG(call, 2), ZEND_CALL_ARG(call, 1));
 }
 
 static int hookphuzz_return_handler(zend_execute_data *execute_data)
@@ -2257,6 +2338,8 @@ static zend_observer_fcall_handlers hookphuzz_observer_init(zend_execute_data *e
             handlers.end = hookphuzz_function_guard_end_handler;
         } else if (hookphuzz_copy_function_for(execute_data->func) != HOOKPHUZZ_COPY_NONE) {
             handlers.end = hookphuzz_copy_end_handler;
+        } else if (hookphuzz_is_array_key_exists(execute_data->func)) {
+            handlers.end = hookphuzz_array_key_exists_end_handler;
         }
         return handlers;
     }
@@ -2790,6 +2873,8 @@ PHP_MINIT_FUNCTION(hookphuzz_opcode)
         || zend_get_user_opcode_handler(ZEND_FETCH_IS) != NULL
         || zend_get_user_opcode_handler(ZEND_FETCH_DIM_IS) != NULL
         || zend_get_user_opcode_handler(ZEND_ISSET_ISEMPTY_DIM_OBJ) != NULL
+        || zend_get_user_opcode_handler(ZEND_ARRAY_KEY_EXISTS) != NULL
+        || zend_get_user_opcode_handler(ZEND_FETCH_LIST_R) != NULL
         || zend_get_user_opcode_handler(ZEND_RETURN) != NULL
         || zend_get_user_opcode_handler(ZEND_RETURN_BY_REF) != NULL
         || zend_get_user_opcode_handler(ZEND_COALESCE) != NULL
@@ -2822,6 +2907,8 @@ PHP_MINIT_FUNCTION(hookphuzz_opcode)
         || zend_set_user_opcode_handler(ZEND_FETCH_IS, hookphuzz_fetch_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_FETCH_DIM_IS, hookphuzz_fetch_dim_is_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_ISSET_ISEMPTY_DIM_OBJ, hookphuzz_isempty_dim_obj_handler) != SUCCESS
+        || zend_set_user_opcode_handler(ZEND_ARRAY_KEY_EXISTS, hookphuzz_array_key_exists_handler) != SUCCESS
+        || zend_set_user_opcode_handler(ZEND_FETCH_LIST_R, hookphuzz_fetch_list_r_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_RETURN, hookphuzz_return_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_RETURN_BY_REF, hookphuzz_return_handler) != SUCCESS
         || zend_set_user_opcode_handler(ZEND_COALESCE, hookphuzz_copy_provenance_handler) != SUCCESS
@@ -2870,6 +2957,8 @@ PHP_MSHUTDOWN_FUNCTION(hookphuzz_opcode)
     if (zend_get_user_opcode_handler(ZEND_FETCH_IS) == hookphuzz_fetch_handler) zend_set_user_opcode_handler(ZEND_FETCH_IS, NULL);
     if (zend_get_user_opcode_handler(ZEND_FETCH_DIM_IS) == hookphuzz_fetch_dim_is_handler) zend_set_user_opcode_handler(ZEND_FETCH_DIM_IS, NULL);
     if (zend_get_user_opcode_handler(ZEND_ISSET_ISEMPTY_DIM_OBJ) == hookphuzz_isempty_dim_obj_handler) zend_set_user_opcode_handler(ZEND_ISSET_ISEMPTY_DIM_OBJ, NULL);
+    if (zend_get_user_opcode_handler(ZEND_ARRAY_KEY_EXISTS) == hookphuzz_array_key_exists_handler) zend_set_user_opcode_handler(ZEND_ARRAY_KEY_EXISTS, NULL);
+    if (zend_get_user_opcode_handler(ZEND_FETCH_LIST_R) == hookphuzz_fetch_list_r_handler) zend_set_user_opcode_handler(ZEND_FETCH_LIST_R, NULL);
     if (zend_get_user_opcode_handler(ZEND_RETURN) == hookphuzz_return_handler) zend_set_user_opcode_handler(ZEND_RETURN, NULL);
     if (zend_get_user_opcode_handler(ZEND_RETURN_BY_REF) == hookphuzz_return_handler) zend_set_user_opcode_handler(ZEND_RETURN_BY_REF, NULL);
     if (zend_get_user_opcode_handler(ZEND_COALESCE) == hookphuzz_copy_provenance_handler) zend_set_user_opcode_handler(ZEND_COALESCE, NULL);
@@ -2970,7 +3059,7 @@ PHP_MINFO_FUNCTION(hookphuzz_opcode)
 {
     php_info_print_table_start();
     php_info_print_table_header(2, "hookphuzz_opcode support", "enabled");
-    php_info_print_table_row(2, "configured user opcodes", "ZEND_FETCH_R, ZEND_FETCH_FUNC_ARG, ZEND_FETCH_OBJ_R, ZEND_FETCH_OBJ_IS, ZEND_FETCH_OBJ_FUNC_ARG, ZEND_FETCH_STATIC_PROP_R, ZEND_FETCH_STATIC_PROP_IS, ZEND_FETCH_STATIC_PROP_FUNC_ARG, ZEND_FETCH_CLASS_CONSTANT, ZEND_FETCH_CONSTANT, ZEND_FETCH_LIST_R, ZEND_INIT_ARRAY, ZEND_FETCH_DIM_R, ZEND_FETCH_DIM_FUNC_ARG, ZEND_FE_RESET_R, ZEND_FE_FETCH_R, ZEND_SEND_VAR, ZEND_SEND_VAR_EX, ZEND_ASSIGN_DIM, ZEND_FETCH_IS, ZEND_FETCH_DIM_IS, ZEND_ISSET_ISEMPTY_DIM_OBJ, ZEND_RETURN, ZEND_RETURN_BY_REF, ZEND_COALESCE, ZEND_QM_ASSIGN, ZEND_CAST, ZEND_ASSIGN, ZEND_JMP_SET, ZEND_IS_EQUAL, ZEND_IS_NOT_EQUAL, ZEND_IS_IDENTICAL, ZEND_IS_NOT_IDENTICAL, ZEND_BOOL_NOT, ZEND_TYPE_CHECK, ZEND_JMPZ, ZEND_JMPNZ, ZEND_SWITCH_STRING, ZEND_IN_ARRAY");
+    php_info_print_table_row(2, "configured user opcodes", "ZEND_FETCH_R, ZEND_FETCH_FUNC_ARG, ZEND_FETCH_OBJ_R, ZEND_FETCH_OBJ_IS, ZEND_FETCH_OBJ_FUNC_ARG, ZEND_FETCH_STATIC_PROP_R, ZEND_FETCH_STATIC_PROP_IS, ZEND_FETCH_STATIC_PROP_FUNC_ARG, ZEND_FETCH_CLASS_CONSTANT, ZEND_FETCH_CONSTANT, ZEND_FETCH_LIST_R, ZEND_INIT_ARRAY, ZEND_FETCH_DIM_R, ZEND_FETCH_DIM_FUNC_ARG, ZEND_FE_RESET_R, ZEND_FE_FETCH_R, ZEND_SEND_VAR, ZEND_SEND_VAR_EX, ZEND_ASSIGN_DIM, ZEND_FETCH_IS, ZEND_FETCH_DIM_IS, ZEND_ISSET_ISEMPTY_DIM_OBJ, ZEND_ARRAY_KEY_EXISTS, ZEND_RETURN, ZEND_RETURN_BY_REF, ZEND_COALESCE, ZEND_QM_ASSIGN, ZEND_CAST, ZEND_ASSIGN, ZEND_JMP_SET, ZEND_IS_EQUAL, ZEND_IS_NOT_EQUAL, ZEND_IS_IDENTICAL, ZEND_IS_NOT_IDENTICAL, ZEND_BOOL_NOT, ZEND_TYPE_CHECK, ZEND_JMPZ, ZEND_JMPNZ, ZEND_SWITCH_STRING, ZEND_IN_ARRAY");
     php_info_print_table_row(2, "artifact output", HOOKPHUZZ_ARTIFACT_DIR);
     php_info_print_table_row(2, "event limit per request", "65536");
     php_info_print_table_end();

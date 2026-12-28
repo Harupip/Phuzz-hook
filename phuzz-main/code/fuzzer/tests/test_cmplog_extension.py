@@ -186,6 +186,7 @@ NAMESPACED_CALLBACK = "HP\\hookphuzz_function_guard_ns_fixture"
 SUPERGLOBAL_IDENTITY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-superglobal-identity-fixture.php"
 COPIED_REQUEST_ARRAY_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-copied-request-array-fixture.php"
 REST_ARRAY_GUARD_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-rest-array-guard-fixture.php"
+KEY_EXISTS_AND_LIST_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-key-exists-and-list-fixture.php"
 
 
 @unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
@@ -709,6 +710,80 @@ class RestArrayGuardRuntimeTests(unittest.TestCase):
             with self.subTest(params=params):
                 self.assert_plugin_guards({"case": "hr_negative", "params": params}, set())
                 self.assert_plugin_guards({"case": "hr_negative_other", "params": params}, set())
+
+
+@unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
+class KeyExistsAndListRuntimeTests(unittest.TestCase):
+    """array_key_exists('k', $_POST) and ['k' => $x] = $_POST name a parameter like isset() and a plain read do."""
+
+    run_fixture = BoolNotRuntimeTests.run_fixture
+    reads = SuperglobalIdentityRuntimeTests.reads
+    assert_reads = SuperglobalIdentityRuntimeTests.assert_reads
+
+    def run_identity_fixture(self, params, opcache):
+        _, artifact = self.run_fixture(params, opcache, KEY_EXISTS_AND_LIST_FIXTURE, IDENTITY_CALLBACK)
+        return artifact
+
+    def test_array_key_exists_names_the_parameter_as_isset_does(self):
+        # Reported as isset: the consumers probe the key when it was not sent and remove it when it was.
+        self.assert_reads({"case": "hk_exists_positive", "get": {"g": "1"}, "cookie": {"c": "1"},
+                           "post": {"e_direct": "1", "rows": {"o": "1"}}}, {
+            ("POST", "e_direct", "isset"), ("POST", "e_unsent", "isset"), ("POST", "e_alias", "isset"),
+            ("GET", "e_get", "isset"), ("COOKIE", "e_cookie", "isset"), ("POST", "e_helper", "isset"),
+            ("POST", "rows", "read"), ("POST", "rows.e_nested", "isset"), ("POST", "e_returned", "isset"),
+            ("POST", "e_reference", "isset"), ("POST", "l_prop", "read"), ("POST", "e_prop", "isset"),
+        })
+
+    def test_array_key_exists_compiled_to_a_call_is_reported_too(self):
+        # Namespaced plugins write the same expression, but PHP compiles it to a function call.
+        self.assert_reads({"case": "hk_exists_called", "post": {"o": "1"}}, {
+            ("POST", "e_key_exists", "isset"), ("POST", "e_namespaced", "isset"),
+            ("POST", "e_namespaced_alias", "isset")})
+
+    def test_destructuring_reads_each_key(self):
+        params = {"case": "hk_list_positive", "get": {"l_get": "1"},
+                  "post": {"l_first": "1", "rows": {"l_nested": "1"}, "items": [{"l_item": "1"}]}}
+        self.assert_reads(params, {
+            ("POST", "l_first", "read"), ("POST", "l_second", "read"), ("POST", "l_alias", "read"),
+            ("POST", "rows", "read"), ("POST", "rows.l_nested", "read"), ("GET", "l_get", "read"),
+            ("POST", "l_returned", "read"), ("POST", "items", "read"), ("POST", "items.0.l_item", "read"),
+            ("POST", "items.0.l_other", "read"), ("POST", "l_helper", "read"), ("POST", "l_prop", "read"),
+            ("POST", "e_prop", "isset"),
+        })
+        # The variable keeps the source of its value, so the comparison gives a branch hint.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                artifact = self.run_identity_fixture(params, opcache)
+                self.assertIn(("POST", ["l_first"], "pay"), [
+                    (e["source"], e["path"], e["comparison_value"]) for e in artifact.get("comparison_events", [])])
+
+    def test_rest_json_array_is_followed(self):
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                reads = self.reads(self.run_identity_fixture({"case": "hk_rest"}, opcache))
+                self.assertEqual({row for row in reads if "." in row[1]}, {
+                    ("REST", "JSON.l_json", "read"), ("REST", "JSON.l_json_call", "read"),
+                    ("REST", "JSON.e_json", "isset"), ("REST", "JSON.e_json_call", "isset")})
+
+    def test_plugin_arrays_are_not_reported_as_input(self):
+        # A false parameter costs probes and versions.
+        for case in ("hk_negative", "hk_negative_more"):
+            with self.subTest(case=case):
+                self.assert_reads({"case": case, "post": {"real": "x"}}, {("POST", "real", "read")})
+
+    def test_result_of_array_key_exists_is_not_a_request_value(self):
+        # A comparison on true/false would become a branch hint that no request value can satisfy.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                artifact = self.run_identity_fixture({"case": "hk_result", "post": {"real": "1"}}, opcache)
+                self.assertEqual(artifact.get("comparison_events", []), [])
+
+    def test_php_semantics_are_unchanged(self):
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                output, _ = self.run_fixture({"case": "hk_semantics", "post": {"s": "v"}}, opcache,
+                                             KEY_EXISTS_AND_LIST_FIXTURE, IDENTITY_CALLBACK)
+                self.assertEqual(output, [1, None, 2, "v", True, False, True, False, True])
 
 
 if __name__ == "__main__":
