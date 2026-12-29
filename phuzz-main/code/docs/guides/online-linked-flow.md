@@ -149,7 +149,7 @@ Từ commit `350df27b` (2026-11-03). Contract đầy đủ ở [online_linked/RE
 - Từ extension 0.13.0 (2026-12-28), `array_key_exists('x', $_POST)` và `['x' => $v] = $_POST` (cả `list()`, mảng lồng nhau và `foreach ($_POST['rows'] as ['id' => $id])`) cũng được ghi, kể cả khi mảng nằm trong biến, thuộc tính, helper, bản chép hoặc là mảng REST. `array_key_exists` (và `key_exists`, và lời gọi trong namespace) được ghi là `isset`, tách mảng được ghi là `read`. Không theo được:
   - Tách mảng bằng tham chiếu (`['x' => &$v] = $d`).
 - Từ extension 0.14.0 (2026-12-28), một phần của mảng request nằm ở chỗ khác cũng được nhận ra: `$r = $_POST['rows']; isset($r['x'])` (cả `?? []`, `isset(...) ? ... : []`, `(array)`, `foreach`), `helper($_POST['rows'])`, `$this->p = $_POST['rows']`, và mảng con do hàm của plugin trả về. Tên được ghi đủ đường dẫn (`rows.x`), Python gửi thành `rows[x]` và bỏ param cha `rows`. Giới hạn:
-  - Khi request gửi `rows` là **chuỗi** (`rows=fuzz`), chỉ `isset`/`empty` trên biến được nhận: gán thẳng, `??`, ternary hoặc hàm trả về. `wp_unslash($_POST['rows'])`, `wp_unslash($_POST)` rồi lấy `rows`, helper, thuộc tính, `foreach` và code kiểm `is_array()` trước cần request gửi mảng thật. Key số trên biến chuỗi (`isset($phone[0])`) cố ý không ghi, vì đó là ký tự đầu của chuỗi.
+  - Khi request gửi `rows` là **chuỗi** (`rows=fuzz`), chỉ `isset`/`empty` trên biến được nhận: gán thẳng, `??`, ternary hoặc hàm trả về. `wp_unslash($_POST['rows'])`, `wp_unslash($_POST)` rồi lấy `rows`, helper, thuộc tính, `foreach` và code kiểm `is_array()` trước cần request gửi mảng thật. Từ 2026-12-29 fuzzer tự gửi thử mảng cho AJAX, xem [Thử dạng mảng cho AJAX](#thử-dạng-mảng-cho-ajax-2026-12-29). Key số trên biến chuỗi (`isset($phone[0])`) cố ý không ghi, vì đó là ký tự đầu của chuỗi.
   - Không theo được: mảng con đã bị plugin ghi thêm, mảng rỗng của `?? []` khi request không gửi `rows`, `foreach (... as &$item)` khi không biến nào khác giữ mảng con, và mảng con của mảng REST.
   - Mỗi lần tìm tối đa 256 phần tử. Request lớn hơn thì `$r = $_POST['rows']` vẫn được, còn helper có thể sót. Với `$d = wp_unslash($_POST); $r = $d['rows']; isset($r['x'])` thì sót sớm hơn, từ khoảng 80 field, vì `$_POST` và `$_REQUEST` được tìm trước bản chép.
   - `helper($_REQUEST['rows'])` và `['x' => $v] = f()` với `f()` trả về `$_REQUEST['rows']` được ghi là `POST` (hoặc `GET`) thay vì `REQUEST`.
@@ -186,6 +186,25 @@ Từ 2026-11-04: `coordinator.py` (`_discover_replay_guards`) và `bridge_cli.py
 - Với AJAX, `isset()`/`empty()`/`??` trên field GET/POST mới mà request **không gửi** trong một field probe hoặc child replay trở thành probe pending (`candidate_reason: unsent_guard`) thay vì input được nhận ngay. Method probe vẫn giữ nguyên một batch.
 - Sau khi child AJAX qua callback baseline, coordinator đọc trace replay của child, probe các guard chưa gửi ngay trên parent đang chạy và tạo version con cháu. Version con cháu chỉ thay child (`not_started_superseded`, `SUPERSEDED_BY_vN`) sau khi baseline của chính nó đạt; vòng lặp bị chặn bởi deadline, version và probe caps.
 - Trong vòng này, child baseline lỗi hoặc chạm version cap chỉ ghi event `REPLAY_GUARD_DISCOVERY` (`REJECTED`/`DEFERRED`), không kết thúc candidate; worker được start một lần cho version cuối đã xác minh.
+
+### Thử dạng mảng cho AJAX (2026-12-29)
+
+Plugin duyệt mảng (`foreach ($_POST['rows'] as $item) isset($item['x'])`) không chạy vòng nào khi fuzzer gửi `rows=fuzz`, nên key con không lộ ra. Stage `ARRAY_RETRY` chạy cuối vòng replay-guard (sau `FUNCTION_GUARD`, `NUMERIC_RETRY`, `STATIC_BRANCH`) và gửi `rows[0][0]=1` **thay cho** `rows=fuzz`. Plan: [2026-12-29-online-array-retry.md](../../../../docs/superpowers/plans/2026-12-29-online-array-retry.md).
+
+- Chọn param giống `NUMERIC_RETRY` (`_text_field_candidates` trong [gate_runner.py](../../fuzzer/online_linked/coordination/gate_runner.py)), chỉ lấy tên không có dấu ngoặc. Candidate mang thêm `probe_name` (`rows[0][0]`); đó là chỗ phân biệt với probe `"1"`.
+- Probe chỉ được nhận khi Zend thấy một **key con của chính mảng đó** (`rows[...]`) mà version chưa có. Param khác lộ ra cùng lúc không tính, vì config gửi lại `rows` dạng chuỗi thì không chạm tới nó nữa. Nếu không có key con thì `NUMERIC_PROBE_NO_NEW_PARAMETER` và param đó không được thử dạng mảng nữa trong hook. Plugin trả 500 khi nhận mảng (`trim()` trên mảng) cũng rơi vào đây, config giữ nguyên.
+- Mỗi param trong vòng đều được gửi, kể cả khi trace của mảng trước đã đọc param đó (không bị `ADMITTED_FROM_TRACE`).
+- Key giả `[0][0]` bị bỏ khỏi kết quả probe nên không vào config. Key con thật (`rows[0][x]`, `rows[x]`) được probe riêng như mọi guard chưa gửi, rồi thay cho `rows`. Code duyệt theo khóa (`$rows[$k]`) mà không đọc key con thì `rows` được thay bằng `rows[0]`.
+- `field_covers()` ([priority_descriptor.py](../../fuzzer/online_linked/coordination/priority_descriptor.py)) nhận mọi key cha: plugin đọc `rows[0]` rồi `rows[0][x]` thì config chỉ có `rows[0][x]` vẫn được handoff.
+- Giới hạn:
+  - Chỉ AJAX, chỉ trên version con. REST, admin-post và hook không sinh version con không được thử.
+  - Param thường nằm sau `is_array($_POST['rows'])` hoặc trong `foreach` (`$_POST['mode']`) vẫn sót, vì request sau gửi lại `rows` dạng chuỗi.
+  - `foreach ($_POST['ids'] as $id)` dùng thẳng `$id`: Zend không ghi phần tử, probe bị loại, `ids=fuzz` giữ nguyên.
+  - Param đã nhận dạng mảng thì các version sau không fuzz dạng chuỗi nữa.
+  - Khi có deadline, mỗi key con có thể tốn một version, nên hook nhiều key con có thể chạm `ONLINE_MAX_VERSIONS`.
+- Đo trên Essential Addons for Elementor Lite 5.7.1 (run `essential-addons-for-elementor-lite-20261229T153848Z`, so với `…20261228T225526Z` trước khi có bước này):
+  - 30 hook có ở cả hai run, không hook nào mất param. Hai hook `eael_product_add_to_cart` có thêm `product_data[0][product_id]`, `product_data[0][variation_id]`, `product_data[0][quantity]`, `cart_item_data[0][name]`; hai hook `woo_checkout_update_order_review` có thêm `orderReviewData[ea_woo_checkout_layout]`.
+  - Chi phí trên 29 hook chạy trọn ở cả hai run: 192 → 292 probe, tổng thời gian các hook tăng khoảng 12%. Khoảng 1/3 phần tăng là do mỗi probe của run sau chậm hơn (1,7 → 2,3 giây), nên phần của bước này ước tính khoảng 8%.
 
 ### Giới hạn auth và đăng ký hook
 
