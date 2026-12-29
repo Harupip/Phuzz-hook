@@ -16,8 +16,8 @@ def verified_fields(replay_result: Mapping[str, Any]) -> set[tuple[str, str]]:
 
 
 def field_covers(field: tuple[str, str], proven: tuple[str, str]) -> bool:
-    # Zend proves the top-level key; the materializer may fuzz nested selectors under it.
-    return field[0] == proven[0] and (field[1] == proven[1] or field[1].split("[", 1)[0] == proven[1])
+    # Zend proves a key; the materializer may fuzz only the selectors nested under it.
+    return field[0] == proven[0] and (field[1] == proven[1] or field[1].startswith(proven[1] + "["))
 
 
 def missing_verified_fields(

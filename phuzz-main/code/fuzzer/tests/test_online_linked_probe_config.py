@@ -5,8 +5,10 @@ from pathlib import Path
 
 from online_linked.coordination.errors import OnlineLinkedError
 from online_linked.coordination.probe_config import (
+    apply_probe_value,
     branch_field_values,
     load_correlated_probe_artifacts,
+    numeric_retry_fields,
     probe_paths,
     probe_request_row,
     probe_runtime_metadata,
@@ -130,6 +132,16 @@ class BranchValueTests(unittest.TestCase):
         marker = {"bucket": "body_params", "name": "request", "value": "payment"}
         probe = {"name": "plan", "source": "POST", "location": "form"}
         self.assertEqual(static_branch_fields({"static_branch_fields": [marker]}, probe), [marker])
+
+    def test_array_probe_replaces_the_text_field(self):
+        # PHP keeps the last of rows[0][0]=1 and rows=fuzz, so the text field must be gone.
+        config = {"body_params": {"data": [{"name": "rows", "value": "fuzz"}, {"name": "id", "value": "7"}]}}
+        probe = {"name": "rows", "source": "POST", "location": "form", "probe_value": "1", "probe_name": "rows[0][0]"}
+        apply_probe_value(config, probe)
+        self.assertEqual(config["body_params"]["data"],
+                         [{"name": "rows[0][0]", "value": "1"}, {"name": "id", "value": "7"}])
+        # The array only opens the callback: "rows=1" must not be pinned in the published config.
+        self.assertEqual(numeric_retry_fields({}, probe), [])
 
     def test_numeric_and_function_guard_probes_are_not_branch_fields(self):
         self.assertEqual(static_branch_fields({}, {"name": "id", "source": "POST", "location": "form", "probe_value": "1"}), [])

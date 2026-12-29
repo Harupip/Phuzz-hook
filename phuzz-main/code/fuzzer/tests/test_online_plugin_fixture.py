@@ -61,6 +61,9 @@ class OnlinePluginFixtureTests(unittest.TestCase):
             "wp_ajax_nopriv_hookphuzz_online_discovery_rows",
             "$rows = $_POST['rows'] ?? []",
             "isset($rows['sub_key'])",
+            "wp_ajax_nopriv_hookphuzz_online_discovery_items",
+            "foreach ($items as $item)",
+            "isset($item['sku'])",
         ):
             self.assertIn(marker, source)
 

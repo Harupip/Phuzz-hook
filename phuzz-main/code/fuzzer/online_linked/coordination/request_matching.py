@@ -483,4 +483,6 @@ def probe_context_key(
         input_hash,
         # Several values may flip one function guard on the same field: each is its own probe.
         *([probe["guard_key"], str(probe.get("probe_value"))] if probe.get("guard_key") is not None else []),
+        # The array form of a field is another probe than its "1" retry.
+        *([str(probe["probe_name"])] if probe.get("probe_name") else []),
     ], separators=(",", ":"))

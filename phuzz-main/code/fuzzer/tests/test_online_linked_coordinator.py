@@ -666,7 +666,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                     attempts = coordinator.state["probe_attempts"]
                     numeric = [a for a in attempts if a["candidate"].get("probe_value") == "1"]
                     self.assertEqual([(a["candidate"]["name"], a["reason"]) for a in numeric],
-                                     [("body_key", "NUMERIC_PROBE_NO_NEW_PARAMETER")])
+                                     [("body_key", "NUMERIC_PROBE_NO_NEW_PARAMETER")] * 2)
                     self.assertEqual(len(methods), 2 + len(numeric))
                     self.assertEqual(len(attempts) - len(numeric), 1)
                     self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
@@ -684,6 +684,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         probe_status=200, deadline=None, send_cost=0.0, version_cap=None, v2_replay_unread=(),
         send_cost_by_run_id=None, numeric_gates=None, evidence_origin=None, missing_status=None,
         function_guards=None, static_source=None, static_zip_member="fixture/cb.php", static_params=(),
+        array_gates=None,
     ):
         """Cookie Notice shape: PHP evaluates isset(action, cn_param, cn_nonce) left to right
         and stops at the first absent field, so each request reveals one more guard.
@@ -735,8 +736,29 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
         identity = canonical_identity_id(candidate_from_seed_item(raw, plugin_slug="fixture"))
         sends: list[dict] = []
 
+        def php_parse(flat):
+            """Nest ``a[0][b]`` names the way PHP fills $_POST; the last field wins."""
+            root = {}
+            for name, value in flat.items():
+                parts = [p for p in re.split(r"\[|\]", name) if p]
+                node = root
+                for part in parts[:-1]:
+                    if not isinstance(node.get(part), dict):
+                        node[part] = {}
+                    node = node[part]
+                node[parts[-1]] = value
+
+            def shape(node):
+                if not isinstance(node, dict):
+                    return node
+                keys = list(node)
+                values = [shape(node[key]) for key in keys]
+                return values if keys == [str(i) for i in range(len(keys))] else dict(zip(keys, values))
+
+            return {name: shape(value) for name, value in root.items()}
+
         def php(request_id, run_id, method, query, body, auth_context, status):
-            touched = []
+            touched, value_reads = [], set()
             guard_events, late_reads = [], []
 
             def walk(chain):
@@ -744,11 +766,41 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 for group in chain:
                     names = group if isinstance(group, tuple) else (group,)
                     touched.extend(names)
-                    if any(name not in body for name in names):
+                    if any(name not in body and name not in parsed for name in names):
                         return False
                 return True
 
+            parsed = php_parse(body) if array_gates else body
             passed = walk(("action", *guards))
+            for field, (kind, behind) in (array_gates or {}).items():
+                value = parsed.get(field)
+                if not passed:
+                    break
+                if not isinstance(value, (dict, list)):
+                    if kind == "trim":
+                        walk(behind)
+                    continue
+                if kind == "trim":  # trim() on an array is a TypeError.
+                    status, passed = 500, False
+                elif kind == "map":
+                    walk([tuple(f"{field}[{name}]" for name in behind)])
+                elif kind == "open":  # if (is_array($_POST[field])) use($_POST["other"])
+                    touched.extend(behind)
+                    value_reads.update(behind)
+                else:
+                    for key, item in value.items() if isinstance(value, dict) else enumerate(value):
+                        row = f"{field}[{key}]"
+                        if kind == "foreach":  # foreach ($rows as $item) isset($item["pid"])
+                            walk([tuple(f"{row}[{name}]" for name in behind)])
+                            continue
+                        # $rows[$i] is a read of the row itself: "index" goes on to $rows[$i]["pid"],
+                        # "dyn" to every key the row was sent with, "flat" stops there.
+                        nested = behind if kind == "index" else ()
+                        if kind == "dyn" and isinstance(item, (dict, list)):
+                            nested = item if isinstance(item, dict) else range(len(item))
+                        names = [row, *(f"{row}[{name}]" for name in nested)]
+                        touched.extend(names)
+                        value_reads.update(names)
             for gate, behind in (numeric_gates or {}).items():
                 # absint("fuzz") and absint("probe") are 0: only a positive number opens the rest.
                 if passed and str(body.get(gate, "")).isdigit() and int(body[gate]) > 0:
@@ -783,7 +835,7 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 "target_plugin": "fixture", "http_method": method, "response": {"status_code": status},
                 "hook_name": parent["hook_name"], "callback_id": parent["callback_id"],
                 "auth_context": auth_context, "canonical_identity_id": identity,
-                "request_params": {"query_params": query, "body_params": body,
+                "request_params": {"query_params": query, "body_params": parsed,
                                    "headers": {"Content-Type": "application/x-www-form-urlencoded"}},
                 "hook_coverage": {"executed_callbacks": {parent["callback_id"]: {"callback_id": parent["callback_id"]}}},
             }
@@ -793,16 +845,21 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
 
             def forms(name):
                 # isset($_POST[gate]) ? absint($_POST[gate]) : 0 reads the value only when it was sent.
-                gates = {**(numeric_gates or {}), **(function_guards or {})}
-                return ["isset", "read"] if name in gates and name in body else ["isset"]
+                gates = {**(numeric_gates or {}), **(function_guards or {}), **(array_gates or {})}
+                if name in value_reads:
+                    return ["read"]
+                return ["isset", "read"] if name in gates and name in parsed else ["isset"]
+
+            def path(name):
+                return [int(p) if p.isdigit() else p for p in re.split(r"\[|\]", name) if p]
             zend = {
                 "schema_version": 3, "request_id": request_id, "run_id": run_id, "request_method": method,
                 "target_loading": {"load_status": "loaded", "file_target_count": 1},
                 "callback_summaries": [{"callback": callback, "unique_parameters": [{
-                    "source": "POST", "path": [name], "helper_depth": 0,
+                    "source": "POST", "path": path(name), "helper_depth": 0,
                     "observed_count": 1, "access_forms": forms(name),
                 } for name in touched if owner[name] == callback]} for callback in sorted(set(owner.values()))],
-                "events": [{"source": "POST", "path": [name], "operation": operation,
+                "events": [{"source": "POST", "path": path(name), "operation": operation,
                             "callback_context": {"attributed": True, "root_callback": owner[name], "depth": 0}}
                            for name in touched for operation in forms(name)] + [
                     {"source": "POST", "path": [name], "operation": "read", "line": 90,
@@ -1135,7 +1192,8 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 Path(tmp), guards=("form_id",), numeric_gates={"form_id": ()},
             )
             probes = [send for send in sends if "-probe-" in send["run_id"]]
-            self.assertEqual([probe["body"].get("form_id") for probe in probes], ["1"])
+            self.assertEqual([{k: v for k, v in probe["body"].items() if k != "action"} for probe in probes],
+                             [{"form_id": "1"}, {"form_id[0][0]": "1"}])
             self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
             self.assertEqual(coordinator._active_version, "v1")
             self.assertEqual(log.count("worker_start"), 1)
@@ -1144,6 +1202,145 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
                 and event.get("reason") == "NUMERIC_PROBE_NO_NEW_PARAMETER"
                 for event in coordinator.state["events"]
             ))
+
+    def _array_probes(self, sends):
+        return [send for send in sends
+                if "-probe-" in send["run_id"] and any(name.endswith("[0][0]") for name in send["body"])]
+
+    def test_array_retry_finds_keys_behind_a_foreach(self):
+        # foreach ($_POST['rows'] as $item) runs no round on "fuzz": only an array shows the keys of an item.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("rows",), array_gates={"rows": ("foreach", ("pid", "vid"))},
+            )
+            probes = [send["body"] for send in sends if "-probe-" in send["run_id"]]
+            # The "1" retry of the same field comes first and must not make this one look like a duplicate.
+            self.assertEqual(probes[0]["rows"], "1")
+            self.assertEqual(probes[1], {"action": "fixture", "rows[0][0]": "1"})
+            active = coordinator._version(coordinator._active_version)
+            self.assertEqual(self._published_body(active)[0],
+                             {"action": "fixture", "rows[0][pid]": "fuzz", "rows[0][vid]": "fuzz"})
+            self.assertNotIn("numeric_retry_fields", active)
+            self.assertIn("ARRAY_RETRY", self._discovery_reasons(coordinator, "v1"))
+
+    def test_array_retry_finds_keys_behind_is_array(self):
+        # is_array($_POST['rows']) is false for "fuzz".
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("rows",), array_gates={"rows": ("map", ("x",))},
+            )
+            self.assertEqual(self._published_body(coordinator._version(coordinator._active_version))[0],
+                             {"action": "fixture", "rows[x]": "fuzz"})
+
+    def test_array_retry_that_breaks_the_callback_changes_nothing(self):
+        # trim($_POST['rows']) is a TypeError on an array: the working text config must survive.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("rows",), array_gates={"rows": ("trim", ("later",))},
+            )
+            self.assertIn(500, [send["status"] for send in self._array_probes(sends)])
+            attempt = next(attempt for attempt in coordinator.state["probe_attempts"]
+                           if attempt["candidate"].get("probe_name") == "rows[0][0]")
+            self.assertEqual(attempt["reason"], "NUMERIC_PROBE_NO_NEW_PARAMETER")
+            self.assertEqual(self._published_body(coordinator._version(coordinator._active_version))[0],
+                             {"action": "fixture", "rows": "fuzz", "later": "fuzz"})
+            self.assertIsNone(coordinator.state["terminal_status"])
+
+    def test_array_retry_tries_each_field_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=("rows", "list"), version_cap=10,
+                array_gates={"rows": ("foreach", ("pid",)), "list": ("map", ("k",))},
+            )
+            self.assertEqual(set(self._published_body(coordinator._version(coordinator._active_version))[0]),
+                             {"action", "rows[0][pid]", "list[k]"})
+            for name in ("rows[0][0]", "list[0][0]"):
+                self.assertEqual(sum(name in send["body"] for send in self._array_probes(sends)), 1, name)
+
+    def test_array_retry_does_not_repeat_a_field_an_array_was_useless_for(self):
+        # note is plain text; the version rows leads to must not send note[0][0] again.
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=(("note", "rows"),), version_cap=10,
+                array_gates={"note": ("map", ()), "rows": ("foreach", ("pid",))},
+            )
+            self.assertEqual(self._published_body(coordinator._version(coordinator._active_version))[0],
+                             {"action": "fixture", "note": "fuzz", "rows[0][pid]": "fuzz"})
+            self.assertEqual(sum("note[0][0]" in send["body"] for send in self._array_probes(sends)), 1)
+
+    def test_array_retry_needs_a_key_of_the_array_itself(self):
+        # if (is_array($_POST['id'])) $_POST['type']: the config sends id as text again, so type would be
+        # published but never reached.
+        for origin in (None, "v0_gate"):
+            with self.subTest(origin=origin), tempfile.TemporaryDirectory() as tmp:
+                coordinator, log, sends = self._guard_chain_campaign(
+                    Path(tmp), guards=("id",), array_gates={"id": ("open", ("type",))}, evidence_origin=origin,
+                    version_cap=10, deadline=1000.0, send_cost=1.0,
+                )
+                self.assertEqual(self._published_body(coordinator._version(coordinator._active_version))[0],
+                                 {"action": "fixture", "id": "fuzz"})
+                self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
+                attempt = next(attempt for attempt in coordinator.state["probe_attempts"]
+                               if attempt["candidate"].get("probe_name"))
+                self.assertEqual(attempt["reason"], "NUMERIC_PROBE_NO_NEW_PARAMETER")
+
+    def test_array_retry_useless_array_does_not_hide_the_next_one(self):
+        # The trace of id[0][0] also reads rows; that must not count as an answer for rows[0][0].
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=(("id", "rows"),), version_cap=10, deadline=1000.0, send_cost=1.0,
+                array_gates={"id": ("open", ("type",)), "rows": ("foreach", ("pid",))},
+            )
+            self.assertEqual(self._published_body(coordinator._version(coordinator._active_version))[0],
+                             {"action": "fixture", "id": "fuzz", "rows[0][pid]": "fuzz"})
+
+    ARRAY_SHAPES = {
+        "foreach": ({"rows": ("foreach", ("pid", "vid"))}, ["rows[0][pid]", "rows[0][vid]"]),
+        "index": ({"rows": ("index", ("pid",))}, ["rows[0][pid]"]),
+        "dyn": ({"rows": ("dyn", ())}, ["rows[0]"]),
+        "flat": ({"rows": ("flat", ())}, ["rows[0]"]),
+        "two": ({"rows": ("foreach", ("pid", "vid")), "list": ("map", ("k",))},
+                ["list[k]", "rows[0][pid]", "rows[0][vid]"]),
+    }
+
+    def _assert_array_shape(self, shape, origin=None):
+        # Real runs always have a deadline, and the published config is what the worker fuzzes.
+        gates, names = self.ARRAY_SHAPES[shape]
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinator, log, sends = self._guard_chain_campaign(
+                Path(tmp), guards=(tuple(gates),) if len(gates) > 1 else tuple(gates), array_gates=gates,
+                evidence_origin=origin, version_cap=10, deadline=1000.0, send_cost=1.0,
+            )
+            self.assertEqual(self._published_body(coordinator._version(coordinator._active_version))[0],
+                             {"action": "fixture", **{name: "fuzz" for name in names}})
+            self.assertEqual(log.count("worker_start"), 1)
+            self.assertEqual(coordinator.state["pending_probe_queue"], [])
+            # Every array is first tried from v1, and no key found on the way is tried as an array itself.
+            first_run: dict[str, str] = {}
+            for send in self._array_probes(sends):
+                for name in send["body"]:
+                    if name.endswith("[0][0]"):
+                        first_run.setdefault(name, send["run_id"].split("-probe-")[0])
+            self.assertEqual(first_run, {f"{field}[0][0]": "run-v1-replay" for field in gates})
+
+    def test_array_retry_with_a_deadline_foreach(self):
+        self._assert_array_shape("foreach")
+
+    def test_array_retry_with_a_deadline_row_read_by_key(self):
+        # $rows[$i]['pid'] proves rows[0] too; a config holding only rows[0][pid] must still reach the worker.
+        self._assert_array_shape("index")
+
+    def test_array_retry_with_a_deadline_never_publishes_the_made_up_key(self):
+        # A callback that walks whatever it was sent also reads rows[0][0], a key only the probe invented.
+        self._assert_array_shape("dyn")
+        self._assert_array_shape("dyn", origin="v0_gate")
+
+    def test_array_retry_with_a_deadline_flat_list_read_by_key(self):
+        self._assert_array_shape("flat")
+
+    def test_array_retry_with_a_deadline_two_arrays_share_one_config(self):
+        # Stopping after the first accepted array would leave each field's keys in a config of its own.
+        self._assert_array_shape("two")
 
     MODE_GUARD_KEY = ["in_array", "fixture_callback", "POST", ["mode"], 50]
 
@@ -1169,12 +1366,12 @@ class OnlineLinkedCoordinatorTests(unittest.TestCase):
             coordinator, log, sends = self._guard_chain_campaign(
                 Path(tmp), guards=("mode",), function_guards={"mode": (("alpha", "beta"), ())},
             )
-            self.assertEqual(self._discovery_reasons(coordinator, "v1"), ["FUNCTION_GUARD", "NUMERIC_RETRY"])
-            self.assertEqual(self._probe_values(sends, "mode"), ["alpha", "beta", "1"])
+            self.assertEqual(self._discovery_reasons(coordinator, "v1"), ["FUNCTION_GUARD", "NUMERIC_RETRY", "ARRAY_RETRY"])
+            self.assertEqual(self._probe_values(sends, "mode"), ["alpha", "beta", "1", None])
             rejected = [event["reason"] for event in coordinator.state["events"]
                         if event.get("kind") == "PARAMETER_PROBE" and event.get("status") == "REJECTED"]
             self.assertEqual(rejected, ["FUNCTION_GUARD_PROBE_NOT_FLIPPED", "FUNCTION_GUARD_PROBE_NOT_FLIPPED",
-                                        "NUMERIC_PROBE_NO_NEW_PARAMETER"])
+                                        "NUMERIC_PROBE_NO_NEW_PARAMETER", "NUMERIC_PROBE_NO_NEW_PARAMETER"])
             self.assertEqual([v["version"] for v in coordinator.state["versions"]], ["v0", "v1"])
             self.assertEqual(coordinator._active_version, "v1")
 

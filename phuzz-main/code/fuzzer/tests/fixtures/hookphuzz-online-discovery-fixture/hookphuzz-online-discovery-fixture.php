@@ -140,6 +140,18 @@ function hookphuzz_online_discovery_rows_ajax(): void
     wp_send_json(['found' => isset($rows['sub_key']) ? $rows['sub_key'] : '']);
 }
 
+function hookphuzz_online_discovery_items_ajax(): void
+{
+    $items = $_POST['items'] ?? [];
+    $found = '';
+    if (is_array($items)) {
+        foreach ($items as $item) {
+            $found = isset($item['sku']) ? $item['sku'] : $found;
+        }
+    }
+    wp_send_json(['found' => $found]);
+}
+
 add_action('rest_api_init', static function (): void {
     register_rest_route('hookphuzz-online/v1', '/probe', [
         'methods' => 'GET',
@@ -186,3 +198,5 @@ add_action('wp_ajax_nopriv_hookphuzz_online_discovery_mode', 'hookphuzz_online_d
 add_action('wp_ajax_hookphuzz_online_discovery_mode', 'hookphuzz_online_discovery_mode_ajax');
 add_action('wp_ajax_nopriv_hookphuzz_online_discovery_rows', 'hookphuzz_online_discovery_rows_ajax');
 add_action('wp_ajax_hookphuzz_online_discovery_rows', 'hookphuzz_online_discovery_rows_ajax');
+add_action('wp_ajax_nopriv_hookphuzz_online_discovery_items', 'hookphuzz_online_discovery_items_ajax');
+add_action('wp_ajax_hookphuzz_online_discovery_items', 'hookphuzz_online_discovery_items_ajax');

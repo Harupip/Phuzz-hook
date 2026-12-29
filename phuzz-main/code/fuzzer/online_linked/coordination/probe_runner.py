@@ -388,7 +388,8 @@ class ProbeRunner:
                     deferred = [dict(item["candidate"]) for item in queue[index:]]
                     break
             index += 1
-            if candidate.get("method_probe") is not True and _method_parameter_key(
+            # An array probe asks for the keys under its field, which a read of the field does not answer.
+            if candidate.get("method_probe") is not True and not candidate.get("probe_name") and _method_parameter_key(
                 candidate, str(candidate.get("probe_method") or parent.get("resolved_method") or ""),
             ) in accepted_keys:
                 # A saved per-field probe whose field an earlier trace already proved.
@@ -462,7 +463,8 @@ class ProbeRunner:
             if nested is False:
                 hidden = queue[index]
                 break
-            if deadline is not None and (status is None or 200 <= status < 300):
+            # An array probe only opens follow-ups: stopping here would split two array fields over two versions.
+            if deadline is not None and not candidate.get("probe_name") and (status is None or 200 <= status < 300):
                 deferred = [dict(item["candidate"]) for item in queue[index:]]
                 break
         for candidate in deferred:
@@ -807,6 +809,13 @@ class ProbeRunner:
             return self._finish_probe_failure(parent, evidence, attempt, "PROBE_CONVERGENCE_FAILED", deadline, detail=str(exc))
         probe_parameters = probe_result.get("new_parameters") if isinstance(probe_result, Mapping) else None
         observed_parameters = probe_result.get("observed_parameters") if isinstance(probe_result, Mapping) else None
+        if probe.get("probe_name"):
+            # The callback walked the array it was sent: the made-up key is not one of its parameters.
+            probe_parameters, observed_parameters = (
+                [row for row in rows if not (isinstance(row, Mapping) and row.get("name") == probe["probe_name"])]
+                if isinstance(rows, list) else rows
+                for rows in (probe_parameters, observed_parameters)
+            )
         all_probe_parameters = []
         if isinstance(probe_parameters, list):
             all_probe_parameters.extend(probe_parameters)
@@ -814,6 +823,12 @@ class ProbeRunner:
             all_probe_parameters.extend(observed_parameters)
         if not all_probe_parameters:
             return self._finish_probe_failure(parent, evidence, attempt, "PROBE_NO_CORRELATED_READ", deadline)
+        # An array is worth a version only for a key of its own: the published config holds the array through
+        # that key, and without one it sends text again and never reaches what the array opened.
+        revealing = all_probe_parameters if not probe.get("probe_name") else [
+            row for row in all_probe_parameters
+            if isinstance(row, Mapping) and str(row.get("name")).startswith(f"{probe['name']}[")
+        ]
         if probe.get("static_branch") is True and not reveals_unknown_parameter(
             all_probe_parameters, parent.get("known_parameters"),
         ):
@@ -821,7 +836,7 @@ class ProbeRunner:
             return self._finish_probe_failure(parent, evidence, attempt, "STATIC_BRANCH_NO_NEW_PARAMETER", deadline)
         if probe.get("probe_value") is not None and (
             probe.get("guard_ambiguous") is True
-            or not reveals_unknown_parameter(all_probe_parameters, parent.get("known_parameters"))
+            or not reveals_unknown_parameter(revealing, parent.get("known_parameters"))
         ):
             # Only new reads justify a version that changes a value the parent already sends,
             # or a function guard flipped the intended way past which the callback goes further.

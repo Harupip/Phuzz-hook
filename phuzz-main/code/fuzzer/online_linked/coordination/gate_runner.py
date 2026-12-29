@@ -241,7 +241,8 @@ class GateRunner:
         """Probe guards that a passed AJAX replay hit on fields it never sent.
 
         A round with no such guard retries each sent non-numeric field with ``"1"``
-        and keeps the retry only when its trace shows a field the version lacks.
+        and later as an array, and keeps a retry only when its trace shows a field
+        the version lacks.
         The running parent sends each probe and child baseline. A descendant replaces
         ``child`` only after its own callback baseline passes; every round adds one
         version, so the loop is bounded by the version and probe caps.
@@ -290,8 +291,8 @@ class GateRunner:
                 ][:1]
                 reason = "METHOD_TRANSITION"
             # Without a guard to probe, a sent value is retried: function-guard values, then "1", then the
-            # allowlist values static code puts above a read Zend never saw.
-            stages = [reason] if probes else ["FUNCTION_GUARD", "NUMERIC_RETRY", "STATIC_BRANCH"]
+            # allowlist values static code puts above a read Zend never saw, then an array.
+            stages = [reason] if probes else ["FUNCTION_GUARD", "NUMERIC_RETRY", "STATIC_BRANCH", "ARRAY_RETRY"]
             next_child, sent, unavailable = None, False, False
             for stage in stages:
                 if sent and (
@@ -299,12 +300,13 @@ class GateRunner:
                     or (deadline is not None and self._host.clock() >= deadline)
                 ):
                     break
-                if stage in {"FUNCTION_GUARD", "NUMERIC_RETRY", "STATIC_BRANCH"}:
+                if stage in {"FUNCTION_GUARD", "NUMERIC_RETRY", "STATIC_BRANCH", "ARRAY_RETRY"}:
                     try:
                         numeric_seeds, probes = (
                             self.function_guard_probes(current, evidence, raw_report) if stage == "FUNCTION_GUARD"
                             else self.numeric_retry_probes(current, evidence, raw_report, result)
                             if stage == "NUMERIC_RETRY" else self.static_branch_probes(current, evidence, raw_report)
+                            if stage == "STATIC_BRANCH" else self.array_retry_probes(current, evidence, raw_report, result)
                         )
                     except (OSError, ValueError, zipfile.BadZipFile) as exc:
                         self._host._record_event({
@@ -408,18 +410,17 @@ class GateRunner:
                 })
         return current
 
-    def numeric_retry_probes(
-        self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],
-        replay_result: Mapping[str, Any],
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-        """Materialize one ``"1"`` probe per sent field a number guard may stop (see the spec of 2026-12-08)."""
+    def _text_field_candidates(
+        self, current: Mapping[str, Any], evidence: Mapping[str, Any], replay_result: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Sent fields whose text value this replay reads and no earlier retry has proven."""
         config = json.loads(filesystem_path(Path(str(current["config_path"]))).read_text(encoding="utf-8-sig"))
         # A field already sent with a function-guard value keeps it: "1" would undo that flip.
         retried = {
             (str(field.get("bucket")), str(field.get("name")))
             for field in current.get("numeric_retry_fields") or [] if isinstance(field, Mapping)
         }
-        candidates = [
+        return [
             candidate for candidate in numeric_retry_candidates(
                 current.get("known_parameters"), replay_result.get("observed_parameters"), config, evidence,
             ) if (
@@ -427,9 +428,40 @@ class GateRunner:
                 str(candidate.get("name")),
             ) not in retried
         ]
+
+    def numeric_retry_probes(
+        self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],
+        replay_result: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Materialize one ``"1"`` probe per sent field a number guard may stop (see the spec of 2026-12-08)."""
+        candidates = self._text_field_candidates(current, evidence, replay_result)
         if not candidates:
             return None, []
         return _materialize_ajax_runtime_probes(raw_report, candidates)
+
+    def array_retry_probes(
+        self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],
+        replay_result: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Materialize one ``name[0][0]=1`` probe per top-level field, unless an array already showed nothing new.
+
+        Two levels, because ``$item["key"]`` on a string is an error in PHP 8.
+        """
+        tried = {
+            (str(candidate.get("source") or "").upper(), str(candidate.get("name")))
+            for attempt in self._host.state.get("probe_attempts", [])
+            if isinstance(candidate := attempt.get("candidate"), Mapping) and candidate.get("probe_name")
+            and attempt.get("reason") == "NUMERIC_PROBE_NO_NEW_PARAMETER"
+        }
+        candidates = [
+            candidate for candidate in self._text_field_candidates(current, evidence, replay_result)
+            if "[" not in str(candidate["name"])
+            and (str(candidate["source"]).upper(), str(candidate["name"])) not in tried
+        ]
+        if not candidates:
+            return None, []
+        merged, rows = _materialize_ajax_runtime_probes(raw_report, candidates)
+        return merged, [{**row, "probe_name": f"{row['name']}[0][0]"} for row in rows]
 
     def function_guard_probes(
         self, current: Mapping[str, Any], evidence: Mapping[str, Any], raw_report: Mapping[str, Any],

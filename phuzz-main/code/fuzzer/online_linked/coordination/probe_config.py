@@ -62,6 +62,9 @@ def apply_probe_value(config: dict[str, Any], probe: Mapping[str, Any]) -> None:
         raise OnlineLinkedError("PROBE_VALUE_FIELD_MISSING")
     row["value"] = str(probe["probe_value"])
     row.pop("seeds", None)
+    if probe.get("probe_name"):
+        # PHP keeps the last of rows[0][0]=1 and rows=fuzz: the array replaces the text field.
+        row["name"] = str(probe["probe_name"])
 
 
 def set_field_values(config: Mapping[str, Any], fields: Sequence[Mapping[str, str]]) -> None:
@@ -81,7 +84,9 @@ def numeric_retry_fields(
     for field in evidence.get("numeric_retry_fields") or []:
         if isinstance(field, Mapping):
             fields[(str(field.get("bucket")), str(field.get("name")))] = str(field.get("value"))
-    if probe is not None and probe.get("probe_value") is not None and _probe_value_section(probe):
+    if probe is not None and probe.get("probe_value") is not None and not probe.get("probe_name") and (
+        _probe_value_section(probe)
+    ):
         fields[(_probe_value_section(probe), str(probe.get("name")))] = str(probe["probe_value"])
     return [{"bucket": bucket, "name": name, "value": value} for (bucket, name), value in fields.items()]
 

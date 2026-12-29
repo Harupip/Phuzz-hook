@@ -25,6 +25,11 @@ class PriorityDescriptorTests(unittest.TestCase):
         self.assertFalse(field_covers(("query_params", "a[b]"), proven))
         self.assertFalse(field_covers(("body_params", "ab"), proven))
 
+    def test_field_covers_a_row_through_its_nested_key(self):
+        """$rows[0]["pid"] proves both keys, while the config holds only the inner one."""
+        self.assertTrue(field_covers(("body_params", "a[0][b]"), ("body_params", "a[0]")))
+        self.assertFalse(field_covers(("body_params", "a[01][b]"), ("body_params", "a[0]")))
+
     def test_missing_and_targets_are_sorted(self):
         """Missing proof blocks handoff, while targets retain only fuzzable proven selectors."""
         verified = {("body_params", name) for name in ("z_missing", "a_missing", "cfx_settings")}
