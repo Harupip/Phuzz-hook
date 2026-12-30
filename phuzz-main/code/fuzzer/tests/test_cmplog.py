@@ -451,6 +451,58 @@ class CmpLogNormalizationTests(unittest.TestCase):
         )
 
 
+class ArrayIndexHintTests(unittest.TestCase):
+    """PHP stores the 0 of ``items[0][id]`` as an integer key; the config names the field ``items[0][id]``."""
+
+    @staticmethod
+    def artifact(path, opcode="JMPZ", target="0", **extra):
+        return {"request_id": "r-index", "comparison_events": [{
+            "callback": "Demo::handle", "opcode": opcode, "source": "POST", "path": path,
+            "runtime_value": "fuzz", "comparison_value": target, **extra,
+        }]}
+
+    def test_hint_changes_only_the_row_that_was_compared(self):
+        fuzz = {"body_params": {"items[0][id]": "fuzz", "items[1][id]": "fuzz"}}
+        hints = normalize_comparison_events(self.artifact(["items", 1, "id"]), fuzz)
+        self.assertEqual([hint["parameter"] for hint in hints], ["items[1][id]"])
+        self.assertEqual(apply_cmplog_hint(fuzz, hints[0])["fuzz_params"]["body_params"],
+                         {"items[0][id]": "fuzz", "items[1][id]": "0"})
+
+    def test_empty_isset_and_function_guards_reach_an_indexed_field(self):
+        fuzz = {"body_params": {"items[0][id]": "fuzz"}}
+        path = ["items", 0, "id"]
+        for artifact, expected in [
+            ({"request_id": "r-index", "events": [empty_guard("POST", path)]}, {"items[0][id]": ""}),
+            ({"request_id": "r-index", "events": [empty_guard("POST", path, "isset")]}, {}),
+            (self.artifact(path, "FUNCTION_GUARD", None, function="in_array", allowed_values=["a"],
+                           allowed_values_truncated=False, strict=False, result=False, link="provenance"),
+             {"items[0][id]": "a"}),
+        ]:
+            with self.subTest(artifact=artifact):
+                hints = normalize_comparison_events(artifact, fuzz)
+                self.assertEqual(len(hints), 1)
+                self.assertEqual(apply_cmplog_hint(fuzz, hints[0])["fuzz_params"]["body_params"], expected)
+
+    def test_indexed_hint_is_sent_in_the_form_body(self):
+        worker = object.__new__(Fuzzer)
+        worker.config = {}
+        worker.scoring_formula = SimpleNamespace(calculate_priority=lambda c: 1)
+        worker.fuzzer_id = 1
+        parent = Candidate(http_target="http://web/", http_method="POST",
+                           fuzz_params={"body_params": {"items[0][id]": "fuzz", "items[0][qty]": "keep"}})
+        worker.cmplog_hints = normalize_comparison_events(self.artifact(["items", 0, "id"]), parent.fuzz_params)
+        child = worker.ff_mutate(parent)
+        self.assertEqual(child.mutation_source, "cmplog")
+        self.assertEqual(parse_qs(worker.prepare_request(child).body),
+                         {"items[0][id]": ["0"], "items[0][qty]": ["keep"]})
+
+    def test_sensitive_or_empty_key_under_an_index_gives_no_hint(self):
+        fuzz = {"body_params": {"items[0][nonce]": "fuzz", "items[0][]": "fuzz"}}
+        for path in (["items", 0, "nonce"], ["items", 0, ""]):
+            with self.subTest(path=path):
+                self.assertEqual(normalize_comparison_events(self.artifact(path), fuzz), [])
+
+
 class FunctionGuardHintTests(unittest.TestCase):
     @staticmethod
     def event(**overrides):

@@ -43,7 +43,8 @@ def _parameter_name(path):
         return None
     if isinstance(parts[0], str) and parts[0] in _PLACEMENTS:
         parts = parts[1:]
-    if not parts or not all(isinstance(part, str) and part for part in parts):
+    # PHP turns the 0 of a[0][b] into an integer key; only an empty key names no field.
+    if not parts or "" in parts:
         return None
     parameter = str(parts[0])
     for part in parts[1:]:
