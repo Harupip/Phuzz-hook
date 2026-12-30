@@ -1,10 +1,13 @@
 import io
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 
 FUZZER_DIR = Path(__file__).resolve().parents[1]
 if str(FUZZER_DIR) not in sys.path:
@@ -83,48 +86,67 @@ class EmptyGuardHintTests(unittest.TestCase):
                     {"request_id": "r-empty", "events": [event]}, fuzz,
                 ), [])
 
-    def test_worker_ingests_guard_once_then_sends_empty_value(self):
+    def make_worker(self, enabled=True):
+        """Worker whose Zend trace folder is a real directory, with report compression on."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        env = patch.dict(os.environ, {"FUZZER_COMPRESS": "1"})
+        env.start()
+        self.addCleanup(env.stop)
         worker = object.__new__(Fuzzer)
-        worker.cmplog_enabled = True
+        worker.opcode_events_folder = folder.name
+        worker.cmplog_enabled = enabled
         worker.cmplog_hints = []
         worker.cmplog_seen_artifacts = set()
         worker._cmplog_hint_keys = set()
         worker.scoring_formula = SimpleNamespace(calculate_priority=lambda c: 1)
         worker.fuzzer_id = 1
         worker.config = {}
+        return worker
+
+    @staticmethod
+    def write_artifact(worker, candidate, text):
+        Path(worker.opcode_events_folder, f"{candidate.coverage_id}.json").write_text(text, encoding="utf-8")
+
+    def test_worker_ingests_guard_once_then_sends_empty_value(self):
+        # The extension writes plain JSON even when PHUZZ reports are gzipped.
+        worker = self.make_worker()
         parent = Candidate(http_target="http://web/", fuzz_params={"query_params": {"mode": "fuzz"}})
-        artifact = {"request_id": parent.coverage_id, "events": [empty_guard()]}
-        with patch("fuzzer.os.path.exists", return_value=True), patch(
-            "fuzzer.fuzz_open", side_effect=lambda *args: io.StringIO(json.dumps(artifact)),
-        ):
-            worker._ingest_cmplog_hints(parent)
-            worker._ingest_cmplog_hints(parent)
+        self.write_artifact(worker, parent, json.dumps(
+            {"request_id": parent.coverage_id, "events": [empty_guard()]}))
+        worker._ingest_cmplog_hints(parent)
+        worker._ingest_cmplog_hints(parent)
         self.assertEqual(len(worker.cmplog_hints), 1)
         child = worker.ff_mutate(parent)
         self.assertEqual(child.mutation_source, "cmplog")
         self.assertEqual(child.fuzz_params["query_params"]["mode"], "")
         self.assertIn("mode=", worker.prepare_request(child).url)
 
-    def test_worker_rejects_guard_from_different_request(self):
-        worker = object.__new__(Fuzzer)
-        worker.cmplog_enabled = True
-        worker.cmplog_hints = []
-        worker.cmplog_seen_artifacts = set()
-        worker._cmplog_hint_keys = set()
+    def test_worker_reports_a_trace_it_cannot_read(self):
+        worker = self.make_worker()
         parent = Candidate(fuzz_params={"query_params": {"mode": "fuzz"}})
-        artifact = {"request_id": "another-request", "events": [empty_guard()]}
-        with patch("fuzzer.os.path.exists", return_value=True), patch(
-            "fuzzer.fuzz_open", side_effect=lambda *args: io.StringIO(json.dumps(artifact)),
-        ):
+        self.write_artifact(worker, parent, "{not json")
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
             worker._ingest_cmplog_hints(parent)
+        self.assertEqual(worker.cmplog_hints, [])
+        self.assertIn("[cmplog] could not read", output.getvalue())
+        self.assertIn(parent.coverage_id, output.getvalue())
+
+    def test_worker_rejects_guard_from_different_request(self):
+        worker = self.make_worker()
+        parent = Candidate(fuzz_params={"query_params": {"mode": "fuzz"}})
+        self.write_artifact(worker, parent, json.dumps(
+            {"request_id": "another-request", "events": [empty_guard()]}))
+        worker._ingest_cmplog_hints(parent)
         self.assertEqual(worker.cmplog_hints, [])
 
     def test_disabled_cmplog_does_not_read_empty_guards(self):
-        worker = object.__new__(Fuzzer)
-        worker.cmplog_enabled = False
-        with patch("fuzzer.fuzz_open") as read_artifact:
-            worker._ingest_cmplog_hints(Candidate())
-        read_artifact.assert_not_called()
+        worker = self.make_worker(enabled=False)
+        parent = Candidate(fuzz_params={"query_params": {"mode": "fuzz"}})
+        self.write_artifact(worker, parent, json.dumps(
+            {"request_id": parent.coverage_id, "events": [empty_guard()]}))
+        worker._ingest_cmplog_hints(parent)
+        self.assertEqual(worker.cmplog_hints, [])
 
 
 class IssetGuardHintTests(unittest.TestCase):

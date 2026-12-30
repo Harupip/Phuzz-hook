@@ -185,6 +185,8 @@ class Fuzzer:
             "/shared-tmpfs/", "pathtraversal-error-reports")
         self.xxe_errors_folder = os.path.join(
             "/shared-tmpfs/", "xxe-error-reports")
+        self.opcode_events_folder = os.path.join(
+            "/shared/", "opcode-events")
         self.output_dir = os.path.join("./output", "workers", f"fuzzer-{fuzzer_id}")
         if os.path.exists(self.output_dir):
             shutil.rmtree(self.output_dir)
@@ -260,15 +262,17 @@ class Fuzzer:
         if not self.cmplog_enabled:
             return
         artifact_path = os.path.join(
-            "/shared", "opcode-events", f"{candidate.coverage_id}.json"
+            self.opcode_events_folder, f"{candidate.coverage_id}.json"
         )
         if artifact_path in self.cmplog_seen_artifacts or not os.path.exists(artifact_path):
             return
         self.cmplog_seen_artifacts.add(artifact_path)
         try:
-            with fuzz_open(artifact_path, "r") as artifact_file:
+            # Written by the Zend extension as plain JSON, never gzipped like the PHUZZ reports.
+            with open(artifact_path, encoding="utf-8") as artifact_file:
                 artifact = json.load(artifact_file)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            print(f"[cmplog] could not read {artifact_path}: {exc}")
             return
         if not isinstance(artifact, dict) or artifact.get("request_id") != candidate.coverage_id:
             return
