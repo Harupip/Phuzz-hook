@@ -4,7 +4,7 @@
 extern zend_module_entry hookphuzz_opcode_module_entry;
 #define phpext_hookphuzz_opcode_ptr &hookphuzz_opcode_module_entry
 
-#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.14.0"
+#define PHP_HOOKPHUZZ_OPCODE_VERSION "0.15.0"
 #define HOOKPHUZZ_OPCODE_MAX_EVENTS 65536
 #define HOOKPHUZZ_CMPLOG_MAX_EVENTS 1024
 #define HOOKPHUZZ_CMPLOG_MAX_VALUE_BYTES 256
@@ -37,6 +37,9 @@ typedef struct _hookphuzz_provenance {
     hookphuzz_path_key *path;
     /* Only for a whole WP_REST_Request array; see hookphuzz_rest_array_is_current(). */
     zend_bool rest_array;
+    /* The value is input that a function of hookphuzz_text_functions cleaned. */
+    zend_bool cleaned;
+    /* The call that returned the value, when only its own result may use the mark. */
     const zend_op *call;
 } hookphuzz_provenance;
 

@@ -872,5 +872,73 @@ class RequestSubarrayRuntimeTests(unittest.TestCase):
         self.assert_reads({"case": "hs_stored", "post": {"o": "1"}}, {("POST", "cfg.x", "isset")})
 
 
+SANITIZED_FIXTURE = FUZZER_DIR / "tests" / "fixtures" / "hookphuzz-sanitized-comparison-fixture.php"
+
+
+@unittest.skipUnless(os.environ.get("HOOKPHUZZ_OPCODE_TEST_CONTAINER"), "requires a Zend test container")
+class SanitizedComparisonRuntimeTests(unittest.TestCase):
+    """Plugins clean input before they compare it; the expected value must still reach the fuzzer."""
+
+    run_fixture = BoolNotRuntimeTests.run_fixture
+
+    def run_sanitized(self, params, opcache):
+        return self.run_fixture(params, opcache, SANITIZED_FIXTURE, "hookphuzz_sanitized_fixture")
+
+    def assert_hint_opens(self, params, parameter, expected, branch):
+        for opcache in (False, True):
+            with self.subTest(parameter=parameter, expected=expected, opcache=opcache):
+                before, artifact = self.run_sanitized(params, opcache)
+                self.assertNotIn(branch, before)
+                hints = [hint for hint in normalize_comparison_events(artifact, {"query_params": params})
+                         if hint["candidate_value"] == expected]
+                self.assertEqual([hint["parameter"] for hint in hints], [parameter])
+                child = apply_cmplog_hint({"query_params": params}, hints[0])
+                after, _ = self.run_sanitized(child["fuzz_params"]["query_params"], opcache)
+                self.assertIn(branch, after)
+
+    def compared_values(self, artifact):
+        return {(event["runtime_value"], event["comparison_value"])
+                for event in artifact.get("comparison_events", []) if event["opcode"] != "FUNCTION_GUARD"}
+
+    def test_switch_after_nested_sanitizers_opens_every_case(self):
+        self.assert_hint_opens({"kind": "fuzz"}, "kind", "taxonomy", "kind_taxonomy")
+        self.assert_hint_opens({"kind": "fuzz"}, "kind", "user", "kind_user")
+
+    def test_inline_call_result_is_compared(self):
+        self.assert_hint_opens({"step": "fuzz"}, "step", "next", "step_next")
+
+    def test_ternary_default_keeps_the_cleaned_input(self):
+        self.assert_hint_opens({"plan": "fuzz"}, "plan", "pro", "plan_pro")
+
+    def test_plugin_helper_that_returns_a_cleaned_value(self):
+        self.assert_hint_opens({"tab": "fuzz"}, "tab", "general", "tab_general")
+
+    def test_equal_values_still_name_their_own_parameter(self):
+        # The first request sends the same value everywhere, so matching by value could not tell these apart.
+        params = {"kind": "fuzz", "step": "fuzz", "plan": "fuzz", "tab": "fuzz"}
+        self.assert_hint_opens(params, "kind", "user", "kind_user")
+        self.assert_hint_opens(params, "plan", "pro", "plan_pro")
+
+    def test_nonce_is_never_reported(self):
+        _, artifact = self.run_sanitized({"nonce": "fuzz"}, True)
+        self.assertNotIn("expected-nonce", {expected for _, expected in self.compared_values(artifact)})
+
+    def test_value_of_the_plugin_is_not_taken_for_input(self):
+        # A false link makes the fuzzer write a value of the plugin into an unrelated parameter.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                _, artifact = self.run_sanitized({"loop": "fuzz", "reuse": "fuzz"}, opcache)
+                self.assertEqual({row for row in self.compared_values(artifact) if row[1].endswith("-target")},
+                                 {("fuzz", "loop-target"), ("fuzz", "reuse-target")})
+
+    def test_character_offset_of_a_cleaned_value_is_no_parameter(self):
+        # offset[0] as a parameter would replace offset in the config.
+        for opcache in (False, True):
+            with self.subTest(opcache=opcache):
+                _, artifact = self.run_sanitized({"offset": "fuzz"}, opcache)
+                self.assertIn(["offset"], [event["path"] for event in artifact["events"]])
+                self.assertEqual([event["path"] for event in artifact["events"] if len(event["path"]) > 1], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -567,6 +567,7 @@ static void hookphuzz_set_provenance_for_result(const zend_execute_data *frame, 
     item->depth = depth;
     item->path = path;
     item->rest_array = 0;
+    item->cleaned = 0;
     item->call = NULL;
 }
 
@@ -577,6 +578,16 @@ static void hookphuzz_set_rest_array(const zend_execute_data *frame, uint32_t re
 
     if (item == NULL) return;
     item->rest_array = 1;
+    item->call = call;
+}
+
+/* The slot now holds cleaned input, returned by call unless that is NULL. */
+static void hookphuzz_set_cleaned(const zend_execute_data *frame, uint32_t result_var, const zend_op *call)
+{
+    hookphuzz_provenance *item = hookphuzz_find_provenance(frame, result_var);
+
+    if (item == NULL) return;
+    item->cleaned = 1;
     item->call = call;
 }
 
@@ -705,11 +716,19 @@ static void hookphuzz_clear_provenance_for_opline_result(const zend_execute_data
     }
 }
 
+static const zend_op *hookphuzz_find_producer(const zend_op_array *op_array, const zend_op *use, uint32_t var);
+
 static hookphuzz_provenance *hookphuzz_find_operand_provenance(const zend_execute_data *frame,
     zend_uchar operand_type, const znode_op *operand)
 {
+    hookphuzz_provenance *item;
+
     if (operand_type != IS_TMP_VAR && operand_type != IS_VAR && operand_type != IS_CV) return NULL;
-    return hookphuzz_find_provenance(frame, operand->var);
+    item = hookphuzz_find_provenance(frame, operand->var);
+    /* Nothing clears the slot of a call result, and OPcache reuses it for the results of other calls. */
+    if (item != NULL && item->cleaned && item->call != NULL
+        && hookphuzz_find_producer(&frame->func->op_array, frame->opline, operand->var) != item->call) return NULL;
+    return item;
 }
 
 static zval *hookphuzz_operand_zval(zend_execute_data *execute_data, const zend_op *opline,
@@ -880,7 +899,7 @@ static int hookphuzz_copy_provenance_handler(zend_execute_data *execute_data)
     zend_uchar source_type = opline->op1_type;
     const znode_op *source_operand = &opline->op1;
     hookphuzz_provenance *provenance;
-    zend_bool rest_array;
+    zend_bool rest_array, cleaned;
 
     if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return ZEND_USER_OPCODE_DISPATCH;
     if (opline->opcode == ZEND_ASSIGN) {
@@ -890,16 +909,19 @@ static int hookphuzz_copy_provenance_handler(zend_execute_data *execute_data)
     provenance = hookphuzz_find_operand_provenance(execute_data, source_type, source_operand);
     if (provenance != NULL) {
         rest_array = hookphuzz_rest_array_is_current(execute_data, opline, source_type, provenance);
+        cleaned = provenance->cleaned;
         hookphuzz_set_provenance(execute_data, opline, provenance->source,
             hookphuzz_copy_path(provenance->path, provenance->depth), provenance->depth);
         if (rest_array && opline->result_type != IS_UNUSED) {
             hookphuzz_set_rest_array(execute_data, opline->result.var, NULL);
         }
+        if (cleaned && opline->result_type != IS_UNUSED) hookphuzz_set_cleaned(execute_data, opline->result.var, NULL);
         if (opline->opcode == ZEND_ASSIGN
             && (opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR || opline->op1_type == IS_CV)) {
             hookphuzz_set_provenance_for_result(execute_data, opline->op1.var, provenance->source,
                 hookphuzz_copy_path(provenance->path, provenance->depth), provenance->depth);
             if (rest_array) hookphuzz_set_rest_array(execute_data, opline->op1.var, NULL);
+            if (cleaned) hookphuzz_set_cleaned(execute_data, opline->op1.var, NULL);
         }
     } else {
         hookphuzz_clear_provenance_for_opline_result(execute_data, opline);
@@ -1131,14 +1153,14 @@ static hookphuzz_provenance *hookphuzz_operand_link_provenance(const zend_execut
     return NULL;
 }
 
-/* The user frame whose DO_* opline is executing this internal call, if any. */
+/* The user frame whose DO_* opline is executing this call, if any. */
 static const zend_execute_data *hookphuzz_guard_caller(const zend_execute_data *call)
 {
     const zend_execute_data *caller = call->prev_execute_data;
 
     if (caller == NULL || caller->func == NULL || !ZEND_USER_CODE(caller->func->type) || caller->opline == NULL) return NULL;
     switch (caller->opline->opcode) {
-        case ZEND_DO_FCALL: case ZEND_DO_ICALL: case ZEND_DO_FCALL_BY_NAME:
+        case ZEND_DO_FCALL: case ZEND_DO_ICALL: case ZEND_DO_UCALL: case ZEND_DO_FCALL_BY_NAME:
             return caller;
     }
     return NULL;
@@ -1505,6 +1527,63 @@ static int hookphuzz_in_array_handler(zend_execute_data *execute_data)
     return ZEND_USER_OPCODE_DISPATCH;
 }
 
+/* Functions that return their first argument cleaned: it still answers for the parameter it came from. */
+static const char *const hookphuzz_text_functions[] = {
+    "sanitize_text_field", "sanitize_textarea_field", "sanitize_key", "sanitize_title", "sanitize_email",
+    "wp_unslash", "wc_clean", "esc_attr", "esc_html", "wp_kses_post", "absint",
+    "trim", "stripslashes", "strip_tags", "strtolower", "strtoupper", "intval",
+};
+
+static zend_bool hookphuzz_is_text_function(const zend_function *function)
+{
+    const zend_string *name = function->common.function_name;
+    size_t index;
+
+    if (function->common.scope != NULL || name == NULL) return 0;
+    for (index = 0; index < sizeof(hookphuzz_text_functions) / sizeof(hookphuzz_text_functions[0]); index++) {
+        if (zend_binary_strcasecmp(ZSTR_VAL(name), ZSTR_LEN(name), hookphuzz_text_functions[index],
+                strlen(hookphuzz_text_functions[index])) == 0) return 1;
+    }
+    return 0;
+}
+
+static void hookphuzz_text_end_handler(zend_execute_data *call, zval *retval)
+{
+    const zend_execute_data *caller;
+    const zend_op *call_opline, *send;
+    hookphuzz_provenance *provenance;
+
+    /* Called for every listed function once enabled: only comparisons inside a callback are reported. */
+    if (HOOKPHUZZ_G(context_count) == 0 || !HOOKPHUZZ_PHASE5_G(artifact_enabled) || retval == NULL) return;
+    caller = hookphuzz_guard_caller(call);
+    if (caller == NULL) return;
+    call_opline = caller->opline;
+    if (call_opline->result_type != IS_TMP_VAR && call_opline->result_type != IS_VAR) return;
+    send = hookphuzz_find_send(caller, 1);
+    provenance = send == NULL ? NULL : hookphuzz_operand_link_provenance(caller, send, send->op1_type, &send->op1);
+    if (provenance == NULL && send != NULL && (send->op1_type == IS_TMP_VAR || send->op1_type == IS_VAR)) {
+        /* sanitize_text_field(wp_unslash(...)): the argument is itself the result of a listed call. */
+        provenance = hookphuzz_find_provenance(caller, send->op1.var);
+        if (provenance != NULL && (!provenance->cleaned || provenance->call == NULL
+                || hookphuzz_find_producer(&caller->func->op_array, send, send->op1.var) != provenance->call)) {
+            provenance = NULL;
+        }
+    }
+    ZVAL_DEREF(retval);
+    if (provenance != NULL && provenance->depth > 0
+        && (Z_TYPE_P(retval) == IS_STRING || Z_TYPE_P(retval) == IS_LONG)) {
+        hookphuzz_set_provenance_for_result(caller, call_opline->result.var, provenance->source,
+            hookphuzz_copy_path(provenance->path, provenance->depth), provenance->depth);
+        hookphuzz_set_cleaned(caller, call_opline->result.var, call_opline);
+        return;
+    }
+    /* In a loop the same call can clean input first and a value of the plugin afterwards. */
+    provenance = hookphuzz_find_provenance(caller, call_opline->result.var);
+    if (provenance != NULL && provenance->cleaned) {
+        hookphuzz_clear_provenance_for_result(caller, call_opline->result.var);
+    }
+}
+
 static zend_bool hookphuzz_is_call_result_opcode(zend_uchar opcode)
 {
     return opcode == ZEND_DO_FCALL || opcode == ZEND_DO_UCALL || opcode == ZEND_DO_ICALL;
@@ -1528,7 +1607,7 @@ static void hookphuzz_propagate_return_provenance(zend_execute_data *execute_dat
     const zend_execute_data *caller;
     const zend_op *call_opline;
     hookphuzz_provenance *provenance;
-    zend_bool all_params, rest_array;
+    zend_bool all_params, rest_array, cleaned;
 
     if (!HOOKPHUZZ_PHASE5_G(artifact_enabled)) return;
     return_opline = execute_data->opline;
@@ -1558,8 +1637,10 @@ static void hookphuzz_propagate_return_provenance(zend_execute_data *execute_dat
         return;
     }
     rest_array = hookphuzz_rest_array_is_current(execute_data, return_opline, return_opline->op1_type, provenance);
+    cleaned = provenance->cleaned;
     hookphuzz_set_provenance_for_result(caller, call_opline->result.var, provenance->source,
         hookphuzz_copy_path(provenance->path, provenance->depth), provenance->depth);
+    if (cleaned) hookphuzz_set_cleaned(caller, call_opline->result.var, call_opline);
     if (rest_array) hookphuzz_set_rest_array(caller, call_opline->result.var, call_opline);
 }
 
@@ -2166,7 +2247,8 @@ static int hookphuzz_assign_dim_handler(zend_execute_data *execute_data)
         hookphuzz_copy_element_provenance(shared, Z_ARRVAL_P(container));
     }
     provenance = hookphuzz_find_operand_provenance(execute_data, data_opline->op1_type, &data_opline->op1);
-    if (provenance != NULL) {
+    /* An element mark cannot tell cleaned text apart, so $data['s'][0] would become the parameter s[0]. */
+    if (provenance != NULL && !provenance->cleaned) {
         hookphuzz_set_element_provenance(Z_ARRVAL_P(container), key, provenance->source,
             provenance->path, provenance->depth);
     } else {
@@ -2181,7 +2263,8 @@ static int hookphuzz_fetch_dim_handler(zend_execute_data *execute_data, const ch
     const zval *key;
     zval *container;
     hookphuzz_element_provenance *element_provenance;
-    hookphuzz_provenance *provenance;
+    hookphuzz_provenance *provenance, *mark;
+    zend_ulong offset;
     hookphuzz_provenance element_as_provenance;
     hookphuzz_provenance identity = {0};
     hookphuzz_path_key *path;
@@ -2214,11 +2297,14 @@ static int hookphuzz_fetch_dim_handler(zend_execute_data *execute_data, const ch
             element_provenance->depth);
         return ZEND_USER_OPCODE_DISPATCH;
     }
-    provenance = hookphuzz_find_provenance(execute_data, opline->op1.var);
+    provenance = mark = hookphuzz_find_provenance(execute_data, opline->op1.var);
     /* Without a query string the REST query array is the empty $_GET itself: still REST input. */
     if (!hookphuzz_rest_array_is_current(execute_data, opline, opline->op1_type, provenance)
         && (hookphuzz_request_array(container, provenance, &identity)
             || hookphuzz_request_part(container, provenance, &identity, stack))) provenance = &identity;
+    /* $text[0] asks for a character, not for the parameter text[0]. */
+    if (mark != NULL && mark->cleaned && container != NULL && Z_TYPE_P(container) == IS_STRING
+        && (Z_TYPE_P(key) == IS_LONG || ZEND_HANDLE_NUMERIC(Z_STR_P(key), offset))) provenance = NULL;
     if (provenance == NULL) {
         hookphuzz_clear_provenance_for_opline_result(execute_data, opline);
         return ZEND_USER_OPCODE_DISPATCH;
@@ -2396,6 +2482,12 @@ static void hookphuzz_stripslashes_end_handler(zend_execute_data *execute_data, 
     hookphuzz_frame_end_handler(execute_data, retval);
 }
 
+static void hookphuzz_text_frame_end_handler(zend_execute_data *execute_data, zval *retval)
+{
+    hookphuzz_text_end_handler(execute_data, retval);
+    hookphuzz_frame_end_handler(execute_data, retval);
+}
+
 static void hookphuzz_frame_begin_handler(zend_execute_data *execute_data)
 {
     hookphuzz_context_begin(execute_data);
@@ -2418,6 +2510,8 @@ static zend_observer_fcall_handlers hookphuzz_observer_init(zend_execute_data *e
             handlers.end = hookphuzz_copy_end_handler;
         } else if (hookphuzz_is_array_key_exists(execute_data->func)) {
             handlers.end = hookphuzz_array_key_exists_end_handler;
+        } else if (hookphuzz_is_text_function(execute_data->func)) {
+            handlers.end = hookphuzz_text_end_handler;
         }
         return handlers;
     }
@@ -2432,6 +2526,8 @@ static zend_observer_fcall_handlers hookphuzz_observer_init(zend_execute_data *e
     /* Also when first called outside a callback, for the same reason as above. */
     if (hookphuzz_copy_function_for(execute_data->func) != HOOKPHUZZ_COPY_NONE) {
         handlers.end = hookphuzz_stripslashes_end_handler;
+    } else if (hookphuzz_is_text_function(execute_data->func)) {
+        handlers.end = hookphuzz_text_frame_end_handler;
     }
     return handlers;
 }
