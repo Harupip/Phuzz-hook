@@ -70,6 +70,9 @@ Fixture/VLD evidence on PHP 8.2.10 showed that string switches disassemble to
 `SWITCH_STRING` and a jump table before optimization, while the active runtime
 artifact exposed useful switch cases as `IS_EQUAL`. Do not infer switch shape
 from source or assume that a switch always emits an equality opcode.
+Since extension 0.15.0 the compared value may have passed through a listed
+cleaning function (`sanitize_text_field`, `wp_unslash`, `trim`, ...); see
+`hookphuzz_text_functions` in the extension.
 
 `comparison_events` is optional and additive. A useful event has this shape:
 

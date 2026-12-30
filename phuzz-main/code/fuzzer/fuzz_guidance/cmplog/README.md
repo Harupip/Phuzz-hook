@@ -2,6 +2,7 @@
 
 CMPLOG consumes the completed Zend artifact for the candidate's exact request ID.
 Hints only apply to an existing fuzzable parameter with a matching observed value.
+Integer array keys count: path `["items", 0, "id"]` is the field `items[0][id]`.
 Fixed fields and nonce/password/secret/token/auth fields are excluded.
 
 | Runtime evidence | Mutation |
@@ -32,6 +33,9 @@ key as null. A subsequent ordinary mutation can turn null back into `""`.
 Request hashes tag null fields structurally, keeping them distinct from strings
 without changing hashes for candidates that contain no null fields.
 
+Since extension 0.15.0, a comparison made after a listed cleaning function
+(`sanitize_*`, `wp_unslash`, `trim`, ...) also names its parameter. The hint is
+used only when that function left the sent value unchanged.
 This does not add inversion of value-transforming functions
 (`absint`, `trim`, `sanitize_*`), other type checks, `strlen`/`count` handling, or parameter/config merging. An unobserved
 guard cannot create a hint. `REQUEST`, cookie and REST URL sources retain the
